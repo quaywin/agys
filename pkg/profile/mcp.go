@@ -16,10 +16,152 @@ func GetMcpConfigPath(profileDir string) string {
 }
 
 // McpServerEntry represents a parsed MCP server entry from mcp_config.json.
+// Type is derived when absent: "stdio" for command-based servers, "http" for
+// httpUrl-based servers, "sse" for url-based remote servers.
 type McpServerEntry struct {
-	Name    string   `json:"name"`
-	Command string   `json:"command"`
-	Args    []string `json:"args,omitempty"`
+	Name    string            `json:"name"`
+	Command string            `json:"command,omitempty"`
+	Args    []string          `json:"args,omitempty"`
+	URL     string            `json:"url,omitempty"`
+	Type    string            `json:"type,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"`
+}
+
+// Transport returns the effective transport of the server ("stdio", "http" or "sse").
+func (e McpServerEntry) Transport() string {
+	switch e.Type {
+	case "streamable-http":
+		return "http"
+	case "stdio", "http", "sse":
+		return e.Type
+	}
+	if e.Command != "" {
+		return "stdio"
+	}
+	if e.URL != "" {
+		return "sse"
+	}
+	return "unknown"
+}
+
+// Summary renders a compact one-line description of the server (command or URL).
+func (e McpServerEntry) Summary() string {
+	if e.Command != "" {
+		return strings.TrimSpace(e.Command + " " + strings.Join(e.Args, " "))
+	}
+	return e.URL
+}
+
+type mcpServerFields struct {
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	URL     string            `json:"url"`
+	HTTPURL string            `json:"httpUrl"`
+	Type    string            `json:"type"`
+	Env     map[string]string `json:"env"`
+	Headers map[string]string `json:"headers"`
+}
+
+// parseMcpDocument decodes mcp_config.json bytes, preserving every unknown
+// top-level key and unknown per-server field as raw JSON so writes never
+// destroy them. JSON `null` (whole file or the mcpServers key) decodes to a
+// nil map without error — coerced to empty so later writes cannot panic.
+func parseMcpDocument(data []byte) (map[string]json.RawMessage, map[string]map[string]json.RawMessage, error) {
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(data, &topLevel); err != nil {
+		return nil, nil, fmt.Errorf("failed to parse mcp_config.json: %w", err)
+	}
+	if topLevel == nil {
+		topLevel = map[string]json.RawMessage{}
+	}
+	servers := map[string]map[string]json.RawMessage{}
+	if raw, ok := topLevel["mcpServers"]; ok {
+		if err := json.Unmarshal(raw, &servers); err != nil {
+			return nil, nil, fmt.Errorf("failed to parse mcpServers in mcp_config.json: %w", err)
+		}
+		if servers == nil {
+			servers = map[string]map[string]json.RawMessage{}
+		}
+	}
+	return topLevel, servers, nil
+}
+
+// loadMcpDocument reads mcp_config.json from disk. A missing file yields
+// empty maps and exists=false.
+func loadMcpDocument(configPath string) (topLevel map[string]json.RawMessage, servers map[string]map[string]json.RawMessage, exists bool, err error) {
+	data, readErr := os.ReadFile(configPath)
+	if os.IsNotExist(readErr) {
+		return map[string]json.RawMessage{}, map[string]map[string]json.RawMessage{}, false, nil
+	}
+	if readErr != nil {
+		return nil, nil, false, fmt.Errorf("failed to read mcp_config.json: %w", readErr)
+	}
+	topLevel, servers, err = parseMcpDocument(data)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return topLevel, servers, true, nil
+}
+
+// marshalMcpDocument renders the config document (2-space indent, trailing
+// newline). The servers map is marshaled compact and embedded as RawMessage —
+// MarshalIndent re-indents the whole rendered stream, so one walk is saved.
+func marshalMcpDocument(topLevel map[string]json.RawMessage, servers map[string]map[string]json.RawMessage) ([]byte, error) {
+	serversRaw, err := json.Marshal(servers)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal mcpServers: %w", err)
+	}
+	topLevel["mcpServers"] = serversRaw
+	data, err := json.MarshalIndent(topLevel, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal mcp_config.json: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// saveMcpDocument marshals the document back to disk (2-space indent, atomic write).
+func saveMcpDocument(configPath string, topLevel map[string]json.RawMessage, servers map[string]map[string]json.RawMessage) error {
+	data, err := marshalMcpDocument(topLevel, servers)
+	if err != nil {
+		return err
+	}
+	if err := WriteFileAtomic(configPath, data, 0600); err != nil {
+		return fmt.Errorf("failed to write mcp_config.json: %w", err)
+	}
+	return nil
+}
+
+// decodeMcpServerEntries converts a raw `mcpServers` JSON object into entries
+// in a single Unmarshal pass.
+func decodeMcpServerEntries(raw json.RawMessage) ([]McpServerEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var fieldsByName map[string]mcpServerFields
+	if err := json.Unmarshal(raw, &fieldsByName); err != nil {
+		return nil, fmt.Errorf("failed to parse mcpServers: %w", err)
+	}
+	entries := make([]McpServerEntry, 0, len(fieldsByName))
+	for name, f := range fieldsByName {
+		e := McpServerEntry{
+			Name:    name,
+			Command: f.Command,
+			Args:    f.Args,
+			URL:     f.URL,
+			Type:    f.Type,
+			Env:     f.Env,
+			Headers: f.Headers,
+		}
+		if e.URL == "" && f.HTTPURL != "" {
+			e.URL = f.HTTPURL
+			if e.Type == "" {
+				e.Type = "http"
+			}
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
 }
 
 // ReadMcpServers reads and parses all configured MCP servers for a given profile.
@@ -33,36 +175,96 @@ func ReadMcpServers(profileName string) ([]McpServerEntry, error) {
 		return nil, fmt.Errorf("profile %q does not exist", profileName)
 	}
 
-	configPath := GetMcpConfigPath(profileDir)
-	data, err := os.ReadFile(configPath)
-	if os.IsNotExist(err) {
-		return nil, nil
-	}
+	topLevel, _, _, err := loadMcpDocument(GetMcpConfigPath(profileDir))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read mcp_config.json: %w", err)
+		return nil, err
 	}
 
-	var rawConfig struct {
-		McpServers map[string]struct {
-			Command string   `json:"command"`
-			Args    []string `json:"args"`
-		} `json:"mcpServers"`
+	return decodeMcpServerEntries(topLevel["mcpServers"])
+}
+
+// validateMcpServerName rejects empty names and names unsafe for shell/JSON keys.
+func validateMcpServerName(name string) error {
+	if name == "" {
+		return fmt.Errorf("server name must not be empty")
+	}
+	if strings.ContainsAny(name, " \t\n\"'\\") {
+		return fmt.Errorf("server name must not contain whitespace or quotes: %q", name)
+	}
+	return nil
+}
+
+// validateMcpServerEntry checks name sanity and transport consistency.
+func validateMcpServerEntry(entry McpServerEntry) error {
+	if err := validateMcpServerName(entry.Name); err != nil {
+		return err
+	}
+	if entry.Command == "" && entry.URL == "" {
+		return fmt.Errorf("server %q needs either a command (stdio) or a URL (remote)", entry.Name)
+	}
+	if entry.Command != "" && entry.URL != "" {
+		return fmt.Errorf("server %q cannot have both a command and a URL", entry.Name)
+	}
+	return nil
+}
+
+// AddMcpServer adds (or overwrites when overwrite=true) an MCP server entry in
+// the profile's mcp_config.json, preserving all unrelated configuration.
+// Returns whether an existing entry was replaced.
+func AddMcpServer(profileName string, entry McpServerEntry, overwrite bool) (bool, error) {
+	if err := validateMcpServerEntry(entry); err != nil {
+		return false, err
 	}
 
-	if err := json.Unmarshal(data, &rawConfig); err != nil {
-		return nil, fmt.Errorf("failed to parse mcp_config.json: %w", err)
+	exists, profileDir, err := Exists(profileName)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, fmt.Errorf("profile %q does not exist", profileName)
 	}
 
-	var servers []McpServerEntry
-	for name, s := range rawConfig.McpServers {
-		servers = append(servers, McpServerEntry{
-			Name:    name,
-			Command: s.Command,
-			Args:    s.Args,
-		})
+	configPath := GetMcpConfigPath(profileDir)
+	topLevel, servers, _, err := loadMcpDocument(configPath)
+	if err != nil {
+		return false, err
+	}
+	_, existed := servers[entry.Name]
+	if existed && !overwrite {
+		return false, fmt.Errorf("server %q already exists in profile %q (use --force to overwrite)", entry.Name, profileName)
 	}
 
-	return servers, nil
+	servers[entry.Name] = buildMcpServerFields(entry)
+	if err := saveMcpDocument(configPath, topLevel, servers); err != nil {
+		return false, err
+	}
+	return existed, nil
+}
+
+// RemoveMcpServer removes an MCP server entry from the profile's mcp_config.json.
+func RemoveMcpServer(profileName, name string) error {
+	if err := validateMcpServerName(name); err != nil {
+		return err
+	}
+	exists, profileDir, err := Exists(profileName)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("profile %q does not exist", profileName)
+	}
+
+	configPath := GetMcpConfigPath(profileDir)
+	topLevel, servers, _, err := loadMcpDocument(configPath)
+	if err != nil {
+		return err
+	}
+	if _, found := servers[name]; !found {
+		return fmt.Errorf("server %q not found in profile %q", name, profileName)
+	}
+	delete(servers, name)
+
+	return saveMcpDocument(configPath, topLevel, servers)
 }
 
 // SyncMcpConfig copies the mcp_config.json from srcProfile to targetProfile.
@@ -101,6 +303,11 @@ func SyncMcpConfig(srcProfile, targetProfile string) error {
 	if err := WriteFileAtomic(targetConfig, data, 0600); err != nil {
 		return fmt.Errorf("failed to write target mcp_config.json in %q: %w", targetProfile, err)
 	}
+
+	// The copy replaced the target's config wholesale: re-derive its inject
+	// state from the copied content so registry-owned entries keep receiving
+	// updates instead of being misclassified as locally modified.
+	_ = seedMcpInjectStateForSync(targetDir, data)
 
 	return nil
 }

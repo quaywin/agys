@@ -46,6 +46,37 @@ func CompleteProfileNames(cmd *cobra.Command, args []string, toComplete string) 
 	return results, cobra.ShellCompDirectiveNoFileComp
 }
 
+// CompleteMcpServerNames returns MCP server names for tab-completion: from the
+// explicit --profile when given, otherwise from the shared registry.
+func CompleteMcpServerNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+
+	var servers []profile.McpServerEntry
+	if flag := cmd.Flags().Lookup("profile"); flag != nil && flag.Changed {
+		targetProfile := flag.Value.String()
+		if targetProfile == "" || profile.IsAuto(targetProfile) {
+			return nil, cobra.ShellCompDirectiveNoFileComp
+		}
+		var err error
+		if servers, err = profile.ReadMcpServers(targetProfile); err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+	} else {
+		var err error
+		if servers, err = profile.ReadSharedMcpServers(); err != nil {
+			return nil, cobra.ShellCompDirectiveError
+		}
+	}
+
+	results := make([]string, 0, len(servers))
+	for _, s := range servers {
+		results = append(results, s.Name+"\t"+s.Summary())
+	}
+	return results, cobra.ShellCompDirectiveNoFileComp
+}
+
 // CompleteCloneOrRenameArgs handles completion for clone and rename commands.
 func CompleteCloneOrRenameArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	if len(args) == 0 {
@@ -450,4 +481,3 @@ PowerShell:
 func init() {
 	rootCmd.AddCommand(completionCmd)
 }
-

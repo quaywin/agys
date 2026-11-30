@@ -104,6 +104,9 @@ var guiCmd = &cobra.Command{
 
 		fmt.Printf("Launching Antigravity 2.0 GUI (%s)...\n", targetProfile)
 
+		// Merge shared MCP registry into the profile before the GUI reads it.
+		profile.MergeSharedMcpForLaunch(profileDir)
+
 		// Launch Antigravity GUI with isolated HOME environment
 		openCmd := exec.Command("open", "-a", "/Applications/Antigravity.app", "--env", "HOME="+profileDir)
 		if err := openCmd.Run(); err != nil {
