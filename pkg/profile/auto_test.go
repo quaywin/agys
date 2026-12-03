@@ -504,4 +504,3 @@ func TestSelectBestProfileWeeklyPreference(t *testing.T) {
 		t.Errorf("expected weekly score 0.85, got %f", best.WeeklyScore)
 	}
 }
-

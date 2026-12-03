@@ -546,3 +546,138 @@ func TestGetProfileFullQuotaDetailsFast_FreshAndStale(t *testing.T) {
 	}
 }
 
+func TestEffectiveRemainingFraction(t *testing.T) {
+	past := time.Now().Add(-30 * time.Minute)
+	future := time.Now().Add(2 * time.Hour)
+
+	cases := []struct {
+		name     string
+		fraction float64
+		reset    time.Time
+		want     float64
+	}{
+		{"expired window reads as full", 0.3, past, 1.0},
+		{"live window untouched", 0.3, future, 0.3},
+		{"unknown fraction untouched", -1.0, past, -1.0},
+		{"already full untouched", 1.0, past, 1.0},
+		{"zero reset time untouched", 0.3, time.Time{}, 0.3},
+		{"zero fraction with future reset untouched", 0.0, future, 0.0},
+	}
+	for _, c := range cases {
+		if got := EffectiveRemainingFraction(c.fraction, c.reset); got != c.want {
+			t.Errorf("%s: EffectiveRemainingFraction(%v, %v) = %v, want %v", c.name, c.fraction, c.reset, got, c.want)
+		}
+	}
+}
+
+func TestExtractModelQuotaDetailsStaleWindow(t *testing.T) {
+	// The user-visible stale path: a cached snapshot fetched before the window
+	// boundary (5h reset passed, stored fraction still pre-reset). Reading it
+	// back through the cache layer must surface 100% (window refreshed)
+	// instead of the stale percentage, while the weekly window stays live.
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	pName := "work"
+	if _, err := Create(pName); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	summary := &QuotaSummary{
+		Groups: []QuotaGroup{
+			{
+				DisplayName: "Gemini Models",
+				Description: "gemini-2.5-pro, gemini-2.5-flash",
+				Buckets: []QuotaBucket{
+					{
+						BucketID:          "5h",
+						RemainingFraction: 0.30,
+						ResetTime:         time.Now().Add(-30 * time.Minute),
+					},
+					{
+						BucketID:          "weekly",
+						RemainingFraction: 0.80,
+						ResetTime:         time.Now().Add(48 * time.Hour),
+					},
+				},
+			},
+		},
+	}
+	if err := SaveCachedQuota(pName, summary); err != nil {
+		t.Fatalf("SaveCachedQuota failed: %v", err)
+	}
+
+	details, ok := GetProfileFullQuotaDetailsFast(pName, "gemini-2.5-flash")
+	if !ok || details == nil {
+		t.Fatalf("expected details from stale cache, got ok=%v", ok)
+	}
+	if details.Fraction5H != 1.0 {
+		t.Errorf("expired 5h window should read 100%%, got %v", details.Fraction5H)
+	}
+	if details.ResetStr5H != "-" {
+		t.Errorf("full bucket should show no reset timer, got %q", details.ResetStr5H)
+	}
+	if details.CompactReset5H != "" {
+		t.Errorf("full bucket should have empty compact reset, got %q", details.CompactReset5H)
+	}
+	if details.FractionWeekly != 0.80 {
+		t.Errorf("live weekly window must stay untouched, got %v", details.FractionWeekly)
+	}
+
+	// Raw extraction (e.g. over a live fetch) consumes stored values as-is —
+	// the staleness rule belongs to the cache layer, not to live server data.
+	raw := ExtractModelQuotaDetails(summary, "gemini-2.5-flash")
+	if raw == nil || raw.Fraction5H != 0.30 {
+		t.Errorf("raw extraction must not normalize live summaries, got %+v", raw)
+	}
+}
+
+func TestGetCachedQuotaNormalizesExpiredWindows(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	pName := "work"
+	if _, err := Create(pName); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	summary := &QuotaSummary{
+		Groups: []QuotaGroup{
+			{
+				DisplayName: "Gemini Models",
+				Buckets: []QuotaBucket{
+					{BucketID: "5h", RemainingFraction: 0.30, ResetTime: time.Now().Add(-30 * time.Minute)},
+					{BucketID: "weekly", RemainingFraction: 0.80, ResetTime: time.Now().Add(48 * time.Hour)},
+				},
+			},
+		},
+	}
+	if err := SaveCachedQuota(pName, summary); err != nil {
+		t.Fatalf("SaveCachedQuota failed: %v", err)
+	}
+
+	cached, ok := GetCachedQuota(pName, 4*time.Hour)
+	if !ok || cached == nil {
+		t.Fatalf("expected cached summary, got ok=%v", ok)
+	}
+	b := cached.Groups[0].Buckets[0]
+	if b.RemainingFraction != 1.0 {
+		t.Errorf("expired cached window should read 100%%, got %v", b.RemainingFraction)
+	}
+	w := cached.Groups[0].Buckets[1]
+	if w.RemainingFraction != 0.80 {
+		t.Errorf("live cached window untouched, got %v", w.RemainingFraction)
+	}
+
+	// The write path must see stored values, not derived ones, so normalized
+	// numbers never get re-persisted as if they were raw server data.
+	raw, ok := getCachedQuotaRaw(pName, 4*time.Hour)
+	if !ok {
+		t.Fatalf("expected raw cached summary, got ok=%v", ok)
+	}
+	if raw.Groups[0].Buckets[0].RemainingFraction != 0.30 {
+		t.Errorf("raw cache must stay untouched, got %v", raw.Groups[0].Buckets[0].RemainingFraction)
+	}
+}

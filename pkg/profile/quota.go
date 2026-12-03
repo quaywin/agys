@@ -26,11 +26,11 @@ var httpClient = &http.Client{
 }
 
 const (
-	projectIDFilename               = "project_id"
-	emailFilename                   = "email"
-	quotaCacheFilename              = "quota_cache.json"
-	oauthTokenURL                   = "https://oauth2.googleapis.com/token"
-	minAntigravityQuotaClientVer    = "2.35.0"
+	projectIDFilename            = "project_id"
+	emailFilename                = "email"
+	quotaCacheFilename           = "quota_cache.json"
+	oauthTokenURL                = "https://oauth2.googleapis.com/token"
+	minAntigravityQuotaClientVer = "2.35.0"
 )
 
 var (
@@ -154,7 +154,7 @@ func UpdateCachedQuotaFractions(profileName, modelName string, details *ModelQuo
 	if profileName == "" || details == nil {
 		return nil
 	}
-	summary, ok := GetCachedQuota(profileName, 0)
+	summary, ok := getCachedQuotaRaw(profileName, 0)
 	if !ok || summary == nil {
 		summary = &QuotaSummary{
 			Groups: []QuotaGroup{
@@ -249,7 +249,35 @@ func UpdateCachedQuotaFractions(profileName, modelName string, details *ModelQuo
 
 // GetCachedQuota returns the cached quota summary if available. If maxAge > 0 and the cache is older than maxAge,
 // it returns (nil, false). If maxAge <= 0, it returns the summary regardless of age.
+// GetCachedQuota reads the cached quota summary with expired reset windows
+// normalized to fully available — a cached snapshot can predate a window
+// boundary, so its stored percentages go stale at the boundary.
 func GetCachedQuota(profileName string, maxAge time.Duration) (*QuotaSummary, bool) {
+	summary, ok := getCachedQuotaRaw(profileName, maxAge)
+	if !ok {
+		return nil, false
+	}
+	NormalizeQuotaSummary(summary)
+	return summary, true
+}
+
+// NormalizeQuotaSummary rewrites every bucket's remaining fraction through
+// EffectiveRemainingFraction (expired windows read as 100%).
+func NormalizeQuotaSummary(summary *QuotaSummary) {
+	if summary == nil {
+		return
+	}
+	for i := range summary.Groups {
+		for j := range summary.Groups[i].Buckets {
+			b := &summary.Groups[i].Buckets[j]
+			b.RemainingFraction = EffectiveRemainingFraction(b.RemainingFraction, b.ResetTime)
+		}
+	}
+}
+
+// getCachedQuotaRaw returns the cached summary exactly as stored — used by
+// write paths that must not persist derived (normalized) values.
+func getCachedQuotaRaw(profileName string, maxAge time.Duration) (*QuotaSummary, bool) {
 	if profileName == "" {
 		return nil, false
 	}
@@ -800,7 +828,9 @@ func ExtractModelQuotaDetails(summary *QuotaSummary, modelName string) *ModelQuo
 		}
 	}
 
-	// 2. Extract 5H and Weekly from matched group
+	// 2. Extract 5H and Weekly from matched group.
+	// Fractions are consumed as stored: cached summaries are already
+	// normalized at GetCachedQuota, and live fetches are trusted as-is.
 	if matchedGroup != nil {
 		details.GroupName = matchedGroup.DisplayName
 		for _, bucket := range matchedGroup.Buckets {
@@ -927,7 +957,6 @@ func GetProfileFullQuotaDetailsFast(profileName, modelName string) (*ModelQuotaD
 	return nil, false
 }
 
-
 func loadCodeAssist(ctx context.Context, accessToken string) (string, error) {
 	url := "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 
@@ -1010,6 +1039,17 @@ func retrieveUserQuotaSummary(ctx context.Context, accessToken, projectID string
 	}
 
 	return &summary, nil
+}
+
+// EffectiveRemainingFraction normalizes a stored remaining fraction against
+// its reset window: once the reset time has passed, the bucket is fully
+// available again, so any fraction stored from before the boundary (e.g. a
+// cached snapshot served up to 4h later) is stale and must read as 100%.
+func EffectiveRemainingFraction(fraction float64, resetTime time.Time) float64 {
+	if fraction >= 0 && fraction < 1.0 && !resetTime.IsZero() && time.Now().After(resetTime) {
+		return 1.0
+	}
+	return fraction
 }
 
 // FormatResetTime formats a reset timestamp into a human-readable remaining time string.
@@ -1189,10 +1229,10 @@ func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile st
 			// (e.g. fresh accounts with only weekly=1.0), avoiding misleading non-100% cross-window values.
 			isFallback5h := false
 			isFallbackWeekly := false
-			if b5h == nil && bWeekly != nil && bWeekly.RemainingFraction >= 1.0 {
+			if b5h == nil && bWeekly != nil && EffectiveRemainingFraction(bWeekly.RemainingFraction, bWeekly.ResetTime) >= 1.0 {
 				b5h = bWeekly
 				isFallback5h = true
-			} else if bWeekly == nil && b5h != nil && b5h.RemainingFraction >= 1.0 {
+			} else if bWeekly == nil && b5h != nil && EffectiveRemainingFraction(b5h.RemainingFraction, b5h.ResetTime) >= 1.0 {
 				bWeekly = b5h
 				isFallbackWeekly = true
 			}
@@ -1200,22 +1240,24 @@ func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile st
 			q5h := "N/A"
 			r5h := "-"
 			if b5h != nil {
-				pct := b5h.RemainingFraction * 100
-				bar := ProgressBar(b5h.RemainingFraction, 10)
+				frac := EffectiveRemainingFraction(b5h.RemainingFraction, b5h.ResetTime)
+				pct := frac * 100
+				bar := ProgressBar(frac, 10)
 				q5h = fmt.Sprintf("%5.1f%% [%s]", pct, bar)
 				if !isFallback5h {
-					r5h = FormatResetTime(b5h.ResetTime, b5h.RemainingFraction)
+					r5h = FormatResetTime(b5h.ResetTime, frac)
 				}
 			}
 
 			qWeekly := "N/A"
 			rWeekly := "-"
 			if bWeekly != nil {
-				pct := bWeekly.RemainingFraction * 100
-				bar := ProgressBar(bWeekly.RemainingFraction, 10)
+				frac := EffectiveRemainingFraction(bWeekly.RemainingFraction, bWeekly.ResetTime)
+				pct := frac * 100
+				bar := ProgressBar(frac, 10)
 				qWeekly = fmt.Sprintf("%5.1f%% [%s]", pct, bar)
 				if !isFallbackWeekly {
-					rWeekly = FormatResetTime(bWeekly.ResetTime, bWeekly.RemainingFraction)
+					rWeekly = FormatResetTime(bWeekly.ResetTime, frac)
 				}
 			}
 
@@ -1259,6 +1301,3 @@ func DetectDuplicateTokens() (map[string][]string, error) {
 
 	return duplicates, nil
 }
-
-
-

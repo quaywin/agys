@@ -44,9 +44,9 @@ type StatusLinePayload struct {
 	ConversationTitleAlt string  `json:"conversationTitle,omitempty"`
 	Title                string  `json:"title,omitempty"`
 	Cost                 float64 `json:"cost"`
-	Effort            string  `json:"effort,omitempty"`
-	ReasoningEffort   string  `json:"reasoning_effort,omitempty"`
-	Model             struct {
+	Effort               string  `json:"effort,omitempty"`
+	ReasoningEffort      string  `json:"reasoning_effort,omitempty"`
+	Model                struct {
 		ID          string `json:"id"`
 		DisplayName string `json:"display_name"`
 	} `json:"model"`
@@ -435,18 +435,17 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 					quotaDetails.Fraction5H = fb.Fraction5H
 					if !fb.ResetTime5H.IsZero() {
 						quotaDetails.ResetTime5H = fb.ResetTime5H
-						if fb.CompactReset5H != "" {
-							quotaDetails.CompactReset5H = fb.CompactReset5H
-						}
+						// Always overwrite, including "" for a full window, so a
+						// normalized (expired→100%) payload clears the cached
+						// countdown instead of leaving "100% (2h15m)" behind.
+						quotaDetails.CompactReset5H = fb.CompactReset5H
 					}
 				}
 				if fb.FractionWeekly >= 0 {
 					quotaDetails.FractionWeekly = fb.FractionWeekly
 					if !fb.ResetTimeWeekly.IsZero() {
 						quotaDetails.ResetTimeWeekly = fb.ResetTimeWeekly
-						if fb.CompactResetWeekly != "" {
-							quotaDetails.CompactResetWeekly = fb.CompactResetWeekly
-						}
+						quotaDetails.CompactResetWeekly = fb.CompactResetWeekly
 					}
 				}
 				if fb.GroupName != "" {
@@ -533,6 +532,11 @@ func parsePayloadQuota(quotaMap map[string]struct {
 	}
 	sort.Strings(keys)
 
+	// Raw (pre-normalization) weekly fraction, for the fresh-account synthesis
+	// gate below — a stale weekly bucket normalized to 100% must not fabricate
+	// a full 5H reading.
+	rawWeekly := -1.0
+
 	processKey := func(key string) {
 		q := quotaMap[key]
 		k := strings.ToLower(key)
@@ -561,11 +565,16 @@ func parsePayloadQuota(quotaMap map[string]struct {
 		}
 		is5HWin, isWeekly := classifyQuotaKeyWindow(k)
 		is5H := is5HWin || (strings.Contains(k, "gemini") && !isWeekly) || (strings.Contains(k, "3p") && !isWeekly)
+		// A window whose reset time already passed reads as fully available —
+		// the payload on disk can predate the boundary.
+		rawFrac := frac
+		frac = EffectiveRemainingFraction(frac, parsedReset)
 
 		if isWeekly && details.FractionWeekly < 0 {
 			details.FractionWeekly = frac
 			details.ResetTimeWeekly = parsedReset
 			details.CompactResetWeekly = FormatCompactResetTime(parsedReset, frac)
+			rawWeekly = rawFrac
 		} else if is5H && details.Fraction5H < 0 {
 			details.Fraction5H = frac
 			details.ResetTime5H = parsedReset
@@ -595,7 +604,10 @@ func parsePayloadQuota(quotaMap map[string]struct {
 		}
 	}
 
-	if details.Fraction5H < 0 && details.FractionWeekly >= 1.0 {
+	// Fresh-account synthesis: a genuinely full (raw) weekly without a 5H
+	// bucket reflects 100% 5H — but a stale weekly normalized to 100% above
+	// must not fabricate it.
+	if details.Fraction5H < 0 && rawWeekly >= 1.0 {
 		details.Fraction5H = 1.0
 	}
 

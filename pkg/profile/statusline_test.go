@@ -84,7 +84,7 @@ func TestHandleStatusLine(t *testing.T) {
 		"quota": {
 			"gemini-5h": {
 				"remaining_fraction": 0.85,
-				"reset_time": "2026-08-27T12:00:00Z"
+				"reset_time": "2099-01-01T00:00:00Z"
 			}
 		}
 	}`
@@ -314,7 +314,7 @@ func TestParsePayloadQuotaDisambiguation(t *testing.T) {
 		}{
 			"gemini-5h": {
 				RemainingFraction: 0.85,
-				ResetTime:         "2026-09-06T15:00:00Z",
+				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-weekly": {
 				RemainingFraction: 0.65,
@@ -607,15 +607,15 @@ func TestParsePayloadQuota_ModelDisambiguation(t *testing.T) {
 		}{
 			"3p-5h": {
 				RemainingFraction: 1.0,
-				ResetTime:         "2026-09-06T18:00:00Z",
+				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"3p-weekly": {
 				RemainingFraction: 1.0,
-				ResetTime:         "2026-09-13T18:00:00Z",
+				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-5h": {
 				RemainingFraction: 0.85,
-				ResetTime:         "2026-09-06T15:00:00Z",
+				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-weekly": {
 				RemainingFraction: 0.65,
@@ -905,8 +905,8 @@ func TestHandleStatusLine_HerdrSync(t *testing.T) {
 		"model": {"id": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash"},
 		"context_window": {"used_percentage": 12.0},
 		"quota": {
-			"gemini-5h": {"remaining_fraction": 0.91, "reset_time": "2026-09-19T10:00:00Z"},
-			"gemini-weekly": {"remaining_fraction": 0.77, "reset_time": "2026-09-26T10:00:00Z"}
+			"gemini-5h": {"remaining_fraction": 0.91, "reset_time": "2099-01-01T00:00:00Z"},
+			"gemini-weekly": {"remaining_fraction": 0.77, "reset_time": "2099-01-01T00:00:00Z"}
 		}
 	}`
 
@@ -983,5 +983,45 @@ func TestHandleStatusLine_Gemini4HydrogenXHigh_NoEffortDuplication(t *testing.T)
 	}
 }
 
+func TestParsePayloadQuotaStaleWeeklyNo5hSynthesis(t *testing.T) {
+	// A weekly-only payload whose window expired normalizes to 100% — but the
+	// fresh-account 5H synthesis must not fire off a normalized (not genuinely
+	// full) weekly reading.
+	payload := map[string]struct {
+		RemainingFraction    float64 `json:"remaining_fraction"`
+		RemainingFractionAlt float64 `json:"remainingFraction"`
+		ResetTime            string  `json:"reset_time"`
+		ResetTimeAlt         string  `json:"resetTime"`
+		ResetInSeconds       uint64  `json:"reset_in_seconds"`
+		ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
+	}{
+		"gemini-weekly": {
+			RemainingFraction: 0.50,
+			ResetTime:         "2020-01-01T00:00:00Z",
+		},
+	}
+	details := parsePayloadQuota(payload, "gemini-2.5-flash")
+	if details == nil {
+		t.Fatalf("expected details, got nil")
+	}
+	if details.FractionWeekly != 1.0 {
+		t.Errorf("expired weekly should normalize to 100%%, got %v", details.FractionWeekly)
+	}
+	if details.Fraction5H != -1.0 {
+		t.Errorf("normalized stale weekly must not synthesize 5H, got %v", details.Fraction5H)
+	}
 
-
+	// A genuinely full weekly (raw 1.0) still synthesizes the full 5H reading.
+	payload["gemini-weekly"] = struct {
+		RemainingFraction    float64 `json:"remaining_fraction"`
+		RemainingFractionAlt float64 `json:"remainingFraction"`
+		ResetTime            string  `json:"reset_time"`
+		ResetTimeAlt         string  `json:"resetTime"`
+		ResetInSeconds       uint64  `json:"reset_in_seconds"`
+		ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
+	}{RemainingFraction: 1.0, ResetTime: "2020-01-01T00:00:00Z"}
+	details = parsePayloadQuota(payload, "gemini-2.5-flash")
+	if details == nil || details.Fraction5H != 1.0 {
+		t.Errorf("genuinely full weekly should synthesize 5H=100%%, got %+v", details)
+	}
+}

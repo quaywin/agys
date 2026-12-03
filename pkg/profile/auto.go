@@ -49,6 +49,8 @@ func Calculate5HQuotaScore(summary *QuotaSummary) float64 {
 			d := strings.ToLower(strings.TrimSpace(bucket.DisplayName))
 			b := strings.ToLower(strings.TrimSpace(bucket.BucketID))
 			isGemini := !is3P && (isGroupGemini || IsGeminiModel(gName) || IsGeminiModel(gDesc) || IsGeminiModel(d) || IsGeminiModel(b))
+			// Fractions are consumed as stored: summaries from GetCachedQuota
+			// are pre-normalized, and live fetches are trusted as-is.
 
 			if is5H {
 				if bucket.RemainingFraction > bestAny5H {
