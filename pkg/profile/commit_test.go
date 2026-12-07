@@ -551,4 +551,85 @@ func TestRunAgyCommitCheck_EffortFallbackAndModelFallback(t *testing.T) {
 			t.Errorf("expected calls [%s, gemini-4-hydrogen], got %v", DefaultCommitModel, seenModels)
 		}
 	})
+
+	t.Run("falls back from low to medium effort on 503 capacity timeout", func(t *testing.T) {
+		if err := SaveCachedDiscoveredModels(&DiscoveredModels{
+			SchemaVersion:  ModelCacheSchemaVersion,
+			FetchedAt:      time.Now(),
+			LatestFlash:    DefaultGeminiModel,
+			LatestHydrogen: "gemini-4-hydrogen",
+			AllModels:      []string{"gemini-4-hydrogen"},
+			ModelEfforts: map[string][]string{
+				"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+			},
+		}); err != nil {
+			t.Fatalf("failed to seed model cache: %v", err)
+		}
+
+		var seenEfforts []string
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			effortVal := ""
+			for i := 0; i < len(extraArgs)-1; i++ {
+				if extraArgs[i] == "--effort" {
+					effortVal = extraArgs[i+1]
+				}
+			}
+			seenEfforts = append(seenEfforts, effortVal)
+			if effortVal == "low" {
+				return "", fmt.Errorf("agy execution failed: exit status 3 (error: print timeout after 30s; No capacity available for model gemini-4-hydrogen-low on the server)")
+			}
+			return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nfix: fallback effort medium\n", nil
+		}
+
+		res, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "", "", "")
+		if err != nil {
+			t.Fatalf("expected effort fallback to succeed, got error: %v", err)
+		}
+		if res.CommitMessage != "fix: fallback effort medium" {
+			t.Errorf("unexpected commit message: %q", res.CommitMessage)
+		}
+		if len(seenEfforts) != 2 || seenEfforts[0] != "low" || seenEfforts[1] != "medium" {
+			t.Errorf("expected efforts [low, medium], got %v", seenEfforts)
+		}
+	})
+
+	t.Run("does not override explicit --effort on timeout", func(t *testing.T) {
+		calls := 0
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			calls++
+			return "", fmt.Errorf("agy execution failed: exit status 3 (error: print timeout after 45s)")
+		}
+
+		_, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "gemini-4-hydrogen", "low", "")
+		if err == nil {
+			t.Fatalf("expected error when explicit effort times out")
+		}
+		if calls != 1 {
+			t.Errorf("expected single call when --effort is explicitly provided, got %d", calls)
+		}
+	})
+}
+
+func TestExtractAgyLogFailureHint(t *testing.T) {
+	profDir := t.TempDir()
+	logPath := filepath.Join(profDir, ".gemini", "antigravity-cli", "cli.log")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	logBody := `I1207 14:02:32.257229 403 machine_generate.go:596] Run: attempt 1 failed (transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-hydrogen-low on the server: UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-low on the server), retrying in 4s
+W1207 14:03:16.302830 1 poll.go:182] Print mode: print timeout after 45s
+`
+	if err := os.WriteFile(logPath, []byte(logBody), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	hint := extractAgyLogFailureHint(profDir, time.Now().Add(-10*time.Second))
+	if !strings.Contains(hint, "No capacity available for model gemini-4-hydrogen-low on the server") {
+		t.Errorf("expected capacity hint from cli.log, got %q", hint)
+	}
+
+	// Stale log file from before startedAt must be ignored
+	if stale := extractAgyLogFailureHint(profDir, time.Now().Add(1*time.Minute)); stale != "" {
+		t.Errorf("expected empty hint for stale cli.log, got %q", stale)
+	}
 }

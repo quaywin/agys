@@ -132,7 +132,7 @@ var commitCmd = &cobra.Command{
 		} else if commitNoCheck {
 			checkSummary = "Skipped (--no-check specified)."
 		} else {
-			checkCtx, cancelCheck := context.WithTimeout(cmd.Context(), 90*time.Second)
+			checkCtx, cancelCheck := context.WithTimeout(cmd.Context(), 120*time.Second)
 			result, err := profile.RunAgyCommitCheck(checkCtx, profileDir, stagedFiles, stagedDiff, stagedDiffStat, commitMsg, commitNoCheck, commitModel, commitEffort, commitPrompt)
 			cancelCheck()
 			if err != nil {

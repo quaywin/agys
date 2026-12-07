@@ -32,7 +32,8 @@ const (
 	quotaCacheFilename           = "quota_cache.json"
 	oauthTokenURL                = "https://oauth2.googleapis.com/token"
 	minAntigravityQuotaClientVer = "2.35.0"
-	tierCacheTTL                 = 6 * time.Hour
+	// TierCacheTTL defines how long cached profile subscription tier metadata stays fresh.
+	TierCacheTTL = 6 * time.Hour
 )
 
 var loadCodeAssistURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
@@ -732,7 +733,7 @@ func SaveCachedTier(profileName string, info *ProfileTierInfo) error {
 // FetchProfileTier returns the profile's plan/tier label ("Free", "Pro", "Pro Trial", "Ultra", etc.),
 // using cached tier metadata when fresh (< 6h) or querying loadCodeAssist otherwise.
 func FetchProfileTier(ctx context.Context, profileName string) (string, error) {
-	if cached, ok := GetCachedTier(profileName, tierCacheTTL); ok {
+	if cached, ok := GetCachedTier(profileName, TierCacheTTL); ok {
 		return cached, nil
 	}
 

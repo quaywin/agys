@@ -10,13 +10,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 const (
-	MaxDiffBytesForPrompt = 16000 // 16 KB total limit for compact prompt context
-	MaxPerFileDiffBytes   = 3000  // 3 KB limit per file
-	DefaultCommitModel    = "gpt-oss-120b-medium"
-	DefaultCommitEffort   = "low"
+	MaxDiffBytesForPrompt   = 16000 // 16 KB total limit for compact prompt context
+	MaxPerFileDiffBytes     = 3000  // 3 KB limit per file
+	DefaultCommitModel      = "gpt-oss-120b-medium"
+	DefaultCommitEffort     = "low"
+	defaultAgyPrintTimeout  = 45 * time.Second
+	fallbackAttemptTimeout  = 30 * time.Second
 )
 
 // CommitCheckResult holds the parsed output from agy code review and commit message generation.
@@ -543,7 +546,14 @@ func ExecAgyPrompt(ctx context.Context, profileDir string, prompt string, extraA
 
 	args := []string{"-p", prompt, "--dangerously-skip-permissions", "--disable-slash-commands"}
 	if !hasTimeout {
-		args = append(args, "--print-timeout=45s")
+		printTimeout := defaultAgyPrintTimeout
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline) - 2*time.Second
+			if rem >= 5*time.Second && rem < printTimeout {
+				printTimeout = rem
+			}
+		}
+		args = append(args, fmt.Sprintf("--print-timeout=%ds", int(printTimeout.Seconds())))
 	}
 	if len(extraArgs) > 0 {
 		args = append(args, extraArgs...)
@@ -577,12 +587,14 @@ func ExecAgyPrompt(ctx context.Context, profileDir string, prompt string, extraA
 		expectedRefreshToken = initTok.Token.RefreshToken
 	}
 
+	startedAt := time.Now()
 	err := execCmd.Run()
 	SyncKeychainTokenToDisk(profileDir, expectedRefreshToken)
 
 	outStr := stdoutBuf.String()
 	if err != nil {
 		errStr := strings.TrimSpace(stderrBuf.String())
+		logHint := extractAgyLogFailureHint(profileDir, startedAt)
 		if errStr != "" {
 			// Extract high-signal error marker from agy 1.1.28+ (e.g. "error: ...")
 			if idx := strings.Index(strings.ToLower(errStr), "error:"); idx != -1 {
@@ -590,14 +602,83 @@ func ExecAgyPrompt(ctx context.Context, profileDir string, prompt string, extraA
 				if lineEnd := strings.Index(errorPart, "\n"); lineEnd != -1 {
 					errorPart = strings.TrimSpace(errorPart[:lineEnd])
 				}
+				if logHint != "" && !strings.Contains(strings.ToLower(errorPart), strings.ToLower(logHint)) {
+					return outStr, fmt.Errorf("agy execution failed: %w (%s; %s)", err, errorPart, logHint)
+				}
 				return outStr, fmt.Errorf("agy execution failed: %w (%s)", err, errorPart)
 			}
+			if logHint != "" {
+				return outStr, fmt.Errorf("agy execution failed: %w (%s; %s)", err, errStr, logHint)
+			}
 			return outStr, fmt.Errorf("agy execution failed: %w (%s)", err, errStr)
+		}
+		if logHint != "" {
+			return outStr, fmt.Errorf("agy execution failed: %w (%s)", err, logHint)
 		}
 		return outStr, fmt.Errorf("agy execution failed: %w", err)
 	}
 
 	return outStr, nil
+}
+
+func extractAgyLogFailureHint(profileDir string, startedAt time.Time) string {
+	if profileDir == "" {
+		return ""
+	}
+	logPath := filepath.Join(profileDir, ".gemini", "antigravity-cli", "cli.log")
+	info, err := os.Stat(logPath)
+	if err != nil || info.ModTime().Before(startedAt.Add(-2*time.Second)) {
+		return ""
+	}
+	f, err := os.Open(logPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	const maxTailBytes int64 = 16 * 1024
+	offset := int64(0)
+	if info.Size() > maxTailBytes {
+		offset = info.Size() - maxTailBytes
+	}
+	if _, err := f.Seek(offset, 0); err != nil {
+		return ""
+	}
+	var tail bytes.Buffer
+	if _, err := tail.ReadFrom(f); err != nil {
+		return ""
+	}
+
+	lines := strings.Split(tail.String(), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		if !strings.Contains(lower, "no capacity available") &&
+			!strings.Contains(lower, "resource_exhausted") &&
+			!strings.Contains(lower, "code 503") &&
+			!strings.Contains(lower, "http 503") &&
+			!strings.Contains(lower, "http 429") {
+			continue
+		}
+		if idx := strings.Index(line, "No capacity available"); idx != -1 {
+			msg := strings.TrimSuffix(line[idx:], ")")
+			if cut := strings.Index(msg, "), retrying in"); cut != -1 {
+				msg = msg[:cut]
+			}
+			if cut := strings.Index(msg, ": UNAVAILABLE"); cut != -1 {
+				msg = msg[:cut]
+			}
+			return strings.TrimSpace(msg)
+		}
+		if idx := strings.Index(line, "] "); idx != -1 {
+			return strings.TrimSpace(line[idx+2:])
+		}
+		return line
+	}
+	return ""
 }
 
 // ResolveDefaultCommitModel returns gpt-oss-120b-medium if discovered (or when no cache exists),
@@ -675,6 +756,57 @@ func stripEffortArg(args []string) ([]string, bool) {
 	return stripped, removed
 }
 
+func isCapacityOrTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "print timeout") ||
+		strings.Contains(msg, "no capacity available") ||
+		strings.Contains(msg, "code 503") ||
+		strings.Contains(msg, "http 503") ||
+		strings.Contains(msg, "unavailable") ||
+		strings.Contains(msg, "resource_exhausted") ||
+		strings.Contains(msg, "429")
+}
+
+func buildEffortFallbackLevels(model, explicitEffort string) []string {
+	if strings.TrimSpace(explicitEffort) != "" || model == "" {
+		return nil
+	}
+	base, embedded := SplitModelAndEffort(model)
+	if embedded != "" || !ModelSupportsEffort(base) {
+		return nil
+	}
+	supported := GetSupportedEfforts(base)
+	supportedSet := make(map[string]bool, len(supported))
+	for _, s := range supported {
+		supportedSet[s] = true
+	}
+	var levels []string
+	for _, candidate := range []string{"medium", "high"} {
+		if candidate != DefaultCommitEffort && (len(supported) == 0 || supportedSet[candidate]) {
+			levels = append(levels, candidate)
+		}
+	}
+	return levels
+}
+
+type commitAttemptSpec struct {
+	model        string
+	effort       string
+	capacityOnly bool
+}
+
+func extractModelFlagValue(args []string) string {
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "--model" {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
 func execCommitPromptWithEffortFallback(ctx context.Context, profileDir string, prompt string, args []string, explicitEffort string) (string, error) {
 	outStr, err := execAgyPromptFunc(ctx, profileDir, prompt, args...)
 	if err != nil && strings.TrimSpace(explicitEffort) == "" && ctx.Err() == nil && isEffortUnsupportedError(err) {
@@ -734,38 +866,67 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 		promptBuilder.WriteString("COMMIT_MESSAGE:\n<conventional commit title>\n\n- <bullet point 1>\n- <bullet point 2>\n")
 	}
 
-	extraArgs := BuildCommitCheckArgs(model, effort)
-	usedModel := ""
-	for i := 0; i < len(extraArgs)-1; i++ {
-		if extraArgs[i] == "--model" {
-			usedModel = extraArgs[i+1]
-			break
-		}
-	}
+	primaryArgs := BuildCommitCheckArgs(model, effort)
+	usedModel := extractModelFlagValue(primaryArgs)
 
-	outStr, err := execCommitPromptWithEffortFallback(ctx, profileDir, promptBuilder.String(), extraArgs, effort)
-	if err != nil && strings.TrimSpace(model) == "" && ctx.Err() == nil {
+	attempts := []commitAttemptSpec{{model: model, effort: effort}}
+	for _, altEff := range buildEffortFallbackLevels(usedModel, effort) {
+		attempts = append(attempts, commitAttemptSpec{model: usedModel, effort: altEff, capacityOnly: true})
+	}
+	if strings.TrimSpace(model) == "" {
 		fallbackModel := GetLatestGeminiModel()
 		if fallbackModel != "" && fallbackModel != usedModel {
-			fmt.Fprintf(os.Stderr, "[agys] Default commit model %q failed (%v); falling back to %s...\n", usedModel, err, fallbackModel)
-			fallbackArgs := BuildCommitCheckArgs(fallbackModel, effort)
-			fbOut, fbErr := execCommitPromptWithEffortFallback(ctx, profileDir, promptBuilder.String(), fallbackArgs, effort)
-			if fbErr == nil {
-				res := ParseCommitCheckResult(fbOut, userMsg)
-				return &res, nil
+			attempts = append(attempts, commitAttemptSpec{model: fallbackModel, effort: effort})
+			for _, altEff := range buildEffortFallbackLevels(fallbackModel, effort) {
+				attempts = append(attempts, commitAttemptSpec{model: fallbackModel, effort: altEff, capacityOnly: true})
 			}
-			return nil, fmt.Errorf("%w (fallback %s failed: %v)", err, fallbackModel, fbErr)
 		}
-	}
-	if err != nil {
-		if strings.TrimSpace(outStr) == "" {
-			return nil, err
-		}
-		return nil, fmt.Errorf("%w (output: %s)", err, strings.TrimSpace(outStr))
 	}
 
-	res := ParseCommitCheckResult(outStr, userMsg)
-	return &res, nil
+	prompt := promptBuilder.String()
+	var firstErr error
+	var lastOut string
+	var lastErr error
+
+	for idx, spec := range attempts {
+		if idx > 0 {
+			if ctx.Err() != nil {
+				break
+			}
+			if spec.capacityOnly && !isCapacityOrTimeoutError(lastErr) {
+				continue
+			}
+			label := spec.model
+			if spec.effort != "" {
+				label += " --effort " + spec.effort
+			}
+			fmt.Fprintf(os.Stderr, "[agys] Commit check failed (%v); falling back to %s...\n", lastErr, label)
+		}
+
+		args := BuildCommitCheckArgs(spec.model, spec.effort)
+		if idx < len(attempts)-1 {
+			args = append(args, fmt.Sprintf("--print-timeout=%ds", int(fallbackAttemptTimeout.Seconds())))
+		}
+
+		outStr, err := execCommitPromptWithEffortFallback(ctx, profileDir, prompt, args, spec.effort)
+		if err == nil {
+			res := ParseCommitCheckResult(outStr, userMsg)
+			return &res, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		lastErr = err
+		lastOut = outStr
+	}
+
+	if firstErr != nil && lastErr != nil && firstErr != lastErr {
+		return nil, fmt.Errorf("%w (fallback failed: %v)", firstErr, lastErr)
+	}
+	if strings.TrimSpace(lastOut) == "" {
+		return nil, firstErr
+	}
+	return nil, fmt.Errorf("%w (output: %s)", firstErr, strings.TrimSpace(lastOut))
 }
 
 // ContainsSecurityRisk inspects the code review summary for indicators of leaked secrets, credentials, or critical vulnerabilities.

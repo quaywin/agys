@@ -71,7 +71,8 @@ herdr plugin install quaywin/agys
 ## ✨ Features
 
 - **Dynamic `$HOME` Sandboxing**: Complete environment isolation per profile (`~/.agys/profiles/<profile>/`) with automatic Keychain token protection.
-- **Real-Time 5H & Weekly Quota HUD**: Parallel model quota tracking across all configured accounts powered by the `daily-cloudcode-pa` endpoint.
+- **Real-Time 5H & Weekly Quota HUD**: Parallel model quota & plan tier (`Free`, `Pro`, `Pro Trial`, `Ultra`) tracking across all configured accounts powered by the `daily-cloudcode-pa` endpoint.
+- **Profile Enable / Disable (`agys disable` / `agys enable`)**: Temporarily pause accounts from `auto` selection, `agys run -a`, `agys quota`, background keepalive, and direct launches without deleting credentials.
 - **Smart Auto Profile Selection**: Automatically routes commands to the profile with the best 5-hour Gemini quota, respecting custom priority weights (`agys priority set`).
 - **System Health Doctor (`agys doctor`)**: Diagnostic audit of `agy` binaries, OAuth tokens, expiry, Keychain isolation, model discovery, and Herdr socket RPC.
 - **Multi-Profile MCP Management (`agys mcp`)**: Inspect and synchronize Model Context Protocol servers across profiles (`agys mcp sync`).
@@ -126,18 +127,31 @@ agys add work
 agys add personal
 ```
 
-### 2. List Profiles & View Google Accounts
-Display all configured profiles with their Google Account emails and priority weights:
+### 2. List Profiles, Status & Plan Tiers (`agys list`)
+Display all configured profiles in a compact table showing their active/disabled status, subscription tier (`Free`, `Pro`, `Pro Trial`, `Ultra`), priority weights, Google Account email, and CLI/IDE config state:
 
 ```bash
 agys list
-# Active Profiles:
-#   - personal (user.personal@gmail.com) [prio: 0] (/Users/user/.agys/profiles/personal)
-#   - work (user.work@company.com) (default) [prio: 10] (/Users/user/.agys/profiles/work)
+# Profiles:
+# PROFILE   STATUS            TIER       PRIO  EMAIL                 CONFIG
+# personal  active            Free       5     user.personal@gmail   CLI
+# work      active (default)  Pro Trial  10    user.work@company     CLI, IDE
+# backup    disabled          Pro        0     user.backup@gmail     CLI
 
-# Or show a compact quota summary directly in list view:
+# Or show a compact quota summary directly in list view (skips API calls for disabled profiles):
 agys list -q
 # or: agys ls --quota
+```
+
+### 2b. Enable / Disable Profiles (`agys disable` / `agys enable`)
+Temporarily exclude one or more profiles from `auto` selection, `agys run -a`, `agys quota`, token keepalive, and direct execution (`run`, `ide`, `gui`, `acp`, `remote`, `ssh`, `commit`) without deleting credentials or history:
+
+```bash
+# Disable one or more profiles (also clears default if disabling the current default)
+agys disable backup legacy
+
+# Re-enable profile(s)
+agys enable backup
 ```
 
 ### 3. Check Quota HUD (`agys quota`)
@@ -366,6 +380,8 @@ agys commit -m "feat(auth): support multi-account token refresh"
 agys commit --dry-run
 ```
 
+> **Automatic Capacity & Effort Fallback**: When `--effort` is not pinned, `agys commit` defaults to `low` for speed and automatically falls back across supported effort levels (`medium` -> `high`) or to the latest discovered Gemini model if a model pool hits `503 No capacity available` or times out.
+
 ---
 
 ## ⚙️ Profile & Ecosystem Management
@@ -504,10 +520,13 @@ agys models --refresh # or -r
 ```text
 ~/.agys/
 ├── current                  # Active default profile setting (created by `agys use`)
+├── disabled.json            # Disabled profile states (managed by `agys disable` / `agys enable`)
+├── models_cache.json        # Cached discovered AI models and supported efforts
 ├── priorities.json          # Configured profile priorities (created by `agys priority set`)
 └── profiles/                # Base directory storing isolated sandboxes
     ├── work/                # Isolated HOME directory for profile "work"
     │   ├── .gemini/         # Antigravity CLI credentials, config, transcript
+    │   ├── tier_cache.json  # Cached subscription tier metadata (6h TTL)
     │   └── ide-data/        # Antigravity IDE isolated user-data-dir
     └── personal/            # Isolated HOME directory for profile "personal"
 ```
@@ -524,6 +543,7 @@ Usage:
   agys [command]
 
 Available Commands:
+  acp              Start the Agent Client Protocol (ACP) server with profile isolation
   add              Create a new profile and authenticate via agy
   alias            Generate shell aliases for configured profiles
   auto             Execute agy command automatically using profile with the best 5h Gemini quota
@@ -531,13 +551,18 @@ Available Commands:
   commit           Check staged git files with AI and commit using auto-selected or specified profile
   completion       Generate shell completion scripts (bash, zsh, fish, powershell)
   delete           Delete a profile directory (alias: rm)
+  disable          Disable one or more profiles from selection and execution
+  doctor           Perform diagnostic health checks on agys, agy CLI, profiles, and Herdr integration (alias: health)
+  enable           Re-enable one or more disabled profiles
   export           Export a profile to a gzipped tar archive
   gui              Launch Antigravity 2.0 Desktop App GUI with isolated profile settings
   herdr            Manage Herdr multi-agent workspace integration (configure, status, uninstall)
   herdr-hook       Handle Herdr multi-agent lifecycle integration hooks (Internal / Automatic)
   ide              Launch standalone Antigravity IDE isolated to a profile
   import           Import a profile from a gzipped tar archive
-  list             List all active profile directories (alias: ls)
+  list             List all configured profiles and their status (alias: ls)
+  mcp              Manage and synchronize MCP (Model Context Protocol) servers across profiles
+  models           List and auto-detect available AI models from agy
   plugin           Manage plugins across isolated profiles (install, list, uninstall)
   priority         Manage profile priorities for auto profile selection (alias: prio, p)
   quota            Check model quota and usage for profile(s) (alias: q)
