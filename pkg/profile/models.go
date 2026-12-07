@@ -15,7 +15,7 @@ import (
 
 const (
 	// DefaultGeminiModel is the hardcoded fallback Gemini model if no discovery has occurred and offline.
-	DefaultGeminiModel = "gemini-3.8-flash"
+	DefaultGeminiModel = "gemini-4-hydrogen"
 	// DefaultHydrogenModel is the hardcoded fallback Gemini 4 Hydrogen flagship model.
 	DefaultHydrogenModel = "gemini-4-hydrogen"
 	// DefaultGeminiEffort is the default reasoning effort for Gemini models.
@@ -504,12 +504,32 @@ func GetOrRefreshModels() *DiscoveredModels {
 	}
 }
 
+func containsModelCaseInsensitive(models []string, target string) bool {
+	for _, m := range models {
+		if strings.EqualFold(m, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetLatestGeminiModel returns the highest discovered Gemini Flash model,
-// automatically detecting newer versions (3.8, 3.9, 4.0, etc.) from `agy`.
+// falling back to discovered Hydrogen/Pro models if no Flash model is available in `agy`.
 func GetLatestGeminiModel() string {
 	dm := GetOrRefreshModels()
-	if dm != nil && dm.LatestFlash != "" {
-		return dm.LatestFlash
+	if dm != nil {
+		if dm.LatestFlash != "" && (len(dm.AllModels) == 0 || containsModelCaseInsensitive(dm.AllModels, dm.LatestFlash)) {
+			return dm.LatestFlash
+		}
+		if dm.LatestHydrogen != "" {
+			return dm.LatestHydrogen
+		}
+		if dm.LatestPro != "" {
+			return dm.LatestPro
+		}
+		if len(dm.AllModels) > 0 {
+			return dm.AllModels[0]
+		}
 	}
 	return DefaultGeminiModel
 }
@@ -609,8 +629,12 @@ func IsOrchestratorModel(modelName string) bool {
 	return strings.Contains(strings.ToLower(strings.TrimSpace(modelName)), "orchestrator")
 }
 
+var standardEffortGeminiModelRegex = regexp.MustCompile(`(?i)^gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?-(flash|pro|hydrogen|carbon|neon|argon)$`)
+
 // ModelSupportsEffort returns true if the specified model supports the `--effort` reasoning flag
-// (e.g. Gemini 3.x Flash/Pro, Gemini 4.x Hydrogen/Carbon/Neon/Argon).
+// (e.g. Gemini 3.x Flash/Pro, Gemini 4.x Hydrogen/Carbon/Neon/Argon, or models with discovered effort variants).
+// Specialized or variant-suffixed models such as gemini-4-hydrogen-sonar or gemini-3-pro-image return false
+// unless explicitly listed with effort variants in discovered models.
 func ModelSupportsEffort(model string) bool {
 	base, _ := SplitModelAndEffort(model)
 	m := strings.ToLower(strings.TrimSpace(base))
@@ -620,14 +644,22 @@ func ModelSupportsEffort(model string) bool {
 	if IsClaudeModel(m) || IsOpenAIModel(m) || strings.Contains(m, "deepseek") || strings.Contains(m, "qwen") || IsOrchestratorModel(m) {
 		return false
 	}
-	if strings.Contains(m, "flash") || strings.Contains(m, "hydrogen") || strings.Contains(m, "carbon") || strings.Contains(m, "neon") || strings.Contains(m, "argon") {
+	if dm := ReadCachedDiscoveredModels(); dm != nil {
+		if len(dm.ModelEfforts[m]) > 0 {
+			return true
+		}
+		if dm.SchemaVersion >= ModelCacheSchemaVersion && len(dm.ModelEfforts) > 0 && containsModelCaseInsensitive(dm.AllModels, m) {
+			return false
+		}
+	}
+	switch m {
+	case "flash", "hydrogen", "carbon", "neon", "argon", "pro":
 		return true
 	}
-	if v, ok := ExtractGeminiVersion(m); ok && v.Major >= 3 {
-		return true
-	}
-	if dm := ReadCachedDiscoveredModels(); dm != nil && len(dm.ModelEfforts[m]) > 1 {
-		return true
+	if standardEffortGeminiModelRegex.MatchString(m) {
+		if v, ok := ExtractGeminiVersion(m); ok && v.Major >= 3 {
+			return true
+		}
 	}
 	return false
 }
@@ -649,20 +681,6 @@ func GetSupportedEfforts(model string) []string {
 		return []string{"low", "medium", "high", "xhigh"}
 	}
 	return []string{"low", "medium", "high"}
-}
-
-// ModelSupportsEffortLevel reports whether model accepts the given reasoning effort level.
-func ModelSupportsEffortLevel(model, effort string) bool {
-	eff := strings.ToLower(strings.TrimSpace(effort))
-	if eff == "" {
-		return false
-	}
-	for _, supported := range GetSupportedEfforts(model) {
-		if supported == eff {
-			return true
-		}
-	}
-	return false
 }
 
 // ClampEffortForModel ensures a resolved or cached effort is valid for model,

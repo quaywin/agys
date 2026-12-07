@@ -600,12 +600,28 @@ func ExecAgyPrompt(ctx context.Context, profileDir string, prompt string, extraA
 	return outStr, nil
 }
 
+// ResolveDefaultCommitModel returns gpt-oss-120b-medium if discovered (or when no cache exists),
+// falling back immediately to the latest discovered Gemini model when gpt-oss-120b is absent in agy.
+func ResolveDefaultCommitModel() string {
+	defaultBase, _ := SplitModelAndEffort(DefaultCommitModel)
+	if dm := ReadCachedDiscoveredModels(); dm != nil && len(dm.AllModels) > 0 {
+		if containsModelCaseInsensitive(dm.AllModels, DefaultCommitModel) ||
+			(defaultBase != "" && containsModelCaseInsensitive(dm.AllModels, defaultBase)) {
+			return DefaultCommitModel
+		}
+		if latest := GetLatestGeminiModel(); latest != "" {
+			return latest
+		}
+	}
+	return DefaultCommitModel
+}
+
 // BuildCommitCheckArgs builds `--model` and `--effort` arguments for agy commit checks safely,
-// defaulting to gpt-oss-120b-medium (to preserve Gemini quota), resolving aliases,
-// skipping effort injection for non-effort or variant-suffixed models, and clamping unsupported efforts.
+// preferring gpt-oss-120b-medium when available (or latest discovered Gemini model otherwise),
+// resolving aliases, skipping effort injection for non-effort or variant-suffixed models, and clamping unsupported efforts.
 func BuildCommitCheckArgs(model string, effort string) []string {
 	if model == "" {
-		model = DefaultCommitModel
+		model = ResolveDefaultCommitModel()
 	} else if model == "latest" || model == "auto" {
 		model = GetLatestGeminiModel()
 	} else if resolvedAlias := ResolveModelAlias(model); resolvedAlias != "" {
@@ -627,6 +643,46 @@ func BuildCommitCheckArgs(model string, effort string) []string {
 		extraArgs = append(extraArgs, "--effort", ClampEffortForModel(baseModel, DefaultCommitEffort))
 	}
 	return extraArgs
+}
+
+var execAgyPromptFunc = ExecAgyPrompt
+
+func isEffortUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "--effort") && strings.Contains(msg, "is not supported for model")
+}
+
+func stripEffortArg(args []string) ([]string, bool) {
+	stripped := make([]string, 0, len(args))
+	removed := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--effort" {
+			removed = true
+			if i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(args[i], "--effort=") {
+			removed = true
+			continue
+		}
+		stripped = append(stripped, args[i])
+	}
+	return stripped, removed
+}
+
+func execCommitPromptWithEffortFallback(ctx context.Context, profileDir string, prompt string, args []string, explicitEffort string) (string, error) {
+	outStr, err := execAgyPromptFunc(ctx, profileDir, prompt, args...)
+	if err != nil && strings.TrimSpace(explicitEffort) == "" && ctx.Err() == nil && isEffortUnsupportedError(err) {
+		if strippedArgs, removed := stripEffortArg(args); removed {
+			return execAgyPromptFunc(ctx, profileDir, prompt, strippedArgs...)
+		}
+	}
+	return outStr, err
 }
 
 // RunAgyCommitCheck performs the AI review and/or commit message generation using the specified profile.
@@ -679,14 +735,21 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 	}
 
 	extraArgs := BuildCommitCheckArgs(model, effort)
+	usedModel := ""
+	for i := 0; i < len(extraArgs)-1; i++ {
+		if extraArgs[i] == "--model" {
+			usedModel = extraArgs[i+1]
+			break
+		}
+	}
 
-	outStr, err := ExecAgyPrompt(ctx, profileDir, promptBuilder.String(), extraArgs...)
+	outStr, err := execCommitPromptWithEffortFallback(ctx, profileDir, promptBuilder.String(), extraArgs, effort)
 	if err != nil && strings.TrimSpace(model) == "" && ctx.Err() == nil {
 		fallbackModel := GetLatestGeminiModel()
-		if fallbackModel != "" && fallbackModel != DefaultCommitModel {
-			fmt.Fprintf(os.Stderr, "[agys] Default commit model %q failed (%v); falling back to %s...\n", DefaultCommitModel, err, fallbackModel)
+		if fallbackModel != "" && fallbackModel != usedModel {
+			fmt.Fprintf(os.Stderr, "[agys] Default commit model %q failed (%v); falling back to %s...\n", usedModel, err, fallbackModel)
 			fallbackArgs := BuildCommitCheckArgs(fallbackModel, effort)
-			fbOut, fbErr := ExecAgyPrompt(ctx, profileDir, promptBuilder.String(), fallbackArgs...)
+			fbOut, fbErr := execCommitPromptWithEffortFallback(ctx, profileDir, promptBuilder.String(), fallbackArgs, effort)
 			if fbErr == nil {
 				res := ParseCommitCheckResult(fbOut, userMsg)
 				return &res, nil

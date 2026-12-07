@@ -213,6 +213,11 @@ func findModelFlagInArgs(args []string) string {
 }
 
 var agySubcommandVerbCompletions = map[string][]string{
+	"conversations": {
+		"list\tList saved conversations and disk usage",
+		"clean\tDelete old or specific saved conversations",
+		"compact\tShrink idle conversations with backups",
+	},
 	"plugin": {
 		"list\tList installed plugins",
 		"import\tImport plugins from gemini or claude",
@@ -234,19 +239,6 @@ var agySubcommandVerbCompletions = map[string][]string{
 		"start\tRegister and start the remote-control daemon",
 		"status\tShow the remote-control daemon status",
 		"stop\tStop the daemon and unregister it",
-	},
-	"auth": {
-		"login\tSign in interactively",
-		"logout\tSign out and purge cached credentials",
-		"status\tShow authentication status",
-		"token\tPrint current auth token",
-		"refresh\tRefresh OAuth access token",
-	},
-	"config": {
-		"list\tList configuration settings",
-		"get\tGet a configuration value",
-		"set\tSet a configuration value",
-		"path\tPrint settings.json path",
 	},
 }
 
@@ -327,7 +319,6 @@ func CompleteAgyArgs(args []string, toComplete string) ([]string, cobra.ShellCom
 			"--log-file=\tOverride CLI log file path",
 			"-h\tShow help",
 			"--help\tShow help",
-			"-v\tShow version",
 			"--version\tShow version",
 		}
 		return flags, cobra.ShellCompDirectiveNoFileComp
@@ -349,10 +340,9 @@ func CompleteAgyArgs(args []string, toComplete string) ([]string, cobra.ShellCom
 	subcmds := []string{
 		"acp\tStart Agent Client Protocol (ACP) stdio server",
 		"agent\tList available agents",
-		"agents\tList active subagents",
-		"auth\tManage account authentication",
+		"agents\tList available agents",
 		"changelog\tView recent release notes",
-		"config\tView or edit configuration settings",
+		"conversations\tManage saved conversations (list, clean, compact)",
 		"help\tShow help for subcommands",
 		"install\tConfigure environment paths and shell settings",
 		"mcp\tManage MCP servers (add, remove, list, enable, disable)",
@@ -362,6 +352,7 @@ func CompleteAgyArgs(args []string, toComplete string) ([]string, cobra.ShellCom
 		"plugins\tAlias for plugin",
 		"remote-control\tManage the remote-control background daemon",
 		"update\tUpdate CLI",
+		"usage\tShow account quota usage",
 	}
 	return subcmds, cobra.ShellCompDirectiveNoFileComp
 }

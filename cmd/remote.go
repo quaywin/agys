@@ -84,14 +84,7 @@ func runRemoteStart(cmd *cobra.Command, profileName string) error {
 		_, _ = profile.StopRemoteDaemon(targetProfile)
 	}
 
-	extraArgs := EnsureDefaultModelAndEffort(nil)
-	if !profile.IsAuto(targetProfile) {
-		if pDir, dirErr := profile.GetProfileDir(targetProfile); dirErr == nil {
-			activeModel, activeEffort := profile.ResolveActiveModelAndEffort(pDir, "", "")
-			extraArgs = EnsureDefaultModelAndEffortWithOptions(nil, activeModel, activeEffort)
-		}
-	}
-	info, err := profile.StartRemoteDaemon(cmd.Context(), targetProfile, remotePort, remoteName, remoteSkipPermissions, remoteForeground, extraArgs)
+	info, err := profile.StartRemoteDaemon(cmd.Context(), targetProfile, remoteName, remoteSkipPermissions, remoteForeground, nil)
 	if err != nil {
 		return err
 	}
@@ -101,7 +94,9 @@ func runRemoteStart(cmd *cobra.Command, profileName string) error {
 	}
 
 	fmt.Printf("\n[agys] Remote Control daemon started for profile %q (PID: %d)\n", info.Profile, info.PID)
-	fmt.Printf("  ➜ Local Web UI:    http://localhost:%d\n", info.Port)
+	if info.Port > 0 {
+		fmt.Printf("  ➜ Local Web UI:    http://localhost:%d\n", info.Port)
+	}
 	fmt.Printf("  ➜ Cloud Portal:    https://antigravity.google\n")
 	if info.Name != "" {
 		fmt.Printf("  ➜ Instance Name:   %s\n", info.Name)
@@ -132,8 +127,10 @@ var remoteStopCmd = &cobra.Command{
 				_, stopErr := profile.StopRemoteDaemon(d.Profile)
 				if stopErr != nil {
 					fmt.Fprintf(os.Stderr, "Failed to stop daemon for %q: %v\n", d.Profile, stopErr)
-				} else {
+				} else if d.Port > 0 {
 					fmt.Printf("[agys] Stopped Remote Control daemon for profile %q (PID: %d, Port: %d)\n", d.Profile, d.PID, d.Port)
+				} else {
+					fmt.Printf("[agys] Stopped Remote Control daemon for profile %q (PID: %d)\n", d.Profile, d.PID)
 				}
 			}
 			return nil
@@ -159,7 +156,11 @@ var remoteStopCmd = &cobra.Command{
 			return err
 		}
 
-		fmt.Printf("[agys] Stopped Remote Control daemon for profile %q (PID: %d, Port: %d)\n", info.Profile, info.PID, info.Port)
+		if info.Port > 0 {
+			fmt.Printf("[agys] Stopped Remote Control daemon for profile %q (PID: %d, Port: %d)\n", info.Profile, info.PID, info.Port)
+		} else {
+			fmt.Printf("[agys] Stopped Remote Control daemon for profile %q (PID: %d)\n", info.Profile, info.PID)
+		}
 		return nil
 	},
 }
@@ -184,12 +185,19 @@ var remoteStatusCmd = &cobra.Command{
 		fmt.Printf("%-20s %-8s %-7s %-6s %-25s %-10s %s\n", "PROFILE", "STATUS", "PID", "PORT", "LOCAL URL", "UPTIME", "INSTANCE NAME")
 		for _, d := range daemons {
 			uptime := time.Since(d.StartedAt).Round(time.Second).String()
-			localURL := fmt.Sprintf("http://localhost:%d", d.Port)
+			localURL := "-"
+			if d.Port > 0 {
+				localURL = fmt.Sprintf("http://localhost:%d", d.Port)
+			}
 			instName := d.Name
 			if instName == "" {
 				instName = "-"
 			}
-			fmt.Printf("%-20s %-8s %-7d %-6d %-25s %-10s %s\n", d.Profile, "Running", d.PID, d.Port, localURL, uptime, instName)
+			portStr := "-"
+			if d.Port > 0 {
+				portStr = fmt.Sprintf("%d", d.Port)
+			}
+			fmt.Printf("%-20s %-8s %-7d %-6s %-25s %-10s %s\n", d.Profile, "Running", d.PID, portStr, localURL, uptime, instName)
 		}
 		return nil
 	},
@@ -296,8 +304,9 @@ var remoteRestartCmd = &cobra.Command{
 func init() {
 	// Flags for root remote / remote start
 	for _, c := range []*cobra.Command{remoteCmd, remoteStartCmd} {
-		c.Flags().IntVarP(&remotePort, "port", "p", 0, "Specific hub port to bind (default: auto-allocate 4400 or next free port)")
-		c.Flags().StringVarP(&remoteName, "name", "n", "", "Custom instance nickname shown on Google Cloud Remote Control")
+		c.Flags().IntVarP(&remotePort, "port", "p", 0, "Deprecated: agy automatically selects an available hub port")
+		_ = c.Flags().MarkDeprecated("port", "agy automatically selects an available hub port")
+		c.Flags().StringVarP(&remoteName, "name", "n", "", "Optional instance label stored in agys status metadata")
 		c.Flags().BoolVarP(&remoteForeground, "foreground", "f", false, "Run in foreground instead of detached background daemon")
 		c.Flags().BoolVarP(&remoteSkipPermissions, "dangerously-skip-permissions", "y", true, "Auto-approve all tool permission requests without prompting")
 		c.Flags().BoolVar(&remoteForce, "force", false, "Force restart if daemon is already running")

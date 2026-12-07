@@ -94,6 +94,9 @@ func TestModelSupportsEffort(t *testing.T) {
 		{"gemini-4-carbon", true},
 		{"flash", true},
 		{"", true},
+		{"gemini-4-hydrogen-sonar", false},
+		{"gemini-3-pro-image", false},
+		{"gemini-3.1-flash-lite", false},
 		{"gemini-2.5-pro", false},
 		{"claude-3-5-sonnet", false},
 		{"claude-sonnet-4-6", false},
@@ -285,6 +288,32 @@ func TestClampEffortForModel(t *testing.T) {
 	t.Setenv("AGYS_DIR", t.TempDir())
 	if leaked := ReadCachedDiscoveredModels(); leaked != nil {
 		t.Errorf("expected nil cache after switching AGYS_DIR, got %+v", leaked)
+	}
+}
+
+func TestModelSupportsEffort_AndLatestFallback_WithHydrogenOnlyCache(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGYS_DIR", dir)
+	t.Cleanup(func() {
+		modelCacheLock.Lock()
+		cachedModels = nil
+		cachedModelsPath = ""
+		modelCacheLock.Unlock()
+	})
+
+	dm := ParseAgyModelsOutput("gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\ngemini-4-hydrogen-sonar\tGemini 4 Hydrogen Sonar\n")
+	if err := SaveCachedDiscoveredModels(dm); err != nil {
+		t.Fatalf("failed to seed cache: %v", err)
+	}
+
+	if ModelSupportsEffort("gemini-4-hydrogen-sonar") {
+		t.Errorf("expected gemini-4-hydrogen-sonar without effort variants to return false")
+	}
+	if !ModelSupportsEffort("gemini-4-hydrogen") {
+		t.Errorf("expected gemini-4-hydrogen to return true")
+	}
+	if got := GetLatestGeminiModel(); got != "gemini-4-hydrogen" {
+		t.Errorf("expected GetLatestGeminiModel() to fall back to gemini-4-hydrogen when no Flash is in AllModels, got %q", got)
 	}
 }
 

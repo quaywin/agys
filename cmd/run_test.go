@@ -35,10 +35,10 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 		AllModels:   []string{profile.DefaultGeminiModel, "gemini-3.1-pro"},
 	})
 
-	t.Run("Default behavior when no model or effort specified", func(t *testing.T) {
+	t.Run("Default behavior leaves args untouched when no model or effort specified", func(t *testing.T) {
 		args := []string{"-p", "hello"}
 		res := EnsureDefaultModelAndEffort(args)
-		expected := []string{"-p", "hello", "--model", "gemini-3.8-flash", "--effort", "high"}
+		expected := []string{"-p", "hello"}
 		if len(res) != len(expected) {
 			t.Fatalf("expected len %d, got %d: %v", len(expected), len(res), res)
 		}
@@ -49,51 +49,51 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 		}
 	})
 
-	t.Run("Preserves custom model and skips default model injection", func(t *testing.T) {
+	t.Run("Preserves custom model without injecting effort", func(t *testing.T) {
 		args := []string{"--model", "claude-3-5-sonnet"}
 		res := EnsureDefaultModelAndEffort(args)
 		if len(res) != 2 || res[0] != "--model" || res[1] != "claude-3-5-sonnet" {
-			t.Errorf("expected original args preserved without adding effort for claude, got: %v", res)
+			t.Errorf("expected original args preserved without adding effort, got: %v", res)
 		}
 	})
 
-	t.Run("Appends effort high for gemini flash models when effort not specified", func(t *testing.T) {
-		args := []string{"--model", "gemini-3.8-flash"}
+	t.Run("Preserves base gemini model without injecting effort so agy uses server default", func(t *testing.T) {
+		args := []string{"--model", "gemini-4-hydrogen"}
 		res := EnsureDefaultModelAndEffort(args)
-		expected := []string{"--model", "gemini-3.8-flash", "--effort", "high"}
-		if len(res) != len(expected) {
+		expected := []string{"--model", "gemini-4-hydrogen"}
+		if len(res) != len(expected) || res[0] != expected[0] || res[1] != expected[1] {
 			t.Fatalf("expected %v, got %v", expected, res)
 		}
 	})
 
-	t.Run("Resolves latest and auto to latest Gemini model", func(t *testing.T) {
+	t.Run("Resolves latest, auto, and shorthand -m without injecting --effort", func(t *testing.T) {
 		argsLatest := []string{"--model", "latest"}
 		resLatest := EnsureDefaultModelAndEffort(argsLatest)
-		if len(resLatest) != 4 || resLatest[1] != "gemini-3.8-flash" || resLatest[3] != "high" {
-			t.Errorf("expected latest to resolve to gemini-3.8-flash with high effort, got %v", resLatest)
+		if len(resLatest) != 2 || resLatest[1] != profile.DefaultGeminiModel {
+			t.Errorf("expected latest to resolve to %s, got %v", profile.DefaultGeminiModel, resLatest)
 		}
 
 		argsAuto := []string{"--model=auto"}
 		resAuto := EnsureDefaultModelAndEffort(argsAuto)
-		if len(resAuto) != 3 || resAuto[0] != "--model=gemini-3.8-flash" || resAuto[2] != "high" {
-			t.Errorf("expected auto to resolve to gemini-3.8-flash with high effort, got %v", resAuto)
+		if len(resAuto) != 1 || resAuto[0] != "--model="+profile.DefaultGeminiModel {
+			t.Errorf("expected auto to resolve to --model=%s, got %v", profile.DefaultGeminiModel, resAuto)
 		}
 
 		argsMLatest := []string{"-m", "latest"}
 		resMLatest := EnsureDefaultModelAndEffort(argsMLatest)
-		if len(resMLatest) != 4 || resMLatest[0] != "--model" || resMLatest[1] != "gemini-3.8-flash" || resMLatest[3] != "high" {
-			t.Errorf("expected -m latest to normalize to --model gemini-3.8-flash with high effort, got %v", resMLatest)
+		if len(resMLatest) != 2 || resMLatest[0] != "--model" || resMLatest[1] != profile.DefaultGeminiModel {
+			t.Errorf("expected -m latest to normalize to --model %s, got %v", profile.DefaultGeminiModel, resMLatest)
 		}
 
 		argsMAuto := []string{"-m=auto"}
 		resMAuto := EnsureDefaultModelAndEffort(argsMAuto)
-		if len(resMAuto) != 3 || resMAuto[0] != "--model=gemini-3.8-flash" || resMAuto[2] != "high" {
-			t.Errorf("expected -m=auto to normalize to --model=gemini-3.8-flash with high effort, got %v", resMAuto)
+		if len(resMAuto) != 1 || resMAuto[0] != "--model="+profile.DefaultGeminiModel {
+			t.Errorf("expected -m=auto to normalize to --model=%s, got %v", profile.DefaultGeminiModel, resMAuto)
 		}
 
 		argsMExplicit := []string{"-m=gemini-3.7-flash"}
 		resMExplicit := EnsureDefaultModelAndEffort(argsMExplicit)
-		if len(resMExplicit) != 3 || resMExplicit[0] != "--model=gemini-3.7-flash" || resMExplicit[2] != "high" {
+		if len(resMExplicit) != 1 || resMExplicit[0] != "--model=gemini-3.7-flash" {
 			t.Errorf("expected -m=gemini-3.7-flash to normalize to --model=gemini-3.7-flash, got %v", resMExplicit)
 		}
 
@@ -104,23 +104,30 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 		}
 	})
 
-	t.Run("Preserves custom effort when provided", func(t *testing.T) {
+	t.Run("Preserves bare --effort without injecting --model", func(t *testing.T) {
 		args := []string{"--effort", "low"}
 		res := EnsureDefaultModelAndEffort(args)
-		expected := []string{"--effort", "low", "--model", "gemini-3.8-flash"}
-		if len(res) != len(expected) {
-			t.Fatalf("expected len %d, got %d: %v", len(expected), len(res), res)
+		expected := []string{"--effort", "low"}
+		if len(res) != len(expected) || res[0] != expected[0] || res[1] != expected[1] {
+			t.Fatalf("expected %v, got %v", expected, res)
 		}
 	})
 
-	t.Run("Ignores subcommands like models, agents, help, mcp, mic-serve, remote-control, acp", func(t *testing.T) {
-		subcmds := []string{"models", "agents", "help", "version", "mcp", "mic-serve", "remote-control", "acp"}
+	t.Run("Ignores subcommands like models, agents, conversations, usage, help, mcp, mic-serve, remote-control, acp", func(t *testing.T) {
+		subcmds := []string{"models", "agents", "conversations", "usage", "help", "version", "mcp", "mic-serve", "remote-control", "acp"}
 		for _, sc := range subcmds {
 			args := []string{sc}
 			res := EnsureDefaultModelAndEffort(args)
 			if len(res) != 1 || res[0] != sc {
 				t.Errorf("expected subcommand %q to remain unmodified, got %v", sc, res)
 			}
+		}
+	})
+
+	t.Run("Does not inject --effort for specialized non-effort hydrogen variants like gemini-4-hydrogen-sonar", func(t *testing.T) {
+		res := EnsureDefaultModelAndEffort([]string{"--model", "gemini-4-hydrogen-sonar"})
+		if hasAnyFlag(res, "--effort") || !hasFlagValue(res, "--model", "gemini-4-hydrogen-sonar") {
+			t.Fatalf("expected NO --effort injection for gemini-4-hydrogen-sonar, got %v", res)
 		}
 	})
 
@@ -135,7 +142,7 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 		}
 	})
 
-	t.Run("Resolves hydrogen and pro aliases and preserves xhigh default effort", func(t *testing.T) {
+	t.Run("Resolves hydrogen alias cleanly when passed via -m", func(t *testing.T) {
 		_ = profile.SaveCachedDiscoveredModels(&profile.DiscoveredModels{
 			SchemaVersion:  profile.ModelCacheSchemaVersion,
 			FetchedAt:      time.Now(),
@@ -148,8 +155,8 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 			},
 		})
 
-		res := EnsureDefaultModelAndEffortWithOptions([]string{"-m", "hydrogen"}, "gemini-4-hydrogen", "xhigh")
-		expected := []string{"--model", "gemini-4-hydrogen", "--effort", "xhigh"}
+		res := EnsureDefaultModelAndEffort([]string{"-m", "hydrogen"})
+		expected := []string{"--model", "gemini-4-hydrogen"}
 		if len(res) != len(expected) {
 			t.Fatalf("expected %v, got %v", expected, res)
 		}
@@ -160,28 +167,11 @@ func TestEnsureDefaultModelAndEffort(t *testing.T) {
 		}
 	})
 
-	t.Run("Clamps cached xhigh effort to high when switching to gemini-3.8-flash", func(t *testing.T) {
-		_ = profile.SaveCachedDiscoveredModels(&profile.DiscoveredModels{
-			SchemaVersion:  profile.ModelCacheSchemaVersion,
-			FetchedAt:      time.Now(),
-			LatestFlash:    "gemini-3.8-flash",
-			LatestHydrogen: "gemini-4-hydrogen",
-			AllModels:      []string{"gemini-4-hydrogen", "gemini-3.8-flash"},
-			ModelEfforts: map[string][]string{
-				"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
-				"gemini-3.8-flash":  {"low", "medium", "high"},
-			},
-		})
-
-		res := EnsureDefaultModelAndEffortWithOptions([]string{"--model", "gemini-3.8-flash"}, "gemini-4-hydrogen", "xhigh")
-		expected := []string{"--model", "gemini-3.8-flash", "--effort", "high"}
-		if len(res) != len(expected) {
-			t.Fatalf("expected %v, got %v", expected, res)
-		}
-		for i, v := range expected {
-			if res[i] != v {
-				t.Errorf("at index %d: expected %q, got %q", i, v, res[i])
-			}
+	t.Run("Does not rewrite arguments after -- delimiter", func(t *testing.T) {
+		args := []string{"--", "-m", "latest"}
+		res := EnsureDefaultModelAndEffort(args)
+		if len(res) != 3 || res[0] != "--" || res[1] != "-m" || res[2] != "latest" {
+			t.Fatalf("expected args after -- untouched, got %v", res)
 		}
 	})
 }
@@ -237,16 +227,16 @@ func TestPrepareRunModelAndEffortArgs_EffortOverridePersistence(t *testing.T) {
 		t.Fatalf("failed to seed settings.json: %v", err)
 	}
 
-	// (a) Initial no-flag run should resolve Hydrogen + xhigh from settings.json
-	args1, _ := prepareRunModelAndEffortArgs(profileDir, []string{"chat"})
-	if !hasFlagValue(args1, "--model", "gemini-4-hydrogen") || !hasFlagValue(args1, "--effort", "xhigh") {
-		t.Fatalf("step (a) expected --model gemini-4-hydrogen and --effort xhigh, got %v", args1)
+	// (a) Initial no-flag run should pass args cleanly so agy applies its own settings/server default
+	args1, active1 := prepareRunModelAndEffortArgs(profileDir, []string{"chat"})
+	if hasAnyFlag(args1, "--model", "-m", "--effort") || active1 != "gemini-4-hydrogen" {
+		t.Fatalf("step (a) expected clean args without injected model/effort and activeModel=gemini-4-hydrogen, got %v (%q)", args1, active1)
 	}
 
-	// (b) Explicit --effort low must update .active_model, .active_effort, and settings.json
+	// (b) Explicit --effort low must pass --effort low without forcing --model, and persist .active_model/.active_effort/settings.json
 	args2, _ := prepareRunModelAndEffortArgs(profileDir, []string{"--effort", "low", "chat"})
-	if !hasFlagValue(args2, "--model", "gemini-4-hydrogen") || !hasFlagValue(args2, "--effort", "low") {
-		t.Fatalf("step (b) expected --model gemini-4-hydrogen and --effort low, got %v", args2)
+	if hasAnyFlag(args2, "--model", "-m") || !hasFlagValue(args2, "--effort", "low") {
+		t.Fatalf("step (b) expected --effort low without injected --model, got %v", args2)
 	}
 	activeModelBytes, err := os.ReadFile(filepath.Join(profileDir, ".active_model"))
 	if err != nil {
@@ -263,10 +253,10 @@ func TestPrepareRunModelAndEffortArgs_EffortOverridePersistence(t *testing.T) {
 		t.Errorf("step (b) expected settings.json to contain 'gemini-4-hydrogen-low', got %s", string(settingsBytes))
 	}
 
-	// (c) Subsequent no-flag run must keep low (no stale XHigh override from .active_model)
-	args3, _ := prepareRunModelAndEffortArgs(profileDir, []string{"chat"})
-	if !hasFlagValue(args3, "--model", "gemini-4-hydrogen") || !hasFlagValue(args3, "--effort", "low") {
-		t.Fatalf("step (c) expected persisted --effort low, got %v", args3)
+	// (c) Subsequent no-flag run resolves activeModel=gemini-4-hydrogen for Herdr while passing clean args to agy
+	args3, active3 := prepareRunModelAndEffortArgs(profileDir, []string{"chat"})
+	if hasAnyFlag(args3, "--model", "-m", "--effort") || active3 != "gemini-4-hydrogen" {
+		t.Fatalf("step (c) expected clean args and activeModel=gemini-4-hydrogen, got %v (%q)", args3, active3)
 	}
 
 	// (d) Variant-suffixed -m gemini-4-hydrogen-xhigh must NOT append --effort (conflicts in agy)
@@ -279,30 +269,22 @@ func TestPrepareRunModelAndEffortArgs_EffortOverridePersistence(t *testing.T) {
 		t.Errorf("step (d) expected .active_effort 'xhigh', got %q (err=%v)", strings.TrimSpace(string(effBytes)), err)
 	}
 
-	// (e) Switching to -m gemini-3.8-flash after xhigh must clamp stale xhigh to high
+	// (e) Explicit -m gemini-3.8-flash without --effort normalizes flag and clears stale .active_effort
 	args5, _ := prepareRunModelAndEffortArgs(profileDir, []string{"-m", "gemini-3.8-flash"})
-	if (!hasFlagValue(args5, "--model", "gemini-3.8-flash") && !hasFlagValue(args5, "-m", "gemini-3.8-flash")) || !hasFlagValue(args5, "--effort", "high") {
-		t.Fatalf("step (e) expected clamped --effort high for gemini-3.8-flash, got %v", args5)
+	if !hasFlagValue(args5, "--model", "gemini-3.8-flash") || hasAnyFlag(args5, "--effort", "-e") {
+		t.Fatalf("step (e) expected normalized --model gemini-3.8-flash without injected --effort, got %v", args5)
+	}
+	if _, statErr := os.Stat(filepath.Join(profileDir, ".active_effort")); !os.IsNotExist(statErr) {
+		t.Errorf("step (e) expected stale .active_effort to be removed when switching model without --effort")
 	}
 }
 
 func TestRemoteControlArgHandling(t *testing.T) {
-	t.Run("Ensures model and remote-control flags are preserved", func(t *testing.T) {
+	t.Run("Preserves remote-control flag without injecting default model or effort", func(t *testing.T) {
 		args := []string{"--remote-control"}
 		res := EnsureDefaultModelAndEffort(args)
-		// Should include model and effort
-		hasModel := false
-		hasRemote := false
-		for _, a := range res {
-			if a == "--model" {
-				hasModel = true
-			}
-			if a == "--remote-control" {
-				hasRemote = true
-			}
-		}
-		if !hasModel || !hasRemote {
-			t.Errorf("expected both --model and --remote-control in result, got %v", res)
+		if len(res) != 1 || res[0] != "--remote-control" {
+			t.Errorf("expected [%q], got %v", "--remote-control", res)
 		}
 	})
 }
@@ -348,10 +330,10 @@ func TestIsInteractiveSession(t *testing.T) {
 		{"--output-format=json"},
 		{"-h"},
 		{"--help"},
-		{"-v"},
 		{"--version"},
-		{"auth", "status"},
-		{"config", "get"},
+		{"conversations", "list"},
+		{"conversations", "compact", "--dry-run"},
+		{"usage", "--json"},
 		{"mcp", "list"},
 		{"plugin", "validate", "--strict", "my-plugin"},
 		{"plugins", "import", "source"},
@@ -597,8 +579,7 @@ func TestFilterPreservedSessionFlags(t *testing.T) {
 		}
 	}
 
-	orchArgs := EnsureDefaultModelAndEffortWithOptions(nil, "Orchestrator", "xhigh")
-	if hasAnyFlag(orchArgs, "--effort") || !hasFlagValue(orchArgs, "--model", "Orchestrator") {
-		t.Errorf("expected Orchestrator args without --effort, got %v", orchArgs)
+	if got := EnsureDefaultModelAndEffort(nil); len(got) != 0 {
+		t.Errorf("expected empty args when nil input passed, got %v", got)
 	}
 }

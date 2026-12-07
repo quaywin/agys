@@ -5,18 +5,13 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
-
-// DefaultHubPort is the default port used by Antigravity Remote Control / hub server.
-const DefaultHubPort = 4400
 
 const daemonInfoFilename = "remote_daemon.json"
 const daemonLogFilename = "remote.log"
@@ -148,8 +143,8 @@ func StopRemoteDaemon(profileName string) (*RemoteDaemonInfo, error) {
 	return info, nil
 }
 
-// StartRemoteDaemon initializes profile environment, checks ports, and launches the remote daemon.
-func StartRemoteDaemon(ctx context.Context, profileName string, port int, instanceName string, skipPermissions bool, foreground bool, extraArgs []string) (*RemoteDaemonInfo, error) {
+// StartRemoteDaemon initializes profile environment and launches the remote daemon.
+func StartRemoteDaemon(ctx context.Context, profileName string, instanceName string, skipPermissions bool, foreground bool, extraArgs []string) (*RemoteDaemonInfo, error) {
 	var targetProfile string
 	if IsAuto(profileName) {
 		best, err := SelectBestProfileDetailed(ctx)
@@ -185,7 +180,10 @@ func StartRemoteDaemon(ctx context.Context, profileName string, port int, instan
 	// Check if already running
 	existingInfo, isRunning, _ := GetRemoteDaemonInfo(targetProfile)
 	if isRunning && existingInfo != nil {
-		return existingInfo, fmt.Errorf("remote daemon for profile %q is already running (PID: %d, Port: %d). Stop it first with `agys remote stop %s` or use --force", targetProfile, existingInfo.PID, existingInfo.Port, targetProfile)
+		if existingInfo.Port > 0 {
+			return existingInfo, fmt.Errorf("remote daemon for profile %q is already running (PID: %d, Port: %d). Stop it first with `agys remote stop %s` or use --force", targetProfile, existingInfo.PID, existingInfo.Port, targetProfile)
+		}
+		return existingInfo, fmt.Errorf("remote daemon for profile %q is already running (PID: %d). Stop it first with `agys remote stop %s` or use --force", targetProfile, existingInfo.PID, targetProfile)
 	}
 
 	// Synchronize tokens, onboarding status, and trusted workspaces
@@ -195,24 +193,13 @@ func StartRemoteDaemon(ctx context.Context, profileName string, port int, instan
 	SyncDiskTokenToKeychain(profileDir)
 	_ = SyncTrustedWorkspaces()
 
-	// Build arguments
-	args := []string{"--remote-control"}
-	if port > 0 {
-		args = append(args, "--hub-port", strconv.Itoa(port))
-	}
-	if instanceName != "" {
-		args = append(args, "--remote-control-name", instanceName)
-	}
+	// Build arguments compatible with modern agy (--remote-control auto-allocates hub port natively;
+	// --hub-port and --remote-control-name were removed from agy root CLI).
+	finalArgs := []string{"--remote-control"}
 	if skipPermissions {
-		args = append(args, "--dangerously-skip-permissions")
+		finalArgs = append(finalArgs, "--dangerously-skip-permissions")
 	}
-	args = append(args, extraArgs...)
-
-	// Ensure port availability
-	finalArgs, actualPort, err := EnsureAvailableHubPort(args)
-	if err != nil {
-		return nil, err
-	}
+	finalArgs = append(finalArgs, extraArgs...)
 
 	logPath := filepath.Join(profileDir, daemonLogFilename)
 
@@ -220,7 +207,6 @@ func StartRemoteDaemon(ctx context.Context, profileName string, port int, instan
 		runErr := RunCmdWithSignals(ctx, profileDir, finalArgs...)
 		return &RemoteDaemonInfo{
 			Profile:   targetProfile,
-			Port:      actualPort,
 			Name:      instanceName,
 			StartedAt: time.Now(),
 			LogPath:   logPath,
@@ -249,7 +235,6 @@ func StartRemoteDaemon(ctx context.Context, profileName string, port int, instan
 	info := &RemoteDaemonInfo{
 		Profile:   targetProfile,
 		PID:       execCmd.Process.Pid,
-		Port:      actualPort,
 		Name:      instanceName,
 		StartedAt: time.Now(),
 		LogPath:   logPath,
@@ -261,121 +246,6 @@ func StartRemoteDaemon(ctx context.Context, profileName string, port int, instan
 	}
 
 	return info, nil
-}
-
-// IsRemoteControlRequested checks if --remote-control is present in args.
-func IsRemoteControlRequested(args []string) bool {
-	for _, arg := range args {
-		if arg == "--remote-control" || strings.HasPrefix(arg, "--remote-control=") {
-			return true
-		}
-	}
-	return false
-}
-
-// IsPortAvailable checks if a TCP port on localhost is available to bind.
-func IsPortAvailable(port int) bool {
-	if port <= 0 || port > 65535 {
-		return false
-	}
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		return false
-	}
-	_ = ln.Close()
-	return true
-}
-
-// FindNextAvailablePort scans starting from startPort up to (startPort + maxScan) for an open TCP port.
-func FindNextAvailablePort(startPort int, maxScan int) (int, error) {
-	for p := startPort; p <= startPort+maxScan && p <= 65535; p++ {
-		if IsPortAvailable(p) {
-			return p, nil
-		}
-	}
-	return 0, fmt.Errorf("no available port found in range %d-%d", startPort, startPort+maxScan)
-}
-
-// EnsureAvailableHubPort checks if --remote-control is used, and verifies/resolves --hub-port availability.
-// If port 4400 or the user-specified port is already in use, it automatically allocates the next available port.
-func EnsureAvailableHubPort(args []string) ([]string, int, error) {
-	if !IsRemoteControlRequested(args) {
-		return args, 0, nil
-	}
-
-	hasHubPort := false
-	var specifiedPort int
-	portArgIndex := -1
-	isFlagWithValue := false // e.g. --hub-port=4401
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--hub-port" || arg == "-hub-port" {
-			hasHubPort = true
-			portArgIndex = i
-			if i+1 < len(args) {
-				p, err := strconv.Atoi(args[i+1])
-				if err == nil {
-					specifiedPort = p
-				}
-			}
-			break
-		} else if strings.HasPrefix(arg, "--hub-port=") || strings.HasPrefix(arg, "-hub-port=") {
-			hasHubPort = true
-			portArgIndex = i
-			isFlagWithValue = true
-			parts := strings.SplitN(arg, "=", 2)
-			if len(parts) == 2 {
-				p, err := strconv.Atoi(parts[1])
-				if err == nil {
-					specifiedPort = p
-				}
-			}
-			break
-		}
-	}
-
-	targetPort := DefaultHubPort
-	if hasHubPort && specifiedPort > 0 {
-		targetPort = specifiedPort
-	}
-
-	if IsPortAvailable(targetPort) {
-		return args, targetPort, nil
-	}
-
-	// Port is in use, find next available port
-	freePort, err := FindNextAvailablePort(targetPort+1, 100)
-	if err != nil {
-		// Fallback to scan starting from DefaultHubPort + 1
-		freePort, err = FindNextAvailablePort(DefaultHubPort+1, 100)
-		if err != nil {
-			return args, targetPort, fmt.Errorf("failed to allocate free hub port: %w", err)
-		}
-	}
-
-	fmt.Fprintf(os.Stderr, "[agys] Hub port %d is in use, auto-allocated available port: %d\n", targetPort, freePort)
-
-	finalArgs := make([]string, 0, len(args)+2)
-	if !hasHubPort {
-		finalArgs = append(finalArgs, args...)
-		finalArgs = append(finalArgs, "--hub-port", strconv.Itoa(freePort))
-	} else {
-		for i := 0; i < len(args); i++ {
-			if i == portArgIndex {
-				if isFlagWithValue {
-					finalArgs = append(finalArgs, fmt.Sprintf("--hub-port=%d", freePort))
-				} else {
-					finalArgs = append(finalArgs, "--hub-port", strconv.Itoa(freePort))
-					i++ // Skip old value
-				}
-			} else {
-				finalArgs = append(finalArgs, args[i])
-			}
-		}
-	}
-
-	return finalArgs, freePort, nil
 }
 
 const standardStatePbtxtContent = `post_onboarding: {

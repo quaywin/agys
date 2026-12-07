@@ -455,17 +455,26 @@ func TestReadSettingsModel(t *testing.T) {
 }
 
 func TestResolveActiveModel(t *testing.T) {
+	t.Setenv("AGYS_DIR", t.TempDir())
+	t.Cleanup(func() {
+		modelCacheLock.Lock()
+		cachedModels = nil
+		cachedModelsPath = ""
+		modelCacheLock.Unlock()
+	})
+
 	tmpDir := t.TempDir()
 
-	// Ensure in-memory cache is populated to avoid network query during test
-	modelCacheLock.Lock()
-	cachedModels = &DiscoveredModels{
-		FetchedAt:   time.Now(),
-		LatestFlash: DefaultGeminiModel,
-		LatestPro:   "gemini-3.1-pro",
-		AllModels:   []string{DefaultGeminiModel, "gemini-3.1-pro"},
+	// Ensure cache is populated to avoid network query during test
+	if err := SaveCachedDiscoveredModels(&DiscoveredModels{
+		SchemaVersion: ModelCacheSchemaVersion,
+		FetchedAt:     time.Now(),
+		LatestFlash:   DefaultGeminiModel,
+		LatestPro:     "gemini-3.1-pro",
+		AllModels:     []string{DefaultGeminiModel, "gemini-3.1-pro"},
+	}); err != nil {
+		t.Fatalf("failed to seed model cache: %v", err)
 	}
-	modelCacheLock.Unlock()
 
 	// 1. Explicit model takes highest priority
 	if got := ResolveActiveModel(tmpDir, "claude-opus-4"); got != "claude-opus-4" {

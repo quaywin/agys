@@ -119,6 +119,9 @@ func runWithProfile(cmd *cobra.Command, profileName string, agyArgs []string) er
 func extractModelAndEffortFlags(args []string) (explicitModel string, hasModel bool, explicitEffort string, hasEffort bool) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			break
+		}
 		if arg == "--model" || arg == "-m" {
 			hasModel = true
 			if i+1 < len(args) {
@@ -146,33 +149,30 @@ func extractModelAndEffortFlags(args []string) (explicitModel string, hasModel b
 func prepareRunModelAndEffortArgs(profileDir string, agyArgs []string) ([]string, string) {
 	explicitModel, hasExplicitModel, explicitEffort, hasExplicitEffort := extractModelAndEffortFlags(agyArgs)
 
-	activeModel, activeEffort := profile.ResolveActiveModelAndEffort(profileDir, explicitModel, explicitEffort)
-	if activeModel == "" || activeModel == "gemini" {
-		activeModel = profile.GetLatestGeminiModel()
-	}
+	activeModel := profile.ResolveActiveModel(profileDir, explicitModel)
+	preparedArgs := EnsureDefaultModelAndEffort(agyArgs)
 
-	preparedArgs := EnsureDefaultModelAndEffortWithOptions(agyArgs, activeModel, activeEffort)
-
-	effectiveModel, _, effectiveEffort, _ := extractModelAndEffortFlags(preparedArgs)
-	if effectiveModel == "" {
-		effectiveModel = activeModel
-	}
-	if effectiveEffort == "" {
-		_, embeddedEff := profile.SplitModelAndEffort(effectiveModel)
-		effectiveEffort = embeddedEff
-	}
-
-	if profileDir != "" {
-		// Persist both .active_model and settings.json whenever either model or effort was explicitly specified,
-		// preventing stale variant suffixes in .active_model (e.g. "(XHigh)") from overriding `--effort low`.
-		if hasExplicitModel || hasExplicitEffort {
-			settingsTarget := profile.FormatModelWithEffort(effectiveModel, effectiveEffort)
-			if settingsTarget == "" {
-				settingsTarget = effectiveModel
-			}
-			_ = profile.WriteFileAtomic(filepath.Join(profileDir, ".active_model"), []byte(settingsTarget), 0600)
-			profile.SyncModelToSettings(profileDir, settingsTarget)
+	if profileDir != "" && (hasExplicitModel || hasExplicitEffort) {
+		effectiveModel, _, effectiveEffort, _ := extractModelAndEffortFlags(preparedArgs)
+		if effectiveModel == "" {
+			effectiveModel = activeModel
 		}
+		if effectiveEffort == "" {
+			if hasExplicitEffort {
+				effectiveEffort = strings.ToLower(strings.TrimSpace(explicitEffort))
+			} else {
+				_, embeddedEff := profile.SplitModelAndEffort(effectiveModel)
+				effectiveEffort = embeddedEff
+			}
+		}
+
+		// Persist .active_model, .active_effort, and settings.json when the user explicitly selects a model or effort.
+		settingsTarget := profile.FormatModelWithEffort(effectiveModel, effectiveEffort)
+		if settingsTarget == "" {
+			settingsTarget = effectiveModel
+		}
+		_ = profile.WriteFileAtomic(filepath.Join(profileDir, ".active_model"), []byte(settingsTarget), 0600)
+		profile.SyncModelToSettings(profileDir, settingsTarget)
 
 		if effectiveEffort != "" {
 			_ = profile.WriteFileAtomic(filepath.Join(profileDir, ".active_effort"), []byte(effectiveEffort+"\n"), 0600)
@@ -185,8 +185,6 @@ func prepareRunModelAndEffortArgs(profileDir string, agyArgs []string) ([]string
 }
 
 func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []string, workingDir string) error {
-	agyArgs, _, _ = profile.EnsureAvailableHubPort(agyArgs)
-
 	// Normalize arguments (e.g. login, auth login, version) to canonical agy syntax
 	agyArgs = normalizeAgyArgs(agyArgs)
 
@@ -364,9 +362,8 @@ var agySubcommands = map[string]bool{
 	"acp":            true,
 	"agent":          true,
 	"agents":         true,
-	"auth":           true,
 	"changelog":      true,
-	"config":         true,
+	"conversations":  true,
 	"help":           true,
 	"install":        true,
 	"mcp":            true,
@@ -376,6 +373,7 @@ var agySubcommands = map[string]bool{
 	"plugins":        true,
 	"remote-control": true,
 	"update":         true,
+	"usage":          true,
 	"version":        true,
 }
 
@@ -383,8 +381,10 @@ var agyBoolFlags = map[string]bool{
 	"-c":                               true,
 	"--continue":                       true,
 	"--dangerously-skip-permissions":   true,
+	"--delete-backups":                 true,
 	"--disable-slash-commands":         true,
 	"--disable-telemetry":              true,
+	"--dry-run":                        true,
 	"--include-default-customizations": true,
 	"--json":                           true,
 	"--login":                          true,
@@ -393,15 +393,18 @@ var agyBoolFlags = map[string]bool{
 	"--remote-agent":                   true,
 	"--remote-control":                 true,
 	"--sandbox":                        true,
+	"--session":                        true,
 	"--skip-aliases":                   true,
 	"--skip-path":                      true,
 	"--stdio":                          true,
 	"--strict":                         true,
+	"--undo":                           true,
 	"--worker":                         true,
 	"-h":                               true,
 	"--help":                           true,
-	"-v":                               true,
 	"--version":                        true,
+	"-y":                               true,
+	"--yes":                            true,
 }
 
 var pluginSubcommandVerbs = map[string]bool{
@@ -410,13 +413,10 @@ var pluginSubcommandVerbs = map[string]bool{
 }
 
 var agySubcommandVerbs = map[string]map[string]bool{
-	"auth":           {"login": true, "logout": true, "status": true, "token": true, "refresh": true},
-	"config":         {"get": true, "set": true, "list": true, "path": true},
-	"mcp":            {"list": true, "add": true, "remove": true, "enable": true, "disable": true, "status": true},
+	"conversations":  {"list": true, "clean": true, "compact": true},
+	"mcp":            {"list": true, "add": true, "remove": true, "enable": true, "disable": true},
 	"plugin":         pluginSubcommandVerbs,
 	"plugins":        pluginSubcommandVerbs,
-	"agent":          {"list": true, "create": true, "delete": true, "show": true},
-	"agents":         {"list": true},
 	"remote-control": {"status": true, "start": true, "stop": true},
 }
 
@@ -478,7 +478,7 @@ func isInteractiveSession(agyArgs []string) bool {
 		if arg == "-p" || arg == "--print" || arg == "--prompt" ||
 			strings.HasPrefix(arg, "-p=") || strings.HasPrefix(arg, "--prompt=") || strings.HasPrefix(arg, "--print=") ||
 			strings.HasPrefix(arg, "--input-format") || strings.HasPrefix(arg, "--output-format") ||
-			arg == "-h" || arg == "--help" || arg == "-v" || arg == "--version" {
+			arg == "-h" || arg == "--help" || arg == "--version" {
 			return false
 		}
 	}
@@ -486,100 +486,41 @@ func isInteractiveSession(agyArgs []string) bool {
 	return !isAgySubcommandCall(agyArgs)
 }
 
-// EnsureDefaultModelAndEffort ensures agyArgs has a default model (gemini-3.8-flash)
-// and reasoning effort (high) if not explicitly provided by the user or subcommand.
+// EnsureDefaultModelAndEffort resolves explicit model aliases (auto/latest/flash/hydrogen/pro)
+// and normalizes shorthand `-m` flags to `--model` without force-injecting default `--model` or `--effort`,
+// allowing modern `agy` versions to select their own server/settings defaults cleanly.
 func EnsureDefaultModelAndEffort(args []string) []string {
-	return EnsureDefaultModelAndEffortWithOptions(args, profile.GetLatestGeminiModel(), profile.DefaultGeminiEffort)
-}
-
-// EnsureDefaultModelAndEffortWithModel ensures agyArgs has the specified model
-// and reasoning effort (high) if not explicitly provided by the user or subcommand.
-func EnsureDefaultModelAndEffortWithModel(args []string, defaultModel string) []string {
-	return EnsureDefaultModelAndEffortWithOptions(args, defaultModel, profile.DefaultGeminiEffort)
-}
-
-// EnsureDefaultModelAndEffortWithOptions ensures agyArgs has the specified default model and effort
-// while resolving aliases (auto/latest/flash/hydrogen/pro), preventing `--effort` conflicts when a
-// variant-suffixed model ID (e.g. "gemini-4-hydrogen-xhigh") is supplied, and clamping effort to model capabilities.
-func EnsureDefaultModelAndEffortWithOptions(args []string, defaultModel, defaultEffort string) []string {
-	if defaultModel == "" {
-		defaultModel = profile.GetLatestGeminiModel()
-	}
-
 	// Subcommands do not accept model/effort flags
 	if isAgySubcommandCall(args) {
 		return args
 	}
 
-	hasModel := false
-	hasEffort := false
-	modelValue := ""
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "-m" || arg == "--model" {
-			hasModel = true
-			if i+1 < len(args) {
-				modelValue = args[i+1]
-			}
-		} else if strings.HasPrefix(arg, "--model=") {
-			hasModel = true
-			modelValue = strings.TrimPrefix(arg, "--model=")
-		} else if strings.HasPrefix(arg, "-m=") {
-			hasModel = true
-			modelValue = strings.TrimPrefix(arg, "-m=")
-		} else if arg == "--effort" || strings.HasPrefix(arg, "--effort=") {
-			hasEffort = true
-		}
-	}
-
-	finalArgs := make([]string, len(args), len(args)+4)
+	finalArgs := make([]string, len(args))
 	copy(finalArgs, args)
 
-	if !hasModel {
-		finalArgs = append(finalArgs, "--model", defaultModel)
-		modelValue = defaultModel
-	} else if resolvedAlias := profile.ResolveModelAlias(modelValue); resolvedAlias != "" {
-		for i := 0; i < len(finalArgs); i++ {
-			if (finalArgs[i] == "-m" || finalArgs[i] == "--model") && i+1 < len(finalArgs) {
-				finalArgs[i] = "--model"
-				finalArgs[i+1] = resolvedAlias
-				modelValue = resolvedAlias
-				break
-			} else if strings.HasPrefix(finalArgs[i], "--model=") {
-				finalArgs[i] = "--model=" + resolvedAlias
-				modelValue = resolvedAlias
-				break
-			} else if strings.HasPrefix(finalArgs[i], "-m=") {
-				finalArgs[i] = "--model=" + resolvedAlias
-				modelValue = resolvedAlias
-				break
-			}
-		}
-	}
-
-	if !hasEffort {
-		baseModel, embeddedEffort := profile.SplitModelAndEffort(modelValue)
-		// Never inject --effort when the model ID/name already encodes an effort variant (e.g. gemini-4-hydrogen-xhigh),
-		// since agy rejects `--model <variant> --effort <other>` as a conflict.
-		if embeddedEffort == "" && profile.ModelSupportsEffort(baseModel) {
-			targetEffort := strings.TrimSpace(defaultEffort)
-			if targetEffort == "" {
-				targetEffort = profile.DefaultGeminiEffort
-			}
-			targetEffort = profile.ClampEffortForModel(baseModel, targetEffort)
-			if targetEffort != "" {
-				finalArgs = append(finalArgs, "--effort", targetEffort)
-			}
-		}
-	}
-
-	// Normalize shorthand -m and -m= to canonical --model since agy only recognizes --model
 	for i := 0; i < len(finalArgs); i++ {
-		if finalArgs[i] == "-m" && i+1 < len(finalArgs) {
+		arg := finalArgs[i]
+		if arg == "--" {
+			break
+		}
+		if (arg == "-m" || arg == "--model") && i+1 < len(finalArgs) {
 			finalArgs[i] = "--model"
-		} else if strings.HasPrefix(finalArgs[i], "-m=") {
-			finalArgs[i] = "--model=" + strings.TrimPrefix(finalArgs[i], "-m=")
+			if resolvedAlias := profile.ResolveModelAlias(finalArgs[i+1]); resolvedAlias != "" {
+				finalArgs[i+1] = resolvedAlias
+			}
+			i++
+		} else if strings.HasPrefix(arg, "--model=") {
+			val := strings.TrimPrefix(arg, "--model=")
+			if resolvedAlias := profile.ResolveModelAlias(val); resolvedAlias != "" {
+				finalArgs[i] = "--model=" + resolvedAlias
+			}
+		} else if strings.HasPrefix(arg, "-m=") {
+			val := strings.TrimPrefix(arg, "-m=")
+			if resolvedAlias := profile.ResolveModelAlias(val); resolvedAlias != "" {
+				finalArgs[i] = "--model=" + resolvedAlias
+			} else {
+				finalArgs[i] = "--model=" + val
+			}
 		}
 	}
 

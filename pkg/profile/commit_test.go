@@ -1,6 +1,8 @@
 package profile
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,10 +87,11 @@ func TestBuildCommitCheckArgs(t *testing.T) {
 		FetchedAt:      time.Now(),
 		LatestFlash:    "gemini-3.8-flash",
 		LatestHydrogen: "gemini-4-hydrogen",
-		AllModels:      []string{"gemini-4-hydrogen", "gemini-3.8-flash"},
+		AllModels:      []string{"gemini-4-hydrogen", "gemini-3.8-flash", "gpt-oss-120b"},
 		ModelEfforts: map[string][]string{
 			"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
 			"gemini-3.8-flash":  {"low", "medium", "high"},
+			"gpt-oss-120b":      {"medium"},
 		},
 	}); err != nil {
 		t.Fatalf("failed to seed model cache: %v", err)
@@ -100,7 +103,7 @@ func TestBuildCommitCheckArgs(t *testing.T) {
 		effort string
 		want   []string
 	}{
-		{"default gpt-oss-120b-medium omits effort", "", "", []string{"--model", "gpt-oss-120b-medium"}},
+		{"default gpt-oss-120b-medium when discovered omits effort", "", "", []string{"--model", "gpt-oss-120b-medium"}},
 		{"auto alias resolves flash and low", "auto", "", []string{"--model", "gemini-3.8-flash", "--effort", "low"}},
 		{"flash alias defaults to low", "flash", "", []string{"--model", "gemini-3.8-flash", "--effort", "low"}},
 		{"hydrogen alias defaults to low", "hydrogen", "", []string{"--model", "gemini-4-hydrogen", "--effort", "low"}},
@@ -108,6 +111,8 @@ func TestBuildCommitCheckArgs(t *testing.T) {
 		{"variant suffixed avoids conflict", "gemini-4-hydrogen-xhigh", "", []string{"--model", "gemini-4-hydrogen-xhigh"}},
 		{"claude omits effort", "claude-sonnet-4-6", "", []string{"--model", "claude-sonnet-4-6"}},
 		{"gpt-oss ignores effort flag", "gpt-oss-120b", "low", []string{"--model", "gpt-oss-120b"}},
+		{"specialized hydrogen variant omits effort", "gemini-4-hydrogen-sonar", "", []string{"--model", "gemini-4-hydrogen-sonar"}},
+		{"specialized hydrogen variant ignores effort", "gemini-4-hydrogen-sonar", "low", []string{"--model", "gemini-4-hydrogen-sonar"}},
 	}
 
 	for _, tc := range tests {
@@ -123,6 +128,26 @@ func TestBuildCommitCheckArgs(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("default skips gpt-oss-120b-medium when absent from discovered models", func(t *testing.T) {
+		if err := SaveCachedDiscoveredModels(&DiscoveredModels{
+			SchemaVersion:  ModelCacheSchemaVersion,
+			FetchedAt:      time.Now(),
+			LatestFlash:    DefaultGeminiModel,
+			LatestHydrogen: "gemini-4-hydrogen",
+			AllModels:      []string{"gemini-4-hydrogen"},
+			ModelEfforts: map[string][]string{
+				"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+			},
+		}); err != nil {
+			t.Fatalf("failed to seed hydrogen-only cache: %v", err)
+		}
+		got := BuildCommitCheckArgs("", "")
+		want := []string{"--model", "gemini-4-hydrogen", "--effort", "low"}
+		if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
+			t.Fatalf("BuildCommitCheckArgs(\"\", \"\") = %v, want %v", got, want)
+		}
+	})
 }
 
 func TestCleanTerminalMarkdown(t *testing.T) {
@@ -408,4 +433,122 @@ func execCommandInDir(dir string, name string, args ...string) *exec.Cmd {
 
 var execCommand = func(name string, args ...string) *exec.Cmd {
 	return exec.Command(name, args...)
+}
+
+func TestRunAgyCommitCheck_EffortFallbackAndModelFallback(t *testing.T) {
+	t.Setenv("AGYS_DIR", t.TempDir())
+	t.Cleanup(func() {
+		modelCacheLock.Lock()
+		cachedModels = nil
+		cachedModelsPath = ""
+		modelCacheLock.Unlock()
+	})
+
+	if err := SaveCachedDiscoveredModels(&DiscoveredModels{
+		SchemaVersion:  ModelCacheSchemaVersion,
+		FetchedAt:      time.Now(),
+		LatestFlash:    DefaultGeminiModel,
+		LatestHydrogen: "gemini-4-hydrogen",
+		AllModels:      []string{"gemini-4-hydrogen"},
+		ModelEfforts: map[string][]string{
+			"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+		},
+	}); err != nil {
+		t.Fatalf("failed to seed model cache: %v", err)
+	}
+
+	origExec := execAgyPromptFunc
+	t.Cleanup(func() { execAgyPromptFunc = origExec })
+
+	t.Run("retries without --effort when agy rejects auto-injected effort", func(t *testing.T) {
+		var calls [][]string
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			cp := append([]string(nil), extraArgs...)
+			calls = append(calls, cp)
+			for _, a := range extraArgs {
+				if a == "--effort" || strings.HasPrefix(a, "--effort=") {
+					return "", fmt.Errorf(`agy execution failed: exit status 1 (error: invalid model selection (--model "gemini-4-hydrogen" --effort "low"): --effort is not supported for model "gemini-4-hydrogen")`)
+				}
+			}
+			return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nfeat: retry without effort\n", nil
+		}
+
+		res, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "gemini-4-hydrogen", "", "")
+		if err != nil {
+			t.Fatalf("expected retry without effort to succeed, got error: %v", err)
+		}
+		if res.CommitMessage != "feat: retry without effort" {
+			t.Errorf("unexpected commit message: %q", res.CommitMessage)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 calls (with effort, then without), got %d: %v", len(calls), calls)
+		}
+	})
+
+	t.Run("default model goes directly to discovered hydrogen when gpt-oss-120b is absent", func(t *testing.T) {
+		var seenModels []string
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			modelVal := ""
+			for i := 0; i < len(extraArgs); i++ {
+				if extraArgs[i] == "--model" && i+1 < len(extraArgs) {
+					modelVal = extraArgs[i+1]
+				}
+			}
+			seenModels = append(seenModels, modelVal)
+			return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nchore: direct hydrogen\n", nil
+		}
+
+		res, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "", "", "")
+		if err != nil {
+			t.Fatalf("expected direct hydrogen run to succeed, got error: %v", err)
+		}
+		if res.CommitMessage != "chore: direct hydrogen" {
+			t.Errorf("unexpected commit message: %q", res.CommitMessage)
+		}
+		if len(seenModels) != 1 || seenModels[0] != "gemini-4-hydrogen" {
+			t.Errorf("expected single call [gemini-4-hydrogen], got %v", seenModels)
+		}
+	})
+
+	t.Run("default model falls back to discovered hydrogen if gpt-oss-120b-medium fails", func(t *testing.T) {
+		if err := SaveCachedDiscoveredModels(&DiscoveredModels{
+			SchemaVersion:  ModelCacheSchemaVersion,
+			FetchedAt:      time.Now(),
+			LatestFlash:    DefaultGeminiModel,
+			LatestHydrogen: "gemini-4-hydrogen",
+			AllModels:      []string{"gpt-oss-120b", "gemini-4-hydrogen"},
+			ModelEfforts: map[string][]string{
+				"gpt-oss-120b":      {"medium"},
+				"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+			},
+		}); err != nil {
+			t.Fatalf("failed to seed model cache: %v", err)
+		}
+
+		var seenModels []string
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			modelVal := ""
+			for i := 0; i < len(extraArgs); i++ {
+				if extraArgs[i] == "--model" && i+1 < len(extraArgs) {
+					modelVal = extraArgs[i+1]
+				}
+			}
+			seenModels = append(seenModels, modelVal)
+			if modelVal == DefaultCommitModel {
+				return "", fmt.Errorf("agy execution failed: exit status 1 (error: invalid model selection)")
+			}
+			return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nchore: fallback hydrogen\n", nil
+		}
+
+		res, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "", "", "")
+		if err != nil {
+			t.Fatalf("expected fallback to succeed, got error: %v", err)
+		}
+		if res.CommitMessage != "chore: fallback hydrogen" {
+			t.Errorf("unexpected commit message: %q", res.CommitMessage)
+		}
+		if len(seenModels) != 2 || seenModels[0] != DefaultCommitModel || seenModels[1] != "gemini-4-hydrogen" {
+			t.Errorf("expected calls [%s, gemini-4-hydrogen], got %v", DefaultCommitModel, seenModels)
+		}
+	})
 }

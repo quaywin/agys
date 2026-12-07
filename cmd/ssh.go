@@ -243,12 +243,7 @@ Examples:
 		if err != nil || !exists {
 			return fmt.Errorf("local profile %q does not exist. Use `agys add %s` to create it first", targetProfile, targetProfile)
 		}
-		if profileDir, dirErr := profile.GetProfileDir(targetProfile); dirErr == nil {
-			activeModel, activeEffort := profile.ResolveActiveModelAndEffort(profileDir, "", "")
-			agyArgs = EnsureDefaultModelAndEffortWithOptions(agyArgs, activeModel, activeEffort)
-		} else {
-			agyArgs = EnsureDefaultModelAndEffort(agyArgs)
-		}
+		agyArgs = EnsureDefaultModelAndEffort(agyArgs)
 		fmt.Fprintf(os.Stderr, "[agys] Syncing local profile %q to %s...\n", targetProfile, server)
 		if err := syncProfileToRemote(cmd.Context(), server, targetProfile); err != nil {
 			return err

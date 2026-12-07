@@ -1,94 +1,11 @@
 package profile
 
 import (
-	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
-
-func TestIsRemoteControlRequested(t *testing.T) {
-	tests := []struct {
-		args     []string
-		expected bool
-	}{
-		{[]string{"-p", "hello"}, false},
-		{[]string{"--remote-control"}, true},
-		{[]string{"--dangerously-skip-permissions", "--remote-control"}, true},
-		{[]string{"--remote-control=true"}, true},
-	}
-
-	for _, tt := range tests {
-		got := IsRemoteControlRequested(tt.args)
-		if got != tt.expected {
-			t.Errorf("IsRemoteControlRequested(%v) = %v, want %v", tt.args, got, tt.expected)
-		}
-	}
-}
-
-func TestEnsureAvailableHubPort(t *testing.T) {
-	t.Run("Non-remote control args are unmodified", func(t *testing.T) {
-		args := []string{"-p", "hello"}
-		res, port, err := EnsureAvailableHubPort(args)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if port != 0 || len(res) != len(args) {
-			t.Errorf("expected unmodified args, got %v with port %d", res, port)
-		}
-	})
-
-	t.Run("Default port 4400 when available", func(t *testing.T) {
-		if !IsPortAvailable(DefaultHubPort) {
-			t.Skip("Port 4400 in use on test machine, skipping default port test")
-		}
-		args := []string{"--remote-control"}
-		res, port, err := EnsureAvailableHubPort(args)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if port != DefaultHubPort {
-			t.Errorf("expected port %d, got %d", DefaultHubPort, port)
-		}
-		if len(res) != 1 || res[0] != "--remote-control" {
-			t.Errorf("expected original args when port is available, got %v", res)
-		}
-	})
-
-	t.Run("Auto-allocates next port when port is in use", func(t *testing.T) {
-		// Occupy a port temporarily
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("failed to bind test listener: %v", err)
-		}
-		defer ln.Close()
-
-		occupiedPort := ln.Addr().(*net.TCPAddr).Port
-
-		args := []string{"--remote-control", "--hub-port", fmt.Sprintf("%d", occupiedPort)}
-		res, newPort, err := EnsureAvailableHubPort(args)
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if newPort == occupiedPort {
-			t.Errorf("expected different port from occupied port %d, got %d", occupiedPort, newPort)
-		}
-
-		// Verify --hub-port in res was updated
-		found := false
-		for i, arg := range res {
-			if arg == "--hub-port" && i+1 < len(res) && res[i+1] == fmt.Sprintf("%d", newPort) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("expected --hub-port %d in args, got %v", newPort, res)
-		}
-	})
-}
 
 func TestEnsureOnboardingCompleted(t *testing.T) {
 	tempDir := t.TempDir()

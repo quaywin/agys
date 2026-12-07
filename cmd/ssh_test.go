@@ -64,17 +64,11 @@ func TestSSHCommandModelDefaults(t *testing.T) {
 		AllModels:   []string{profile.DefaultGeminiModel, "gemini-3.1-pro"},
 	})
 
-	t.Run("Default model and effort appended when agyArgs empty", func(t *testing.T) {
+	t.Run("Leaves empty agyArgs untouched when no model specified", func(t *testing.T) {
 		var agyArgs []string
 		res := EnsureDefaultModelAndEffort(agyArgs)
-		expected := []string{"--model", "gemini-3.8-flash", "--effort", "high"}
-		if len(res) != len(expected) {
-			t.Fatalf("expected %v, got %v", expected, res)
-		}
-		for i, v := range expected {
-			if res[i] != v {
-				t.Errorf("at index %d: expected %q, got %q", i, v, res[i])
-			}
+		if len(res) != 0 {
+			t.Fatalf("expected empty args, got %v", res)
 		}
 	})
 

@@ -81,20 +81,36 @@ func TestCompleteAgyArgs(t *testing.T) {
 		t.Errorf("expected xhigh completion for -m=gemini-4-hydrogen --effort=, got %v", effortsEq)
 	}
 
-	// Test subcommand completions
+	// Test subcommand completions include conversations and usage, and omit removed auth/config
 	subcmds, _ := CompleteAgyArgs(nil, "")
 	if len(subcmds) == 0 {
 		t.Errorf("expected subcommand completions")
 	}
 	hasPluginSub := false
+	hasConversationsSub := false
+	hasUsageSub := false
 	for _, s := range subcmds {
 		if strings.HasPrefix(s, "plugin\t") {
 			hasPluginSub = true
-			break
+		}
+		if strings.HasPrefix(s, "conversations\t") {
+			hasConversationsSub = true
+		}
+		if strings.HasPrefix(s, "usage\t") {
+			hasUsageSub = true
+		}
+		if strings.HasPrefix(s, "auth\t") || strings.HasPrefix(s, "config\t") {
+			t.Errorf("unexpected removed subcommand in completions: %q", s)
 		}
 	}
-	if !hasPluginSub {
-		t.Errorf("expected 'plugin' subcommand completion, got %v", subcmds)
+	if !hasPluginSub || !hasConversationsSub || !hasUsageSub {
+		t.Errorf("expected plugin, conversations, and usage subcommand completions, got %v", subcmds)
+	}
+
+	// Test conversations verb completions
+	convVerbs, _ := CompleteAgyArgs([]string{"conversations"}, "")
+	if len(convVerbs) != 3 {
+		t.Errorf("expected 3 conversations verb completions (list, clean, compact), got %v", convVerbs)
 	}
 
 	// Test plugin verb completions
