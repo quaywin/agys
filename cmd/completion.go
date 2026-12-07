@@ -21,6 +21,7 @@ func CompleteProfileNames(cmd *cobra.Command, args []string, toComplete string) 
 	}
 
 	currentProfile, _ := profile.GetCurrent()
+	disabledMap, _ := profile.GetAllDisabled()
 	var results []string
 
 	autoDesc := profile.AutoProfileKeyword + "\tAutomatic 5h Gemini quota profile selection"
@@ -36,6 +37,9 @@ func CompleteProfileNames(cmd *cobra.Command, args []string, toComplete string) 
 		} else {
 			desc += "\tProfile directory"
 		}
+		if disabledMap[p] {
+			desc += " [disabled]"
+		}
 		email, _ := profile.GetCachedEmail(p)
 		if email != "" {
 			desc += " (" + email + ")"
@@ -44,6 +48,45 @@ func CompleteProfileNames(cmd *cobra.Command, args []string, toComplete string) 
 	}
 
 	return results, cobra.ShellCompDirectiveNoFileComp
+}
+
+func completeProfilesByDisabledState(args []string, wantDisabled bool) ([]string, cobra.ShellCompDirective) {
+	profiles, err := profile.List()
+	if err != nil {
+		return nil, cobra.ShellCompDirectiveError
+	}
+	alreadySelected := make(map[string]bool, len(args))
+	for _, a := range args {
+		alreadySelected[a] = true
+	}
+	disabledMap, _ := profile.GetAllDisabled()
+	var results []string
+	for _, p := range profiles {
+		if alreadySelected[p] || disabledMap[p] != wantDisabled {
+			continue
+		}
+		desc := p
+		if wantDisabled {
+			desc += "\tDisabled profile"
+		} else {
+			desc += "\tEnabled profile"
+		}
+		if email, _ := profile.GetCachedEmail(p); email != "" {
+			desc += " (" + email + ")"
+		}
+		results = append(results, desc)
+	}
+	return results, cobra.ShellCompDirectiveNoFileComp
+}
+
+// CompleteDisableProfileNames completes currently enabled profiles for `agys disable`.
+func CompleteDisableProfileNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	return completeProfilesByDisabledState(args, false)
+}
+
+// CompleteEnableProfileNames completes currently disabled profiles for `agys enable`.
+func CompleteEnableProfileNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	return completeProfilesByDisabledState(args, true)
 }
 
 // CompleteMcpServerNames returns MCP server names for tab-completion: from the

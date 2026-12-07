@@ -48,7 +48,7 @@ func nextKeepAliveWait(token *OAuthToken, now time.Time) (time.Duration, bool) {
 // token is proactively refreshed before expiry. Subsequent launches then reuse the existing
 // authorization instead of paying the token-refresh round trip inside `agy`.
 func ArmTokenKeepAlive(profileName string) {
-	if profileName == "" || profileName == AutoProfileKeyword || os.Getenv("AGYS_NO_KEEPALIVE") == "1" {
+	if profileName == "" || profileName == AutoProfileKeyword || os.Getenv("AGYS_NO_KEEPALIVE") == "1" || IsDisabled(profileName) {
 		return
 	}
 
@@ -100,6 +100,9 @@ func RunTokenKeepAlive(ctx context.Context, profileName string) error {
 	for step := 0; step < keepAliveMaxSteps; step++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if IsDisabled(profileName) {
+			return nil
 		}
 
 		token, err := ReadToken(profileName)

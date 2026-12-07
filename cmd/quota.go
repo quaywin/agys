@@ -40,11 +40,20 @@ var quotaCmd = &cobra.Command{
 			targetProfiles = []string{profileName}
 		} else {
 			var err error
-			targetProfiles, err = profile.List()
+			targetProfiles, err = profile.ListEnabled()
 			if err != nil {
 				return err
 			}
 			if len(targetProfiles) == 0 {
+				allProfiles, _ := profile.List()
+				if len(allProfiles) > 0 {
+					if jsonOutput {
+						fmt.Println("[]")
+						return nil
+					}
+					fmt.Println("All profiles are disabled. Enable one with `agys enable <profile_name>`.")
+					return nil
+				}
 				baseDir, _ := profile.GetBaseDir()
 				fmt.Printf("No profiles found in %s\nUse `agys add <profile_name>` to create one.\n", baseDir)
 				return nil
@@ -68,32 +77,7 @@ var quotaCmd = &cobra.Command{
 				semaphore <- struct{}{}
 				defer func() { <-semaphore }()
 
-				email, _ := profile.FetchProfileEmail(ctx, name)
-				summary, err := profile.FetchQuota(ctx, name)
-				cliCfg := profile.IsCLIConfigured(name)
-				ideCfg := profile.IsIDEConfigured(name)
-				cfgSum := profile.GetConfigSummary(name)
-				if err != nil {
-					results[index] = profile.ProfileQuotaInfo{
-						ProfileName:   name,
-						Email:         email,
-						Active:        false,
-						Error:         err.Error(),
-						CLIConfigured: cliCfg,
-						IDEConfigured: ideCfg,
-						Configured:    cfgSum,
-					}
-				} else {
-					results[index] = profile.ProfileQuotaInfo{
-						ProfileName:   name,
-						Email:         email,
-						Active:        true,
-						Quota:         summary,
-						CLIConfigured: cliCfg,
-						IDEConfigured: ideCfg,
-						Configured:    cfgSum,
-					}
-				}
+				results[index] = profile.CollectProfileQuotaInfo(ctx, name, false)
 			}(i, pName)
 		}
 

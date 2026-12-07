@@ -28,10 +28,14 @@ var httpClient = &http.Client{
 const (
 	projectIDFilename            = "project_id"
 	emailFilename                = "email"
+	tierCacheFilename            = "tier_cache.json"
 	quotaCacheFilename           = "quota_cache.json"
 	oauthTokenURL                = "https://oauth2.googleapis.com/token"
 	minAntigravityQuotaClientVer = "2.35.0"
+	tierCacheTTL                 = 6 * time.Hour
 )
+
+var loadCodeAssistURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 
 var (
 	antigravityUAOnce sync.Once
@@ -477,10 +481,29 @@ type QuotaSummary struct {
 	Description string       `json:"description"`
 }
 
+// CodeAssistTier represents a subscription/quota tier returned by loadCodeAssist.
+type CodeAssistTier struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// ProfileTierInfo stores cached subscription/plan tier metadata for a profile.
+type ProfileTierInfo struct {
+	TierID          string    `json:"tierId,omitempty"`
+	TierName        string    `json:"tierName,omitempty"`
+	Label           string    `json:"label,omitempty"`
+	CurrentTierID   string    `json:"currentTierId,omitempty"`
+	CurrentTierName string    `json:"currentTierName,omitempty"`
+	Fingerprint     string    `json:"fingerprint,omitempty"`
+	UpdatedAt       time.Time `json:"updatedAt"`
+}
+
 // ProfileQuotaInfo represents the collected quota data for a specific profile.
 type ProfileQuotaInfo struct {
 	ProfileName   string        `json:"profileName"`
 	Email         string        `json:"email,omitempty"`
+	Tier          string        `json:"tier,omitempty"`
 	Active        bool          `json:"active"`
 	Error         string        `json:"error,omitempty"`
 	Quota         *QuotaSummary `json:"quota,omitempty"`
@@ -592,6 +615,164 @@ func RefreshToken(ctx context.Context, profileName string) error {
 	return refreshOAuthTokenDirect(ctx, profileName)
 }
 
+func calculateTierFingerprint(token *OAuthToken) string {
+	if token == nil || (token.Token.RefreshToken == "" && token.Token.AccessToken == "") {
+		return ""
+	}
+	// Key tier cache by refresh token when available so periodic access-token
+	// refreshes do not prematurely invalidate the 6h tier cache, while still
+	// invalidating immediately when the user re-authenticates or switches accounts.
+	key := token.Token.RefreshToken
+	if key == "" {
+		key = token.Token.AccessToken
+	}
+	h := sha256.Sum256([]byte("tier:" + key))
+	return fmt.Sprintf("%x", h[:16])
+}
+
+// NormalizeTierLabel maps loadCodeAssist paidTier/currentTier metadata into a concise plan label
+// such as "Free", "Pro", "Pro Trial", "Ultra", or "Ultra Trial".
+func NormalizeTierLabel(paidTier, currentTier *CodeAssistTier) string {
+	classify := func(t *CodeAssistTier) string {
+		if t == nil {
+			return ""
+		}
+		idL := strings.ToLower(strings.TrimSpace(t.ID))
+		nameL := strings.ToLower(strings.TrimSpace(t.Name))
+		combined := idL + " " + nameL
+		isTrial := strings.Contains(idL, "trial") || strings.Contains(nameL, "trial")
+
+		switch {
+		case strings.Contains(combined, "ultra"):
+			if isTrial {
+				return "Ultra Trial"
+			}
+			return "Ultra"
+		case strings.Contains(idL, "pro") || strings.Contains(nameL, "pro"):
+			if isTrial {
+				return "Pro Trial"
+			}
+			return "Pro"
+		case strings.Contains(combined, "enterprise"):
+			return "Enterprise"
+		case strings.Contains(idL, "free") || strings.Contains(nameL, "starter") || strings.Contains(nameL, "free"):
+			return "Free"
+		case idL == "standard-tier":
+			return "Standard"
+		}
+		if name := strings.TrimSpace(t.Name); name != "" && !strings.EqualFold(name, "Antigravity") {
+			return name
+		}
+		return strings.TrimSpace(t.ID)
+	}
+
+	if label := classify(paidTier); label != "" {
+		return label
+	}
+	return classify(currentTier)
+}
+
+// GetCachedTier reads the cached subscription tier label for profileName, validating token fingerprint and maxAge.
+func GetCachedTier(profileName string, maxAge time.Duration) (string, bool) {
+	token, err := ReadToken(profileName)
+	if err != nil {
+		if profileDir, dirErr := GetProfileDir(profileName); dirErr == nil {
+			_ = os.Remove(filepath.Join(profileDir, tierCacheFilename))
+		}
+		return "", false
+	}
+
+	profileDir, err := GetProfileDir(profileName)
+	if err != nil {
+		return "", false
+	}
+
+	data, err := os.ReadFile(filepath.Join(profileDir, tierCacheFilename))
+	if err != nil {
+		return "", false
+	}
+
+	var info ProfileTierInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		return "", false
+	}
+
+	currentFP := calculateTierFingerprint(token)
+	if currentFP == "" || info.Fingerprint != currentFP {
+		return "", false
+	}
+	if maxAge > 0 && time.Since(info.UpdatedAt) > maxAge {
+		return "", false
+	}
+	return info.Label, true
+}
+
+// SaveCachedTier persists tier metadata for profileName bound to its current token fingerprint.
+func SaveCachedTier(profileName string, info *ProfileTierInfo) error {
+	if profileName == "" || info == nil {
+		return nil
+	}
+	profileDir, err := GetProfileDir(profileName)
+	if err != nil {
+		return err
+	}
+	token, _ := ReadToken(profileName)
+	toSave := *info
+	toSave.Fingerprint = calculateTierFingerprint(token)
+	if toSave.UpdatedAt.IsZero() {
+		toSave.UpdatedAt = time.Now()
+	}
+	data, err := json.Marshal(toSave)
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(filepath.Join(profileDir, tierCacheFilename), data, 0600)
+}
+
+// FetchProfileTier returns the profile's plan/tier label ("Free", "Pro", "Pro Trial", "Ultra", etc.),
+// using cached tier metadata when fresh (< 6h) or querying loadCodeAssist otherwise.
+func FetchProfileTier(ctx context.Context, profileName string) (string, error) {
+	if cached, ok := GetCachedTier(profileName, tierCacheTTL); ok {
+		return cached, nil
+	}
+
+	token, err := ReadToken(profileName)
+	if err != nil {
+		return "", err
+	}
+	if IsTokenExpired(token) {
+		if refreshErr := RefreshToken(ctx, profileName); refreshErr == nil {
+			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
+				token = refreshedToken
+			}
+		}
+	}
+	if token.Token.AccessToken == "" {
+		return "", fmt.Errorf("access token is empty")
+	}
+
+	projectID, tierInfo, loadErr := loadCodeAssistWithTier(ctx, token.Token.AccessToken)
+	if loadErr != nil && (isUnauthenticatedError(loadErr) || IsTokenExpired(token)) {
+		if refreshErr := RefreshToken(ctx, profileName); refreshErr == nil {
+			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
+				projectID, tierInfo, loadErr = loadCodeAssistWithTier(ctx, refreshedToken.Token.AccessToken)
+			}
+		}
+	}
+
+	if projectID != "" {
+		_ = SaveCachedProjectID(profileName, projectID)
+	}
+	if tierInfo != nil {
+		_ = SaveCachedTier(profileName, tierInfo)
+		return tierInfo.Label, nil
+	}
+	if stale, ok := GetCachedTier(profileName, 0); ok {
+		return stale, nil
+	}
+	return "", loadErr
+}
+
 // GetCachedProjectID reads the cached project ID for a given profile, if it exists.
 func GetCachedProjectID(profileName string) (string, error) {
 	profileDir, err := GetProfileDir(profileName)
@@ -684,9 +865,13 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 	// 2. First attempt: try using existing access_token directly
 	projectID, err := GetCachedProjectID(profileName)
 	if err != nil || projectID == "" {
-		projectID, err = loadCodeAssist(ctx, accessToken)
+		var tierInfo *ProfileTierInfo
+		projectID, tierInfo, err = loadCodeAssistWithTier(ctx, accessToken)
 		if err == nil && projectID != "" {
 			_ = SaveCachedProjectID(profileName, projectID)
+		}
+		if tierInfo != nil {
+			_ = SaveCachedTier(profileName, tierInfo)
 		}
 	}
 
@@ -701,7 +886,10 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
 				accessToken = refreshedToken.Token.AccessToken
 				// Invalidate potentially stale cached project ID & re-fetch
-				newProjectID, loadErr := loadCodeAssist(ctx, accessToken)
+				newProjectID, tierInfo, loadErr := loadCodeAssistWithTier(ctx, accessToken)
+				if tierInfo != nil {
+					_ = SaveCachedTier(profileName, tierInfo)
+				}
 				if loadErr == nil && newProjectID != "" {
 					_ = SaveCachedProjectID(profileName, newProjectID)
 					summary, err = retrieveUserQuotaSummary(ctx, accessToken, newProjectID)
@@ -727,6 +915,55 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 	}
 
 	return summary, nil
+}
+
+// CollectProfileQuotaInfo gathers email, subscription tier, config status, and quota summary for a profile.
+// When skipDisabled is true and the profile is disabled, no remote API calls are issued.
+func CollectProfileQuotaInfo(ctx context.Context, name string, skipDisabled bool) ProfileQuotaInfo {
+	cliCfg := IsCLIConfigured(name)
+	ideCfg := IsIDEConfigured(name)
+	cfgSum := GetConfigSummary(name)
+
+	if skipDisabled && IsDisabled(name) {
+		email, _ := GetCachedEmail(name)
+		tier, _ := GetCachedTier(name, 0)
+		return ProfileQuotaInfo{
+			ProfileName:   name,
+			Email:         email,
+			Tier:          tier,
+			Active:        false,
+			Error:         "disabled",
+			CLIConfigured: cliCfg,
+			IDEConfigured: ideCfg,
+			Configured:    cfgSum,
+		}
+	}
+
+	summary, err := FetchQuota(ctx, name)
+	var email, tier string
+	if err != nil && isUnauthenticatedError(err) {
+		email, _ = GetCachedEmail(name)
+		tier, _ = GetCachedTier(name, 0)
+	} else {
+		email, _ = FetchProfileEmail(ctx, name)
+		tier, _ = FetchProfileTier(ctx, name)
+	}
+	info := ProfileQuotaInfo{
+		ProfileName:   name,
+		Email:         email,
+		Tier:          tier,
+		CLIConfigured: cliCfg,
+		IDEConfigured: ideCfg,
+		Configured:    cfgSum,
+	}
+	if err != nil {
+		info.Active = false
+		info.Error = err.Error()
+	} else {
+		info.Active = true
+		info.Quota = summary
+	}
+	return info
 }
 
 // ModelQuotaDetails contains 5H and Weekly quota metrics for a specific model group.
@@ -957,9 +1194,7 @@ func GetProfileFullQuotaDetailsFast(profileName, modelName string) (*ModelQuotaD
 	return nil, false
 }
 
-func loadCodeAssist(ctx context.Context, accessToken string) (string, error) {
-	url := "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
-
+func loadCodeAssistWithTier(ctx context.Context, accessToken string) (string, *ProfileTierInfo, error) {
 	reqBody := map[string]interface{}{
 		"metadata": map[string]string{
 			"ideType": "ANTIGRAVITY",
@@ -967,12 +1202,12 @@ func loadCodeAssist(ctx context.Context, accessToken string) (string, error) {
 	}
 	bodyBytes, err := json.Marshal(reqBody)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(bodyBytes))
+	req, err := http.NewRequestWithContext(ctx, "POST", loadCodeAssistURL, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Content-Type", "application/json")
@@ -980,27 +1215,45 @@ func loadCodeAssist(ctx context.Context, accessToken string) (string, error) {
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", formatHTTPError(resp.StatusCode, body)
+		return "", nil, formatHTTPError(resp.StatusCode, body)
 	}
 
 	var res struct {
-		CloudaicompanionProject string `json:"cloudaicompanionProject"`
+		CloudaicompanionProject string          `json:"cloudaicompanionProject"`
+		CurrentTier            *CodeAssistTier `json:"currentTier"`
+		PaidTier               *CodeAssistTier `json:"paidTier"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
-		return "", err
+		return "", nil, err
+	}
+
+	var tierInfo *ProfileTierInfo
+	if res.PaidTier != nil || res.CurrentTier != nil {
+		tierInfo = &ProfileTierInfo{
+			Label:     NormalizeTierLabel(res.PaidTier, res.CurrentTier),
+			UpdatedAt: time.Now(),
+		}
+		if res.PaidTier != nil {
+			tierInfo.TierID = res.PaidTier.ID
+			tierInfo.TierName = res.PaidTier.Name
+		}
+		if res.CurrentTier != nil {
+			tierInfo.CurrentTierID = res.CurrentTier.ID
+			tierInfo.CurrentTierName = res.CurrentTier.Name
+		}
 	}
 
 	if res.CloudaicompanionProject == "" {
-		return "", fmt.Errorf("cloudaicompanionProject is empty in response")
+		return "", tierInfo, fmt.Errorf("cloudaicompanionProject is empty in response")
 	}
 
-	return res.CloudaicompanionProject, nil
+	return res.CloudaicompanionProject, tierInfo, nil
 }
 
 func retrieveUserQuotaSummary(ctx context.Context, accessToken, projectID string) (*QuotaSummary, error) {
@@ -1141,12 +1394,27 @@ func ProgressBar(fraction float64, width int) string {
 // RenderQuotaTable renders a clean tabular view of profile quota information with remaining reset times.
 func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile string, priorities map[string]int) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PROFILE\tPRIO\tEMAIL\tCONFIG\tMODEL GROUP\t5H QUOTA\tRESET (5H)\tWEEKLY QUOTA\tRESET (WEEKLY)")
+	fmt.Fprintln(tw, "PROFILE\tTIER\tPRIO\tEMAIL\tCONFIG\tMODEL GROUP\t5H QUOTA\tRESET (5H)\tWEEKLY QUOTA\tRESET (WEEKLY)")
+
+	disabledMap, _ := GetAllDisabled()
 
 	for _, res := range results {
 		pName := res.ProfileName
 		if pName == currentProfile {
 			pName += " (default)"
+		}
+		isDisabled := disabledMap[res.ProfileName]
+		if isDisabled {
+			pName += " [disabled]"
+		}
+
+		tierStr := res.Tier
+		if tierStr == "" {
+			if cachedTier, ok := GetCachedTier(res.ProfileName, 0); ok && cachedTier != "" {
+				tierStr = cachedTier
+			} else {
+				tierStr = "-"
+			}
 		}
 
 		prioStr := "-"
@@ -1165,26 +1433,34 @@ func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile st
 		}
 
 		if !res.Active {
-			errStr := res.Error
-			if errStr == "" {
-				errStr = "Inactive or not logged in"
+			statusCol := ""
+			if isDisabled && res.Error == "disabled" {
+				statusCol = "Disabled (skipped)"
+			} else {
+				errStr := res.Error
+				if errStr == "" {
+					errStr = "Inactive or not logged in"
+				}
+				statusCol = "[!] Error: " + errStr
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t[!] Error: %s\t-\t-\t-\t-\n", pName, prioStr, emailStr, cfgStr, errStr)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t-\t-\t-\t-\n", pName, tierStr, prioStr, emailStr, cfgStr, statusCol)
 			continue
 		}
 
 		if res.Quota == nil || len(res.Quota.Groups) == 0 {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t[!] No quota info available\t-\t-\t-\t-\n", pName, prioStr, emailStr, cfgStr)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t[!] No quota info available\t-\t-\t-\t-\n", pName, tierStr, prioStr, emailStr, cfgStr)
 			continue
 		}
 
 		for gIdx, group := range res.Quota.Groups {
 			dispProfile := pName
+			dispTier := tierStr
 			dispPrio := prioStr
 			dispEmail := emailStr
 			dispConfig := cfgStr
 			if gIdx > 0 {
 				dispProfile = ""
+				dispTier = ""
 				dispPrio = ""
 				dispEmail = ""
 				dispConfig = ""
@@ -1261,8 +1537,8 @@ func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile st
 				}
 			}
 
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				dispProfile, dispPrio, dispEmail, dispConfig, group.DisplayName, q5h, r5h, qWeekly, rWeekly)
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				dispProfile, dispTier, dispPrio, dispEmail, dispConfig, group.DisplayName, q5h, r5h, qWeekly, rWeekly)
 		}
 	}
 

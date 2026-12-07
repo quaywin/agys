@@ -206,10 +206,11 @@ func Delete(name string) error {
 		return fmt.Errorf("failed to delete profile directory %s: %w", profileDir, err)
 	}
 
-	current, _ := GetCurrent()
+	current, _ := GetCurrentRaw()
 	if current == name {
 		_ = UnsetCurrent()
 	}
+	clearDisabledProfile(name)
 
 	return nil
 }
@@ -239,14 +240,20 @@ func Rename(oldName, newName string) error {
 		return fmt.Errorf("profile %q already exists", newName)
 	}
 
-	current, _ := GetCurrent()
+	current, _ := GetCurrentRaw()
 
 	if err := os.Rename(oldDir, newDir); err != nil {
 		return fmt.Errorf("failed to rename profile directory from %s to %s: %w", oldDir, newDir, err)
 	}
 
+	renameDisabledProfile(oldName, newName)
+
 	if current == oldName {
-		_ = SetCurrent(newName)
+		if IsDisabled(newName) {
+			_ = UnsetCurrent()
+		} else {
+			_ = SetCurrent(newName)
+		}
 	}
 
 	_ = SyncHerdrIntegration(newDir)
@@ -255,8 +262,8 @@ func Rename(oldName, newName string) error {
 
 const currentProfileFilename = "current"
 
-// GetCurrent returns the name of the currently configured default profile, or empty string if none.
-func GetCurrent() (string, error) {
+// GetCurrentRaw returns the raw name in ~/.agys/current without filtering disabled profiles.
+func GetCurrentRaw() (string, error) {
 	agysDir, err := GetAgysDir()
 	if err != nil {
 		return "", err
@@ -274,17 +281,28 @@ func GetCurrent() (string, error) {
 	if name == "" {
 		return "", nil
 	}
+	if IsAuto(name) {
+		return AutoProfileKeyword, nil
+	}
+	return name, nil
+}
 
+// GetCurrent returns the name of the currently configured default profile, or empty string if none or disabled.
+func GetCurrent() (string, error) {
+	name, err := GetCurrentRaw()
+	if err != nil || name == "" {
+		return "", err
+	}
 	if IsAuto(name) {
 		return AutoProfileKeyword, nil
 	}
 
-	// Verify profile still exists
+	// Verify profile still exists and is enabled
 	exists, _, err := Exists(name)
 	if err != nil {
 		return "", err
 	}
-	if !exists {
+	if !exists || IsDisabled(name) {
 		return "", nil
 	}
 
@@ -302,6 +320,9 @@ func SetCurrent(name string) error {
 		}
 		if !exists {
 			return fmt.Errorf("profile %q does not exist", name)
+		}
+		if IsDisabled(name) {
+			return DisabledProfileError(name)
 		}
 	}
 

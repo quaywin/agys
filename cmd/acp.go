@@ -65,6 +65,9 @@ var acpCmd = &cobra.Command{
 			}
 			fmt.Fprintf(os.Stderr, "[agys] Auto-selected ACP profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
 		} else {
+			if profile.IsDisabled(profileName) {
+				return profile.DisabledProfileError(profileName)
+			}
 			targetProfile = profileName
 		}
 

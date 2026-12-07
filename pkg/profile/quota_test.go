@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,6 +118,7 @@ func TestRenderQuotaTable(t *testing.T) {
 		{
 			ProfileName: "work",
 			Email:       "work@example.com",
+			Tier:        "Pro Trial",
 			Active:      true,
 			Quota: &QuotaSummary{
 				Groups: []QuotaGroup{
@@ -171,8 +174,11 @@ func TestRenderQuotaTable(t *testing.T) {
 	out := buf.String()
 	t.Logf("Rendered table output:\n%s", out)
 
-	if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "CONFIG") || !strings.Contains(out, "RESET (5H)") || !strings.Contains(out, "RESET (WEEKLY)") {
+	if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "TIER") || !strings.Contains(out, "CONFIG") || !strings.Contains(out, "RESET (5H)") || !strings.Contains(out, "RESET (WEEKLY)") {
 		t.Errorf("expected headers in table output, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Pro Trial") {
+		t.Errorf("expected 'Pro Trial' tier in table output, got:\n%s", out)
 	}
 
 	if !strings.Contains(out, "work (default)") {
@@ -679,5 +685,150 @@ func TestGetCachedQuotaNormalizesExpiredWindows(t *testing.T) {
 	}
 	if raw.Groups[0].Buckets[0].RemainingFraction != 0.30 {
 		t.Errorf("raw cache must stay untouched, got %v", raw.Groups[0].Buckets[0].RemainingFraction)
+	}
+}
+
+func TestNormalizeTierLabel(t *testing.T) {
+	tests := []struct {
+		name        string
+		paidTier    *CodeAssistTier
+		currentTier *CodeAssistTier
+		want        string
+	}{
+		{
+			name:        "free starter quota",
+			paidTier:    &CodeAssistTier{ID: "free-tier", Name: "Antigravity Starter Quota"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Free",
+		},
+		{
+			name:        "pro trial",
+			paidTier:    &CodeAssistTier{ID: "g1-pro-tier", Name: "Google AI Pro · Trial"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Pro Trial",
+		},
+		{
+			name:        "paid pro",
+			paidTier:    &CodeAssistTier{ID: "g1-pro-tier", Name: "Google AI Pro"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Pro",
+		},
+		{
+			name:        "paid ultra",
+			paidTier:    &CodeAssistTier{ID: "g1-ultra-tier", Name: "Google AI Ultra"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Ultra",
+		},
+		{
+			name:        "ultra trial",
+			paidTier:    &CodeAssistTier{ID: "g1-ultra-tier", Name: "Google AI Ultra · Trial"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Ultra Trial",
+		},
+		{
+			name:        "enterprise",
+			paidTier:    &CodeAssistTier{ID: "enterprise-tier", Name: "Google AI Enterprise"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Enterprise",
+		},
+		{
+			name:        "standard",
+			paidTier:    &CodeAssistTier{ID: "standard-tier", Name: "Antigravity"},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Standard",
+		},
+		{
+			name:        "description upsell does not misclassify free tier",
+			paidTier:    &CodeAssistTier{ID: "free-tier", Name: "Antigravity Starter Quota", Description: "Start a trial or upgrade to Google AI Ultra for higher limits."},
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Free",
+		},
+		{
+			name:        "fallback to currentTier when paidTier nil",
+			paidTier:    nil,
+			currentTier: &CodeAssistTier{ID: "free-tier", Name: "Antigravity"},
+			want:        "Free",
+		},
+		{
+			name: "nil both",
+			want: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NormalizeTierLabel(tc.paidTier, tc.currentTier); got != tc.want {
+				t.Errorf("NormalizeTierLabel() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFetchProfileTier_CacheAndFingerprint(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("work")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	writeToken := func(accessTok, refreshTok string) {
+		var tok OAuthToken
+		tok.Token.AccessToken = accessTok
+		tok.Token.RefreshToken = refreshTok
+		tok.Token.Expiry = time.Now().Add(1 * time.Hour)
+		raw, _ := json.Marshal(tok)
+		if err := WriteTokenToProfile(profDir, string(raw)); err != nil {
+			t.Fatalf("WriteTokenToProfile failed: %v", err)
+		}
+	}
+	writeToken("access-1", "refresh-1")
+
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"cloudaicompanionProject": "proj-123",
+			"currentTier": {"id": "free-tier", "name": "Antigravity"},
+			"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro · Trial"}
+		}`))
+	}))
+	defer srv.Close()
+
+	origURL := loadCodeAssistURL
+	loadCodeAssistURL = srv.URL
+	t.Cleanup(func() { loadCodeAssistURL = origURL })
+
+	tier, err := FetchProfileTier(context.Background(), "work")
+	if err != nil {
+		t.Fatalf("FetchProfileTier failed: %v", err)
+	}
+	if tier != "Pro Trial" {
+		t.Errorf("expected tier 'Pro Trial', got %q", tier)
+	}
+	if calls != 1 {
+		t.Errorf("expected 1 HTTP call, got %d", calls)
+	}
+
+	// Second call hits cache -> zero extra HTTP calls
+	tier2, err := FetchProfileTier(context.Background(), "work")
+	if err != nil || tier2 != "Pro Trial" || calls != 1 {
+		t.Errorf("expected cached 'Pro Trial' with 1 total call, got %q (err=%v, calls=%d)", tier2, err, calls)
+	}
+
+	// Periodic access-token refresh (same refresh token) preserves tier cache
+	writeToken("access-2", "refresh-1")
+	if got, ok := GetCachedTier("work", 0); !ok || got != "Pro Trial" {
+		t.Errorf("expected GetCachedTier to survive access-token-only refresh, got %q (ok=%v)", got, ok)
+	}
+
+	// Account switch / refresh-token rotation invalidates tier cache fingerprint
+	writeToken("access-3", "refresh-2")
+	if _, ok := GetCachedTier("work", 0); ok {
+		t.Errorf("expected GetCachedTier to invalidate after refresh-token change")
 	}
 }

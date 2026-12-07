@@ -169,6 +169,9 @@ func StartRemoteDaemon(ctx context.Context, profileName string, instanceName str
 		if !exists {
 			return nil, fmt.Errorf("profile %q does not exist", profileName)
 		}
+		if IsDisabled(profileName) {
+			return nil, DisabledProfileError(profileName)
+		}
 		targetProfile = profileName
 	}
 

@@ -78,6 +78,9 @@ func runRemoteStart(cmd *cobra.Command, profileName string) error {
 		if !exists {
 			return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
 		}
+		if profile.IsDisabled(profileName) {
+			return profile.DisabledProfileError(profileName)
+		}
 	}
 
 	if remoteForce && !profile.IsAuto(targetProfile) {

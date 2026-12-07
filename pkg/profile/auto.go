@@ -225,23 +225,27 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 		return nil, fmt.Errorf("no profiles found. Create one with `agys add <profile_name>`")
 	}
 
-	// Filter out reserved keywords and apply custom filter function if provided
+	// Filter out disabled profiles, reserved keywords, and apply custom filter function if provided
+	disabledMap, _ := GetAllDisabled()
+	var enabledProfiles []string
 	var candidateProfiles []string
 	for _, p := range profiles {
-		if !IsAuto(p) {
-			if filterFn == nil || filterFn(p) {
-				candidateProfiles = append(candidateProfiles, p)
-			}
+		if IsAuto(p) || disabledMap[p] {
+			continue
+		}
+		enabledProfiles = append(enabledProfiles, p)
+		if filterFn == nil || filterFn(p) {
+			candidateProfiles = append(candidateProfiles, p)
 		}
 	}
 
-	// Fallback to all non-auto profiles if custom filter matches no candidates
+	if len(enabledProfiles) == 0 {
+		return nil, fmt.Errorf("all profiles are disabled. Enable one with `agys enable <profile_name>`")
+	}
+
+	// Fallback to all enabled non-auto profiles if custom filter matches no candidates
 	if len(candidateProfiles) == 0 && filterFn != nil {
-		for _, p := range profiles {
-			if !IsAuto(p) {
-				candidateProfiles = append(candidateProfiles, p)
-			}
-		}
+		candidateProfiles = append(candidateProfiles, enabledProfiles...)
 	}
 
 	if len(candidateProfiles) == 0 {

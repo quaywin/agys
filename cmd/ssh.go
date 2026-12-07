@@ -243,6 +243,9 @@ Examples:
 		if err != nil || !exists {
 			return fmt.Errorf("local profile %q does not exist. Use `agys add %s` to create it first", targetProfile, targetProfile)
 		}
+		if profile.IsDisabled(targetProfile) {
+			return profile.DisabledProfileError(targetProfile)
+		}
 		agyArgs = EnsureDefaultModelAndEffort(agyArgs)
 		fmt.Fprintf(os.Stderr, "[agys] Syncing local profile %q to %s...\n", targetProfile, server)
 		if err := syncProfileToRemote(cmd.Context(), server, targetProfile); err != nil {

@@ -24,12 +24,12 @@ var runCmd = &cobra.Command{
 	Args:              cobra.MinimumNArgs(0),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if runAll {
-			profiles, err := profile.List()
+			profiles, err := profile.ListEnabled()
 			if err != nil {
 				return err
 			}
 			if len(profiles) == 0 {
-				return fmt.Errorf("no active profiles found")
+				return fmt.Errorf("no active enabled profiles found")
 			}
 			agyArgs := args
 			var lastErr error
@@ -212,6 +212,9 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		}
 		fmt.Fprintf(os.Stderr, "[agys] Auto-selected profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
 	} else {
+		if profile.IsDisabled(profileName) {
+			return profile.DisabledProfileError(profileName)
+		}
 		targetProfile = profileName
 	}
 
@@ -599,6 +602,9 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 	}
 
 	if profile.IsAuto(profileName) {
+		if profile.IsDisabled(detectedProfile) {
+			return profileName, agyArgs, fmt.Errorf("resumed conversation %s belongs to disabled profile %q (run `agys enable %s` or specify an enabled profile to migrate)", detectedConvID, detectedProfile, detectedProfile)
+		}
 		// Auto profile mode: automatically preserve and use the owning profile
 		if profileName != detectedProfile {
 			fmt.Fprintf(os.Stderr, "[agys] Resumed conversation detected. Auto-switching profile %q -> %q\n", profileName, detectedProfile)

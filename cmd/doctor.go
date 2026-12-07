@@ -112,6 +112,10 @@ func runDoctor(ctx context.Context) error {
 			if isDefault {
 				suffix = " \033[1;36m(default)\033[0m"
 			}
+			if profile.IsDisabled(p) {
+				fmt.Printf("  \033[1;90m-\033[0m Profile '%s': Disabled (skipped in auto/run-all; run 'agys enable %s' to re-enable)\n", p, p)
+				continue
+			}
 
 			pDir, _ := profile.GetProfileDir(p)
 			token, tokenErr := profile.ReadToken(p)
@@ -133,6 +137,9 @@ func runDoctor(ctx context.Context) error {
 
 			fmt.Printf("  \033[1;32m✓\033[0m Profile '%s'%s\n", p, suffix)
 			fmt.Printf("    - Google Account: %s\n", emailDisplay)
+			if tierLabel, ok := profile.GetCachedTier(p, 0); ok && tierLabel != "" {
+				fmt.Printf("    - Plan / Tier:    %s\n", tierLabel)
+			}
 
 			// Expiry check
 			if !token.Token.Expiry.IsZero() {

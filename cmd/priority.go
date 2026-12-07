@@ -70,11 +70,16 @@ func listPriorities() error {
 	if err != nil {
 		return err
 	}
+	disabledMap, _ := profile.GetAllDisabled()
 
 	fmt.Println("Profile Priorities:")
 	for _, p := range profiles {
 		prio := priorities[p]
-		fmt.Printf("  - %s: %d\n", p, prio)
+		suffix := ""
+		if disabledMap[p] {
+			suffix = " [disabled]"
+		}
+		fmt.Printf("  - %s%s: %d\n", p, suffix, prio)
 	}
 	return nil
 }

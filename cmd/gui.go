@@ -65,6 +65,9 @@ var guiCmd = &cobra.Command{
 			if !exists {
 				return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
 			}
+			if profile.IsDisabled(profileName) {
+				return profile.DisabledProfileError(profileName)
+			}
 			targetProfile = profileName
 		}
 
