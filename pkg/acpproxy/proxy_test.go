@@ -585,13 +585,17 @@ func TestProxy_SwitchProfileClosesIdleBackendAndRewritesSessionID(t *testing.T) 
 		t.Errorf("expected mode=auto preserved across profile switch, got %q", gotMode)
 	}
 
-	// Wait for config_option_update notification emitted on switch
+	// Wait for config_option_update notification emitted immediately on switch
 	h.waitFor(t, "config_option_update", func(m *RPCMessage) bool {
 		if m.Method != "session/update" {
 			return false
 		}
 		return strings.Contains(string(m.Params), `"config_option_update"`) && strings.Contains(string(m.Params), `"personal"`)
 	})
+
+	if err := h.proxy.waitForPendingSwitch(context.Background(), proxySID); err != nil {
+		t.Fatalf("waitForPendingSwitch failed: %v", err)
+	}
 
 	if !workBackend.isClosed() {
 		t.Errorf("expected idle work backend to be closed after switching away")
@@ -696,6 +700,9 @@ func TestProxy_MultiTabConcurrentDifferentProfilesAndBidirectionalRequests(t *te
 		"params":  map[string]any{"sessionId": tab2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
 	})
 	h.waitForID(t, "4")
+	if err := h.proxy.waitForPendingSwitch(context.Background(), tab2.SessionID); err != nil {
+		t.Fatalf("waitForPendingSwitch tab2 failed: %v", err)
+	}
 
 	workB := h.latestBackend("work")
 	personalB := h.latestBackend("personal")
@@ -1206,5 +1213,286 @@ func TestProxy_SwitchProfilePreservesUsageUpdateDuringSyncAndClosesBeforeMigrate
 	}
 	if !workClosedBeforeMigrate.Load() {
 		t.Errorf("expected idle work backend to be closed before MigrateConversation runs")
+	}
+}
+
+func TestProxy_LazySwitchRepliesImmediatelyAndPromptWaitsForReady(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	personalNewStarted := make(chan struct{})
+	releasePersonalNew := make(chan struct{})
+	var personalPromptCount atomic.Int32
+
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "personal" && method == "session/new" {
+			close(personalNewStarted)
+			select {
+			case <-releasePersonalNew:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		if b.profileName == "personal" && method == "session/prompt" {
+			personalPromptCount.Add(1)
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+	workB := h.latestBackend("work")
+
+	// Switching work -> personal must reply immediately even while personal's session/new is blocked.
+	tStart := time.Now()
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("lazy switch failed: %+v", r3.Error)
+	}
+	if elapsed := time.Since(tStart); elapsed > 200*time.Millisecond {
+		t.Errorf("expected immediate lazy switch response (<200ms), took %v", elapsed)
+	}
+	var s3 struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r3.Result, &s3)
+	profSwitching := findConfigOption(t, s3.ConfigOptions, ProfileConfigOptionID)
+	var switchingLabel string
+	for _, o := range profSwitching.Options {
+		if o.Value == "personal" {
+			switchingLabel = o.Name
+		}
+	}
+	if switchingLabel != "personal · ⏳" {
+		t.Errorf("expected immediate switching label 'personal · ⏳', got %q", switchingLabel)
+	}
+
+	<-personalNewStarted
+
+	// Prompt sent before personal finishes session/new must wait cleanly and run on personal.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": s2.SessionID, "prompt": []any{map[string]any{"type": "text", "text": "hello"}}},
+	})
+	close(releasePersonalNew)
+
+	var r4 *RPCMessage
+	var gotReadyUpdate bool
+	deadline := time.After(3 * time.Second)
+	for r4 == nil || !gotReadyUpdate {
+		select {
+		case msg, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("output closed waiting for ready update & prompt")
+			}
+			if canonicalIDKey(msg.ID) == "4" {
+				r4 = msg
+			} else if msg.Method == "session/update" && strings.Contains(string(msg.Params), `"config_option_update"`) && !strings.Contains(string(msg.Params), "⏳") {
+				var p struct {
+					Update struct {
+						ConfigOptions json.RawMessage `json:"configOptions"`
+					} `json:"update"`
+				}
+				if json.Unmarshal(msg.Params, &p) == nil {
+					opt := findConfigOption(t, p.Update.ConfigOptions, ProfileConfigOptionID)
+					if opt.CurrentValue == "personal" {
+						gotReadyUpdate = true
+					}
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for ready update (%v) and prompt resp (%v)", gotReadyUpdate, r4 != nil)
+		}
+	}
+	if r4.Error != nil {
+		t.Fatalf("prompt after lazy switch failed: %+v", r4.Error)
+	}
+	if personalPromptCount.Load() != 1 {
+		t.Errorf("expected prompt routed to personal once, got %d", personalPromptCount.Load())
+	}
+	if !workB.isClosed() {
+		t.Errorf("expected old work backend closed after lazy switch")
+	}
+}
+
+func TestProxy_LazySwitchSupersedesRapidSwitchesWithoutLeakingBackends(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal", "khoi"},
+		autoTarget: "work",
+	}
+
+	personalStarted := make(chan struct{})
+	var khoiPrompts atomic.Int32
+
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "personal" && method == "session/new" {
+			close(personalStarted)
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}
+		if b.profileName == "khoi" && method == "session/prompt" {
+			khoiPrompts.Add(1)
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+	workB := h.latestBackend("work")
+
+	// Switch 1: work -> personal (blocks in session/new until superseded)
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	h.waitForID(t, "3")
+	<-personalStarted
+	personalB := h.latestBackend("personal")
+
+	// Switch 2: personal -> khoi (supersedes Switch 1)
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "khoi"},
+	})
+	h.waitForID(t, "4")
+
+	// Prompt must wait for khoi and run on khoi
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": s2.SessionID},
+	})
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("prompt on khoi failed: %+v", r5.Error)
+	}
+	if khoiPrompts.Load() != 1 {
+		t.Errorf("expected prompt on khoi, got %d", khoiPrompts.Load())
+	}
+
+	// Wait briefly for superseded Switch 1 cleanup goroutine to finish releasing personal & work
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if workB.isClosed() && personalB.isClosed() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !workB.isClosed() {
+		t.Errorf("expected work backend to be closed")
+	}
+	if !personalB.isClosed() {
+		t.Errorf("expected superseded personal backend to be closed")
+	}
+}
+
+func TestProxy_LazySwitchFailureClearsHourglassAndSurfacesError(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal", "khoi"},
+		autoTarget: "work",
+	}
+
+	var khoiPrompts atomic.Int32
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "personal" && method == "session/new" {
+			return nil, &RPCError{Code: -32000, Message: "unauthenticated token"}, nil
+		}
+		if b.profileName == "khoi" && method == "session/prompt" {
+			khoiPrompts.Add(1)
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Switch to broken personal profile: immediate reply shows ⏳, then background failure emits ⚠️.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	h.waitForID(t, "3")
+
+	failUpd := h.waitFor(t, "failed config_option_update with ⚠️", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), `"personal · ⚠️"`)
+	})
+	if strings.Contains(string(failUpd.Params), "⏳") {
+		t.Errorf("expected ⏳ cleared on failure update: %s", string(failUpd.Params))
+	}
+	if !strings.Contains(string(failUpd.Params), "unauthenticated token") {
+		t.Errorf("expected failure reason in description: %s", string(failUpd.Params))
+	}
+
+	// Subsequent prompt should surface the real switch failure reason rather than a generic inactive backend error.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": s2.SessionID},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error == nil || !strings.Contains(r4.Error.Message, "unauthenticated token") {
+		t.Fatalf("expected prompt to surface root switch error, got %+v", r4)
+	}
+
+	// Switching afterward to a healthy profile recovers cleanly.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "khoi"},
+	})
+	h.waitForID(t, "5")
+
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": s2.SessionID},
+	})
+	r6 := h.waitForID(t, "6")
+	if r6.Error != nil {
+		t.Fatalf("expected recovery switch to khoi to succeed, got %+v", r6.Error)
+	}
+	if khoiPrompts.Load() != 1 {
+		t.Errorf("expected prompt on khoi after recovery, got %d", khoiPrompts.Load())
 	}
 }

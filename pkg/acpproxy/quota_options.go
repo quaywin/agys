@@ -370,6 +370,41 @@ func BuildProfileConfigOption(selection, resolvedProfile, modelName string, prof
 	}
 }
 
+func annotateActiveProfileOption(opt ConfigOption, resolvedProfile, suffix, descPrefix, fallbackDesc string) ConfigOption {
+	for i := range opt.Options {
+		if opt.Options[i].Value != opt.CurrentValue {
+			continue
+		}
+		if opt.CurrentValue == profile.AutoProfileKeyword && resolvedProfile != "" {
+			opt.Options[i].Name = fmt.Sprintf("auto → %s · %s", resolvedProfile, suffix)
+		} else {
+			opt.Options[i].Name = fmt.Sprintf("%s · %s", opt.CurrentValue, suffix)
+		}
+		if descPrefix != "" && opt.Options[i].Description != "" {
+			opt.Options[i].Description = descPrefix + opt.Options[i].Description
+		} else if fallbackDesc != "" {
+			opt.Options[i].Description = fallbackDesc
+		}
+		break
+	}
+	return opt
+}
+
+// markProfileOptionSwitching annotates the active option in opt with a compact ⏳ indicator
+// so the user sees the background profile switch is in progress.
+func markProfileOptionSwitching(opt ConfigOption, resolvedProfile string) ConfigOption {
+	return annotateActiveProfileOption(opt, resolvedProfile, "⏳", "Switching... · ", "Switching profile...")
+}
+
+// markProfileOptionFailed annotates the active option in opt with ⚠️ and the switch failure reason.
+func markProfileOptionFailed(opt ConfigOption, resolvedProfile string, err error) ConfigOption {
+	desc := "Switch failed"
+	if err != nil {
+		desc = fmt.Sprintf("Switch failed: %v", err)
+	}
+	return annotateActiveProfileOption(opt, resolvedProfile, "⚠️", "", desc)
+}
+
 // injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array.
 func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
 	var items []json.RawMessage
