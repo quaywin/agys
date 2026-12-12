@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+func float64Ptr(v float64) *float64 {
+	return &v
+}
+
 func TestSessionContextSaveAndGet(t *testing.T) {
 	t.Setenv("HERDR_PANE_ID", "")
 	tempDir := t.TempDir()
@@ -304,20 +308,13 @@ func TestStatusLineBackwardsCompatibilityAndTitlePersistence(t *testing.T) {
 
 func TestParsePayloadQuotaDisambiguation(t *testing.T) {
 	payload := &StatusLinePayload{
-		Quota: map[string]struct {
-			RemainingFraction    float64 `json:"remaining_fraction"`
-			RemainingFractionAlt float64 `json:"remainingFraction"`
-			ResetTime            string  `json:"reset_time"`
-			ResetTimeAlt         string  `json:"resetTime"`
-			ResetInSeconds       uint64  `json:"reset_in_seconds"`
-			ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-		}{
+		Quota: map[string]StatusLineQuotaBucket{
 			"gemini-5h": {
-				RemainingFraction: 0.85,
+				RemainingFraction: float64Ptr(0.85),
 				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-weekly": {
-				RemainingFraction: 0.65,
+				RemainingFraction: float64Ptr(0.65),
 				ResetInSeconds:    7200,
 			},
 		},
@@ -597,28 +594,21 @@ func TestSessionContextEquality_IgnoresTokenCounters(t *testing.T) {
 
 func TestParsePayloadQuota_ModelDisambiguation(t *testing.T) {
 	payload := &StatusLinePayload{
-		Quota: map[string]struct {
-			RemainingFraction    float64 `json:"remaining_fraction"`
-			RemainingFractionAlt float64 `json:"remainingFraction"`
-			ResetTime            string  `json:"reset_time"`
-			ResetTimeAlt         string  `json:"resetTime"`
-			ResetInSeconds       uint64  `json:"reset_in_seconds"`
-			ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-		}{
+		Quota: map[string]StatusLineQuotaBucket{
 			"3p-5h": {
-				RemainingFraction: 1.0,
+				RemainingFraction: float64Ptr(1.0),
 				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"3p-weekly": {
-				RemainingFraction: 1.0,
+				RemainingFraction: float64Ptr(1.0),
 				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-5h": {
-				RemainingFraction: 0.85,
+				RemainingFraction: float64Ptr(0.85),
 				ResetTime:         "2099-01-01T00:00:00Z",
 			},
 			"gemini-weekly": {
-				RemainingFraction: 0.65,
+				RemainingFraction: float64Ptr(0.65),
 				ResetInSeconds:    7200,
 			},
 		},
@@ -987,16 +977,9 @@ func TestParsePayloadQuotaStaleWeeklyNo5hSynthesis(t *testing.T) {
 	// A weekly-only payload whose window expired normalizes to 100% — but the
 	// fresh-account 5H synthesis must not fire off a normalized (not genuinely
 	// full) weekly reading.
-	payload := map[string]struct {
-		RemainingFraction    float64 `json:"remaining_fraction"`
-		RemainingFractionAlt float64 `json:"remainingFraction"`
-		ResetTime            string  `json:"reset_time"`
-		ResetTimeAlt         string  `json:"resetTime"`
-		ResetInSeconds       uint64  `json:"reset_in_seconds"`
-		ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-	}{
+	payload := map[string]StatusLineQuotaBucket{
 		"gemini-weekly": {
-			RemainingFraction: 0.50,
+			RemainingFraction: float64Ptr(0.50),
 			ResetTime:         "2020-01-01T00:00:00Z",
 		},
 	}
@@ -1012,16 +995,46 @@ func TestParsePayloadQuotaStaleWeeklyNo5hSynthesis(t *testing.T) {
 	}
 
 	// A genuinely full weekly (raw 1.0) still synthesizes the full 5H reading.
-	payload["gemini-weekly"] = struct {
-		RemainingFraction    float64 `json:"remaining_fraction"`
-		RemainingFractionAlt float64 `json:"remainingFraction"`
-		ResetTime            string  `json:"reset_time"`
-		ResetTimeAlt         string  `json:"resetTime"`
-		ResetInSeconds       uint64  `json:"reset_in_seconds"`
-		ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-	}{RemainingFraction: 1.0, ResetTime: "2020-01-01T00:00:00Z"}
+	payload["gemini-weekly"] = StatusLineQuotaBucket{RemainingFraction: float64Ptr(1.0), ResetTime: "2020-01-01T00:00:00Z"}
 	details = parsePayloadQuota(payload, "gemini-2.5-flash")
 	if details == nil || details.Fraction5H != 1.0 {
 		t.Errorf("genuinely full weekly should synthesize 5H=100%%, got %+v", details)
+	}
+}
+
+func TestParsePayloadQuota_OmittedRemainingFraction(t *testing.T) {
+	// 1. Payload with omitted remaining_fraction (agy 1.5.30 when quota info is unavailable) must return nil (not 0%)
+	var payloadOmitted StatusLinePayload
+	if err := json.Unmarshal([]byte(`{"quota":{"gemini-5h":{"reset_time":"2099-01-01T00:00:00Z"}}}`), &payloadOmitted); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if details := parsePayloadQuota(payloadOmitted.Quota, "gemini-4-hydrogen"); details != nil {
+		t.Errorf("expected nil when remaining_fraction is omitted, got %+v", details)
+	}
+
+	// 2. Omitted 5h alongside valid weekly must keep 5h=-1.0 and weekly=0.75
+	var payloadPartial StatusLinePayload
+	if err := json.Unmarshal([]byte(`{"quota":{"gemini-5h":{"reset_time":"2099-01-01T00:00:00Z"},"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"2099-01-01T00:00:00Z"}}}`), &payloadPartial); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	detailsPartial := parsePayloadQuota(payloadPartial.Quota, "gemini-4-hydrogen")
+	if detailsPartial == nil {
+		t.Fatalf("expected detailsPartial, got nil")
+	}
+	if detailsPartial.Fraction5H != -1.0 {
+		t.Errorf("expected omitted 5h bucket to remain -1.0, got %v", detailsPartial.Fraction5H)
+	}
+	if detailsPartial.FractionWeekly != 0.75 {
+		t.Errorf("expected FractionWeekly=0.75, got %v", detailsPartial.FractionWeekly)
+	}
+
+	// 3. Explicit remaining_fraction: 0 must still be preserved as 0.0
+	var payloadZero StatusLinePayload
+	if err := json.Unmarshal([]byte(`{"quota":{"gemini-5h":{"remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}}}`), &payloadZero); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	detailsZero := parsePayloadQuota(payloadZero.Quota, "gemini-4-hydrogen")
+	if detailsZero == nil || detailsZero.Fraction5H != 0.0 {
+		t.Errorf("expected explicit remaining_fraction: 0 to parse as 0.0, got %+v", detailsZero)
 	}
 }

@@ -36,7 +36,10 @@ const (
 	TierCacheTTL = 6 * time.Hour
 )
 
-var loadCodeAssistURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+var (
+	loadCodeAssistURL           = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+	retrieveUserQuotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+)
 
 var (
 	antigravityUAOnce sync.Once
@@ -252,11 +255,8 @@ func UpdateCachedQuotaFractions(profileName, modelName string, details *ModelQuo
 	return SaveCachedQuota(profileName, summary)
 }
 
-// GetCachedQuota returns the cached quota summary if available. If maxAge > 0 and the cache is older than maxAge,
-// it returns (nil, false). If maxAge <= 0, it returns the summary regardless of age.
-// GetCachedQuota reads the cached quota summary with expired reset windows
-// normalized to fully available — a cached snapshot can predate a window
-// boundary, so its stored percentages go stale at the boundary.
+// GetCachedQuota returns the cached quota summary if available (with expired reset windows
+// normalized to 100%). If maxAge > 0 and the cache is older than maxAge, it returns (nil, false).
 func GetCachedQuota(profileName string, maxAge time.Duration) (*QuotaSummary, bool) {
 	summary, ok := getCachedQuotaRaw(profileName, maxAge)
 	if !ok {
@@ -385,6 +385,10 @@ func FetchProfileEmail(ctx context.Context, profileName string) (string, error) 
 	if err != nil {
 		return "", err
 	}
+	if email := strings.TrimSpace(token.IDTokenEmail); email != "" {
+		_ = SaveCachedEmail(profileName, email)
+		return email, nil
+	}
 	if IsTokenExpired(token) {
 		if refreshErr := RefreshToken(ctx, profileName); refreshErr == nil {
 			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
@@ -448,7 +452,7 @@ func getOAuthCredentials() (string, string) {
 // ErrUnauthenticated indicates that the session has expired or credentials are invalid.
 var ErrUnauthenticated = errors.New("session expired or invalid credentials (re-login required: agys switch <profile>)")
 
-// OAuthToken represents the structure of antigravity-oauth-token file.
+// OAuthToken represents the structure of antigravity-oauth-token or antigravity-oauth-token-unified file.
 type OAuthToken struct {
 	Token struct {
 		AccessToken  string    `json:"access_token"`
@@ -456,7 +460,9 @@ type OAuthToken struct {
 		RefreshToken string    `json:"refresh_token"`
 		Expiry       time.Time `json:"expiry"`
 	} `json:"token"`
-	AuthMethod string `json:"auth_method"`
+	AuthMethod   string `json:"auth_method,omitempty"`
+	Unified      bool   `json:"unified,omitempty"`
+	IDTokenEmail string `json:"id_token_email,omitempty"`
 }
 
 // QuotaBucket represents a single quota limit (5-hour or weekly).
@@ -831,8 +837,10 @@ func formatHTTPError(statusCode int, body []byte) error {
 // FetchQuota retrieves the quota summary for a specific profile.
 // It returns fresh cached quota (< 45 seconds old) immediately, or fetches from API and caches the result.
 func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) {
-	// 0. Fast-path: Check fresh cache (TTL 45s) for instant 0ms latency
-	if cached, fresh := GetCachedQuota(profileName, 45*time.Second); fresh && cached != nil {
+	// 0. Fast-path: Check fresh cache (TTL 45s) for instant 0ms latency,
+	// unless a cached bucket's reset boundary has already passed.
+	if cached, fresh := getCachedQuotaRaw(profileName, 45*time.Second); fresh && cached != nil && !hasExpiredResetWindow(cached) {
+		NormalizeQuotaSummary(cached)
 		return cached, nil
 	}
 
@@ -1025,8 +1033,12 @@ func ExtractModelQuotaDetails(summary *QuotaSummary, modelName string) *ModelQuo
 			} else if isExplicitGemini {
 				if groupIsGemini {
 					score = 50
-					if IsOrchestratorModel(mLower) && (strings.Contains(gName, "hydrogen") || strings.Contains(gDesc, "hydrogen")) {
-						score = 60
+					if IsOrchestratorModel(mLower) {
+						if strings.Contains(mLower, "neon") && (strings.Contains(gName, "neon") || strings.Contains(gDesc, "neon")) {
+							score = 60
+						} else if !strings.Contains(mLower, "neon") && (strings.Contains(gName, "hydrogen") || strings.Contains(gDesc, "hydrogen")) {
+							score = 60
+						}
 					}
 				} else if !groupIs3P {
 					score = 20
@@ -1042,7 +1054,7 @@ func ExtractModelQuotaDetails(summary *QuotaSummary, modelName string) *ModelQuo
 					return r == '-' || r == '_' || r == '.' || r == ' ' || r == '/'
 				})
 				for _, w := range words {
-					if len(w) >= 5 && !ambiguous[w] && (strings.Contains(gDesc, w) || strings.Contains(gName, w)) {
+					if (len(w) >= 5 || w == "neon") && !ambiguous[w] && (strings.Contains(gDesc, w) || strings.Contains(gName, w)) {
 						tokenScore := 80
 						if w == "gemini" {
 							tokenScore = 50
@@ -1227,8 +1239,8 @@ func loadCodeAssistWithTier(ctx context.Context, accessToken string) (string, *P
 
 	var res struct {
 		CloudaicompanionProject string          `json:"cloudaicompanionProject"`
-		CurrentTier            *CodeAssistTier `json:"currentTier"`
-		PaidTier               *CodeAssistTier `json:"paidTier"`
+		CurrentTier             *CodeAssistTier `json:"currentTier"`
+		PaidTier                *CodeAssistTier `json:"paidTier"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
 		return "", nil, err
@@ -1258,7 +1270,7 @@ func loadCodeAssistWithTier(ctx context.Context, accessToken string) (string, *P
 }
 
 func retrieveUserQuotaSummary(ctx context.Context, accessToken, projectID string) (*QuotaSummary, error) {
-	url := "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	url := retrieveUserQuotaSummaryURL
 
 	reqBody := map[string]string{
 		"project": projectID,
@@ -1293,6 +1305,23 @@ func retrieveUserQuotaSummary(ctx context.Context, accessToken, projectID string
 	}
 
 	return &summary, nil
+}
+
+// hasExpiredResetWindow reports whether any cached bucket with <100% remaining
+// has passed its reset boundary and therefore needs a live refresh.
+func hasExpiredResetWindow(summary *QuotaSummary) bool {
+	if summary == nil {
+		return false
+	}
+	now := time.Now()
+	for _, g := range summary.Groups {
+		for _, b := range g.Buckets {
+			if b.RemainingFraction >= 0 && b.RemainingFraction < 1.0 && !b.ResetTime.IsZero() && now.After(b.ResetTime) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // EffectiveRemainingFraction normalizes a stored remaining fraction against

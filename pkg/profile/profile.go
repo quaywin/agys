@@ -404,13 +404,13 @@ func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *ex
 	realUserHome, _ := GetRealUserHome()
 
 	envMap := map[string]string{
-		"AGYS_PROFILE":    filepath.Base(profileDir),
-		"AGYS_REAL_HOME":  realUserHome,
-		"HOME":            profileDir,
-		"USERPROFILE":     profileDir,
-		"GEMINI_DIR":      filepath.Join(profileDir, ".gemini"),
-		"GEMINI_CLI_DIR":  filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"ANTIGRAVITY_DIR": filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"AGYS_PROFILE":      filepath.Base(profileDir),
+		"AGYS_REAL_HOME":    realUserHome,
+		"HOME":              profileDir,
+		"USERPROFILE":       profileDir,
+		"GEMINI_DIR":        filepath.Join(profileDir, ".gemini"),
+		"GEMINI_CLI_DIR":    filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"ANTIGRAVITY_DIR":   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
 		"XDG_CONFIG_HOME":   filepath.Join(profileDir, ".config"),
 		"XDG_DATA_HOME":     filepath.Join(profileDir, ".local", "share"),
 		"XDG_CACHE_HOME":    filepath.Join(profileDir, ".cache"),
@@ -439,12 +439,12 @@ func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *ex
 }
 
 // SanitizeAgyEnv prepares an environment variable slice for executing `agy`:
-// 1. It strips SSH variables (SSH_CLIENT, SSH_CONNECTION, SSH_TTY) to prevent
-//    agy's remote terminal detection logic from sending uncoordinated DA2 escape queries (\x1b[>c) to /dev/tty,
-//    which causes phantom sequences like "0;0c[>1;0;0c" to leak into the interactive prompt across network/SSH bridges.
-// 2. It ensures TERM_PROGRAM is populated so agy recognizes the host terminal multiplexer and skips
-//    terminal probing routines (Resolution order: envMap > baseEnv > host os.Getenv > "herdr" (if in Herdr) > "agys").
-// 3. It applies specified overrides from envMap without producing duplicate keys.
+//  1. It strips SSH variables (SSH_CLIENT, SSH_CONNECTION, SSH_TTY) to prevent
+//     agy's remote terminal detection logic from sending uncoordinated DA2 escape queries (\x1b[>c) to /dev/tty,
+//     which causes phantom sequences like "0;0c[>1;0;0c" to leak into the interactive prompt across network/SSH bridges.
+//  2. It ensures TERM_PROGRAM is populated so agy recognizes the host terminal multiplexer and skips
+//     terminal probing routines (Resolution order: envMap > baseEnv > host os.Getenv > "herdr" (if in Herdr) > "agys").
+//  3. It applies specified overrides from envMap without producing duplicate keys.
 func SanitizeAgyEnv(baseEnv []string, envMap map[string]string) []string {
 	if baseEnv == nil {
 		baseEnv = os.Environ()
@@ -599,8 +599,22 @@ func SanitizeProfilePath(pathEnv string, realUserHome string, profileDir string)
 	return strings.Join(result, string(os.PathListSeparator))
 }
 
-// GetTokenFilePaths returns all candidate token file paths for a profile directory in priority order.
-func GetTokenFilePaths(profileDir string) []string {
+// GetUnifiedSessionMarkerPath returns the marker file path created by agy unified auth sessions.
+func GetUnifiedSessionMarkerPath(profileDir string) string {
+	return filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
+}
+
+// GetUnifiedTokenFilePaths returns all candidate unified OAuth token file paths for a profile directory.
+func GetUnifiedTokenFilePaths(profileDir string) []string {
+	return []string{
+		filepath.Join(profileDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+		filepath.Join(profileDir, ".gemini", "antigravity", "antigravity-oauth-token-unified"),
+		filepath.Join(profileDir, ".gemini", "antigravity-ide", "antigravity-oauth-token-unified"),
+	}
+}
+
+// GetLegacyTokenFilePaths returns all candidate legacy OAuth token file paths for a profile directory.
+func GetLegacyTokenFilePaths(profileDir string) []string {
 	return []string{
 		filepath.Join(profileDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
 		filepath.Join(profileDir, ".gemini", "antigravity", "antigravity-oauth-token"),
@@ -610,6 +624,16 @@ func GetTokenFilePaths(profileDir string) []string {
 		filepath.Join(profileDir, ".gemini", "antigravity-ide", "antigravity-oauth-token"),
 		filepath.Join(profileDir, ".gemini", "oauth_creds.json"),
 	}
+}
+
+// GetTokenFilePaths returns all candidate token file paths for a profile directory in priority order.
+func GetTokenFilePaths(profileDir string) []string {
+	unified := GetUnifiedTokenFilePaths(profileDir)
+	legacy := GetLegacyTokenFilePaths(profileDir)
+	paths := make([]string, 0, len(unified)+len(legacy))
+	paths = append(paths, unified...)
+	paths = append(paths, legacy...)
+	return paths
 }
 
 // ReadRawTokenData reads token data from the first existing candidate file in profileDir.
@@ -630,7 +654,26 @@ func HasProfileToken(profileName string) bool {
 		return false
 	}
 	for _, p := range GetTokenFilePaths(profileDir) {
-		if fi, err := os.Stat(p); err == nil && fi.Size() > 0 {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnifiedTokenJSON(rawJSON string) bool {
+	var meta struct {
+		Unified bool `json:"unified"`
+	}
+	if err := json.Unmarshal([]byte(rawJSON), &meta); err != nil {
+		return false
+	}
+	return meta.Unified
+}
+
+func hasUnifiedTokenFile(profileDir string) bool {
+	for _, p := range GetUnifiedTokenFilePaths(profileDir) {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() && fi.Size() > 0 {
 			return true
 		}
 	}
@@ -641,7 +684,16 @@ func HasProfileToken(profileName string) bool {
 // It skips writing to files whose content is already identical to rawJSON to avoid unnecessary fsync disk I/O.
 func WriteTokenToProfile(profileDir string, rawJSON string) error {
 	trimmed := []byte(strings.TrimSpace(rawJSON) + "\n")
-	for _, p := range GetTokenFilePaths(profileDir) {
+	unified := isUnifiedTokenJSON(rawJSON) || hasUnifiedTokenFile(profileDir)
+
+	var paths []string
+	if unified {
+		paths = GetUnifiedTokenFilePaths(profileDir)
+	} else {
+		paths = GetLegacyTokenFilePaths(profileDir)
+	}
+
+	for _, p := range paths {
 		if existing, err := os.ReadFile(p); err == nil {
 			if bytes.Equal(existing, trimmed) {
 				continue
@@ -649,6 +701,14 @@ func WriteTokenToProfile(profileDir string, rawJSON string) error {
 		}
 		_ = os.MkdirAll(filepath.Dir(p), 0700)
 		_ = WriteFileAtomic(p, trimmed, 0600)
+	}
+
+	if unified {
+		markerPath := GetUnifiedSessionMarkerPath(profileDir)
+		if _, err := os.Stat(markerPath); os.IsNotExist(err) {
+			_ = os.MkdirAll(filepath.Dir(markerPath), 0700)
+			_ = WriteFileAtomic(markerPath, []byte{}, 0600)
+		}
 	}
 	return nil
 }
@@ -877,16 +937,7 @@ func EnsureKeychain(profileDir string) error {
 
 // IsCLIConfigured checks if a profile has CLI authentication configured.
 func IsCLIConfigured(name string) bool {
-	profileDir, err := GetProfileDir(name)
-	if err != nil {
-		return false
-	}
-	for _, p := range GetTokenFilePaths(profileDir) {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
-			return true
-		}
-	}
-	return false
+	return HasProfileToken(name)
 }
 
 // IsIDEConfigured checks if a profile has IDE user data configured/initialized.
@@ -917,4 +968,3 @@ func GetConfigSummary(name string) string {
 	}
 	return "-"
 }
-

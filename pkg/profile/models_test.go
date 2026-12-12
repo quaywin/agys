@@ -100,6 +100,8 @@ func TestModelSupportsEffort(t *testing.T) {
 		{"gemini-2.5-pro", false},
 		{"claude-3-5-sonnet", false},
 		{"claude-sonnet-4-6", false},
+		{"claude-opus-5-5", true},
+		{"claude-sonnet-5-5", true},
 		{"gpt-4o", false},
 		{"gpt-oss-120b-medium", false},
 		{"deepseek-r1", false},
@@ -193,6 +195,10 @@ func TestSplitModelAndEffort(t *testing.T) {
 		{"gemini-3.8-flash-high", "gemini-3.8-flash", "high"},
 		{"Claude Opus 4.6 (Thinking)", "claude-opus-4-6-thinking", ""},
 		{"Claude Sonnet 4.6 (Thinking)", "claude-sonnet-4-6", ""},
+		{"Claude Opus 5.5 (High)", "claude-opus-5-5", "high"},
+		{"Claude Sonnet 5.5 (Low)", "claude-sonnet-5-5", "low"},
+		{"claude-opus-5-5-medium", "claude-opus-5-5", "medium"},
+		{"gemini-4-neon-none", "gemini-4-neon", "none"},
 		{"GPT-OSS 120B (Medium)", "gpt-oss-120b", "medium"},
 		{"Orchestrator (Neon)", "orchestrator-neon", ""},
 	}
@@ -317,3 +323,42 @@ func TestModelSupportsEffort_AndLatestFallback_WithHydrogenOnlyCache(t *testing.
 	}
 }
 
+func TestParseAgyModelsOutput_Claude55Efforts(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("AGYS_DIR", dir)
+	t.Cleanup(func() {
+		modelCacheLock.Lock()
+		cachedModels = nil
+		cachedModelsPath = ""
+		modelCacheLock.Unlock()
+	})
+
+	sampleOutput := `Fetching available models...
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)
+`
+	dm := ParseAgyModelsOutput(sampleOutput)
+	if err := SaveCachedDiscoveredModels(dm); err != nil {
+		t.Fatalf("failed to seed cache: %v", err)
+	}
+
+	for _, base := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
+		if !ModelSupportsEffort(base) {
+			t.Errorf("expected ModelSupportsEffort(%q) to be true", base)
+		}
+		efforts := GetSupportedEfforts(base)
+		want := []string{"low", "medium", "high"}
+		if len(efforts) != len(want) {
+			t.Fatalf("expected efforts %v for %s, got %v", want, base, efforts)
+		}
+		for i := range want {
+			if efforts[i] != want[i] {
+				t.Errorf("effort[%d] for %s = %q, want %q", i, base, efforts[i], want[i])
+			}
+		}
+	}
+}

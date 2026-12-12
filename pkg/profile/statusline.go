@@ -36,6 +36,16 @@ type SessionContextState struct {
 	UpdatedAt           time.Time `json:"updated_at"`
 }
 
+// StatusLineQuotaBucket represents a single quota bucket entry in the statusLine JSON payload.
+type StatusLineQuotaBucket struct {
+	RemainingFraction    *float64 `json:"remaining_fraction"`
+	RemainingFractionAlt *float64 `json:"remainingFraction"`
+	ResetTime            string   `json:"reset_time"`
+	ResetTimeAlt         string   `json:"resetTime"`
+	ResetInSeconds       uint64   `json:"reset_in_seconds"`
+	ResetInSecondsAlt    uint64   `json:"resetInSeconds"`
+}
+
 // StatusLinePayload represents the JSON payload streamed to stdin by Antigravity CLI statusLine command.
 type StatusLinePayload struct {
 	ConversationID       string  `json:"conversation_id,omitempty"`
@@ -61,14 +71,7 @@ type StatusLinePayload struct {
 	ContextWindowAlt *struct {
 		UsedPercentage float64 `json:"usedPercentage"`
 	} `json:"contextWindow"`
-	Quota map[string]struct {
-		RemainingFraction    float64 `json:"remaining_fraction"`
-		RemainingFractionAlt float64 `json:"remainingFraction"`
-		ResetTime            string  `json:"reset_time"`
-		ResetTimeAlt         string  `json:"resetTime"`
-		ResetInSeconds       uint64  `json:"reset_in_seconds"`
-		ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-	} `json:"quota"`
+	Quota map[string]StatusLineQuotaBucket `json:"quota"`
 }
 
 func getSessionContextPathForPane(profileDir, paneID string) string {
@@ -489,22 +492,7 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 	return nil
 }
 
-func is3PQuotaKey(key string) bool {
-	return Is3PModel(key)
-}
-
-func isGeminiQuotaKey(key string) bool {
-	return IsGeminiModel(key)
-}
-
-func parsePayloadQuota(quotaMap map[string]struct {
-	RemainingFraction    float64 `json:"remaining_fraction"`
-	RemainingFractionAlt float64 `json:"remainingFraction"`
-	ResetTime            string  `json:"reset_time"`
-	ResetTimeAlt         string  `json:"resetTime"`
-	ResetInSeconds       uint64  `json:"reset_in_seconds"`
-	ResetInSecondsAlt    uint64  `json:"resetInSeconds"`
-}, activeModel ...string) *ModelQuotaDetails {
+func parsePayloadQuota(quotaMap map[string]StatusLineQuotaBucket, activeModel ...string) *ModelQuotaDetails {
 	if len(quotaMap) == 0 {
 		return nil
 	}
@@ -541,9 +529,15 @@ func parsePayloadQuota(quotaMap map[string]struct {
 		q := quotaMap[key]
 		k := strings.ToLower(key)
 
-		frac := q.RemainingFraction
-		if frac == 0 && q.RemainingFractionAlt > 0 {
-			frac = q.RemainingFractionAlt
+		var frac float64
+		switch {
+		case q.RemainingFraction != nil:
+			frac = *q.RemainingFraction
+		case q.RemainingFractionAlt != nil:
+			frac = *q.RemainingFractionAlt
+		default:
+			// Bucket omitted remaining_fraction (e.g. agy 1.5.30 when quota info is unavailable): do not fabricate 0%.
+			return
 		}
 		rTime := q.ResetTime
 		if rTime == "" {
@@ -585,11 +579,11 @@ func parsePayloadQuota(quotaMap map[string]struct {
 	// Pass 1: Preferred matching keys (Gemini keys for Gemini models, 3P keys for 3P models)
 	for _, key := range keys {
 		if is3P {
-			if is3PQuotaKey(key) {
+			if Is3PModel(key) {
 				processKey(key)
 			}
 		} else {
-			if isGeminiQuotaKey(key) {
+			if IsGeminiModel(key) {
 				processKey(key)
 			}
 		}
@@ -598,7 +592,7 @@ func parsePayloadQuota(quotaMap map[string]struct {
 	// Pass 2: Fallback to neutral/generic keys (e.g. "5h", "weekly") if missing in group-specific keys
 	if details.Fraction5H < 0 || details.FractionWeekly < 0 {
 		for _, key := range keys {
-			if !is3PQuotaKey(key) && !isGeminiQuotaKey(key) {
+			if !Is3PModel(key) && !IsGeminiModel(key) {
 				processKey(key)
 			}
 		}

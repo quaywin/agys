@@ -26,9 +26,12 @@ const (
 	ModelCacheSchemaVersion = 2
 )
 
-var effortOrder = []string{"low", "medium", "high", "xhigh", "max"}
+var effortOrder = []string{"none", "low", "medium", "high", "xhigh", "max"}
+
+var effortSuffixes = []string{"-max", "-xhigh", "-high", "-medium", "-low", "-none"}
 
 var validEffortLevels = map[string]bool{
+	"none":   true,
 	"low":    true,
 	"medium": true,
 	"high":   true,
@@ -90,7 +93,7 @@ func SplitModelAndEffort(modelOrDisplay string) (string, string) {
 	lower := strings.ToLower(name)
 	if !strings.Contains(lower, " ") {
 		if effort == "" {
-			for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low", "-max"} {
+			for _, suffix := range effortSuffixes {
 				if strings.HasSuffix(lower, suffix) {
 					effort = strings.TrimPrefix(suffix, "-")
 					lower = strings.TrimSuffix(lower, suffix)
@@ -103,6 +106,11 @@ func SplitModelAndEffort(modelOrDisplay string) (string, string) {
 
 	// Handle display names with non-effort parentheticals like "Orchestrator (Neon)"
 	cleanForFields := strings.NewReplacer("(", " ", ")", " ").Replace(lower)
+	if strings.Contains(lower, "claude") {
+		cleanForFields = strings.ReplaceAll(cleanForFields, ".", "-")
+		parts := strings.Fields(cleanForFields)
+		return strings.Join(parts, "-"), effort
+	}
 	parts := strings.Fields(cleanForFields)
 	result := strings.Join(parts, "-")
 
@@ -259,7 +267,7 @@ func ParseAgyModelsOutput(output string) *DiscoveredModels {
 		baseModel := modelID
 		var effort string
 		lowerID := strings.ToLower(modelID)
-		for _, suffix := range []string{"-max", "-xhigh", "-high", "-medium", "-low"} {
+		for _, suffix := range effortSuffixes {
 			if strings.HasSuffix(lowerID, suffix) {
 				baseModel = modelID[:len(modelID)-len(suffix)]
 				effort = strings.TrimPrefix(suffix, "-")
@@ -630,9 +638,10 @@ func IsOrchestratorModel(modelName string) bool {
 }
 
 var standardEffortGeminiModelRegex = regexp.MustCompile(`(?i)^gemini-(\d+)(?:\.(\d+))?(?:\.(\d+))?-(flash|pro|hydrogen|carbon|neon|argon)$`)
+var effortCapableClaudeRegex = regexp.MustCompile(`^claude-(opus|sonnet)-([5-9]|\d{2,})(?:-\d+)?$`)
 
 // ModelSupportsEffort returns true if the specified model supports the `--effort` reasoning flag
-// (e.g. Gemini 3.x Flash/Pro, Gemini 4.x Hydrogen/Carbon/Neon/Argon, or models with discovered effort variants).
+// (e.g. Gemini 3.x Flash/Pro, Gemini 4.x Hydrogen/Carbon/Neon/Argon, Claude 5.5+, or models with discovered effort variants).
 // Specialized or variant-suffixed models such as gemini-4-hydrogen-sonar or gemini-3-pro-image return false
 // unless explicitly listed with effort variants in discovered models.
 func ModelSupportsEffort(model string) bool {
@@ -641,7 +650,7 @@ func ModelSupportsEffort(model string) bool {
 	if m == "" {
 		return true
 	}
-	if IsClaudeModel(m) || IsOpenAIModel(m) || strings.Contains(m, "deepseek") || strings.Contains(m, "qwen") || IsOrchestratorModel(m) {
+	if IsOpenAIModel(m) || strings.Contains(m, "deepseek") || strings.Contains(m, "qwen") || IsOrchestratorModel(m) {
 		return false
 	}
 	if dm := ReadCachedDiscoveredModels(); dm != nil {
@@ -651,6 +660,9 @@ func ModelSupportsEffort(model string) bool {
 		if dm.SchemaVersion >= ModelCacheSchemaVersion && len(dm.ModelEfforts) > 0 && containsModelCaseInsensitive(dm.AllModels, m) {
 			return false
 		}
+	}
+	if IsClaudeModel(m) {
+		return effortCapableClaudeRegex.MatchString(m)
 	}
 	switch m {
 	case "flash", "hydrogen", "carbon", "neon", "argon", "pro":

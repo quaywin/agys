@@ -8,8 +8,6 @@ import (
 	"strings"
 )
 
-const mcpConfigRelativePath = ".gemini/antigravity-cli/mcp_config.json"
-
 // GetMcpConfigPath returns the absolute path to the profile's mcp_config.json file.
 func GetMcpConfigPath(profileDir string) string {
 	return filepath.Join(profileDir, ".gemini", "antigravity-cli", "mcp_config.json")

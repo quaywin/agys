@@ -66,9 +66,14 @@ func TestClone(t *testing.T) {
 		t.Errorf("Expected error when cloning non-existent source profile")
 	}
 
-	// Test: clone should remove token files from destination
+	// Test: clone should remove token files (legacy + unified) and unified session marker from destination
 	tokPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
 	_ = os.WriteFile(tokPath, []byte(`{"token":{"access_token":"src_acc"}}`), 0600)
+	unifiedTokPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+	_ = os.WriteFile(unifiedTokPath, []byte(`{"token":{"access_token":"src_uni"},"unified":true}`), 0600)
+	unifiedMarkerPath := filepath.Join(srcDir, ".gemini", "antigravity-unified-session")
+	_ = os.WriteFile(unifiedMarkerPath, []byte{}, 0600)
+
 	dst3Name := "dest3-profile"
 	if err := Clone(srcName, dst3Name); err != nil {
 		t.Fatalf("Clone with token error: %v", err)
@@ -76,6 +81,14 @@ func TestClone(t *testing.T) {
 	dst3Dir, _ := GetProfileDir(dst3Name)
 	dst3TokPath := filepath.Join(dst3Dir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
 	if _, err := os.Stat(dst3TokPath); !os.IsNotExist(err) {
-		t.Errorf("Expected destination profile token file to be deleted on clone, but it exists")
+		t.Errorf("Expected destination profile legacy token file to be deleted on clone, but it exists")
+	}
+	dst3UnifiedTokPath := filepath.Join(dst3Dir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+	if _, err := os.Stat(dst3UnifiedTokPath); !os.IsNotExist(err) {
+		t.Errorf("Expected destination profile unified token file to be deleted on clone, but it exists")
+	}
+	dst3UnifiedMarkerPath := filepath.Join(dst3Dir, ".gemini", "antigravity-unified-session")
+	if _, err := os.Stat(dst3UnifiedMarkerPath); !os.IsNotExist(err) {
+		t.Errorf("Expected destination profile unified session marker to be deleted on clone, but it exists")
 	}
 }

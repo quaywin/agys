@@ -939,6 +939,29 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 		targetPanes = getMatchingHerdrPanesFromList(quotaCtx, panes, socketPath, paneID, profileName, modelName)
 	}
 
+	var (
+		sharedSummary        *QuotaSummary
+		sharedSummaryErr     error
+		sharedSummaryFetched bool
+	)
+	fetchSharedQuotaDetails := func(model string) (*ModelQuotaDetails, error) {
+		if !sharedSummaryFetched {
+			sharedSummaryFetched = true
+			sharedSummary, sharedSummaryErr = FetchQuota(quotaCtx, profileName)
+		}
+		if sharedSummaryErr != nil {
+			return nil, sharedSummaryErr
+		}
+		if sharedSummary == nil {
+			return nil, fmt.Errorf("no quota summary available")
+		}
+		extracted := ExtractModelQuotaDetails(sharedSummary, model)
+		if extracted == nil || (extracted.Fraction5H < 0 && extracted.FractionWeekly < 0) {
+			return nil, fmt.Errorf("no quota bucket found in summary")
+		}
+		return extracted, nil
+	}
+
 	for _, target := range targetPanes {
 		if target.PaneID == "" {
 			continue
@@ -1078,11 +1101,13 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 		}
 		if matchesModel {
 			details = preloadedDetails[0]
+		} else if isQuotaOnly {
+			details, err = fetchSharedQuotaDetails(targetModel)
 		} else {
 			if fast, ok := GetProfileFullQuotaDetailsFast(profileName, targetModel); ok && fast != nil {
 				details = fast
 			} else {
-				details, err = GetProfileFullQuotaDetailsForModel(quotaCtx, profileName, targetModel)
+				details, err = fetchSharedQuotaDetails(targetModel)
 			}
 		}
 		if err == nil && details != nil && details.Fraction5H >= 0 {
@@ -1146,9 +1171,18 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 			setQuotaTierTokens(tokens, "quota_week", "", 0)
 		}
 
-
 		if isPaneMetadataUnchanged(target, displayAgent, title, tokens) {
 			continue
+		}
+
+		wireTokens := make(map[string]*string, len(tokens))
+		for k, v := range tokens {
+			if v == "" {
+				wireTokens[k] = nil
+			} else {
+				val := v
+				wireTokens[k] = &val
+			}
 		}
 
 		payload := map[string]interface{}{
@@ -1159,7 +1193,7 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 				"source":        "agys",
 				"display_agent": displayAgent,
 				"title":         title,
-				"tokens":        tokens,
+				"tokens":        wireTokens,
 			},
 		}
 
@@ -1198,8 +1232,6 @@ func isPaneMetadataUnchanged(target HerdrPaneMatch, newDisplayAgent, newTitle st
 	}
 	return true
 }
-
-
 
 // SetTerminalTitle is intentionally a no-op because writing raw OSC 0 escape sequences to os.Stderr
 // injects uncoordinated escape sequences into the PTY stream (especially across SSH bridges)
@@ -1357,4 +1389,3 @@ func StartHerdrQuotaWatcher(ctx context.Context, profileName string, modelName .
 		cancel()
 	}
 }
-

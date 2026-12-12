@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -478,6 +479,34 @@ func TestExtractModelQuotaDetails(t *testing.T) {
 	if resGemini == nil || resGemini.GroupName != "Gemini Models" || resGemini.Fraction5H != 0.88 {
 		t.Errorf("expected Gemini Models (0.88) to outrank unrelated non-3P group, got %+v", resGemini)
 	}
+
+	// 10. Dedicated "Gemini 4 Neon" group should beat generic "Gemini Models" for gemini-4-neon and Orchestrator (Neon)
+	neonSummary := &QuotaSummary{
+		Groups: []QuotaGroup{
+			{
+				DisplayName: "Gemini Models",
+				Description: "Gemini 3.8 Flash",
+				Buckets: []QuotaBucket{
+					{BucketID: "gem-5h", Window: "5h", RemainingFraction: 0.90},
+				},
+			},
+			{
+				DisplayName: "Gemini 4 Neon",
+				Description: "Gemini 4 Neon",
+				Buckets: []QuotaBucket{
+					{BucketID: "neon-5h", Window: "5h", RemainingFraction: 0.62},
+				},
+			},
+		},
+	}
+	neonRes := ExtractModelQuotaDetails(neonSummary, "gemini-4-neon")
+	if neonRes == nil || neonRes.GroupName != "Gemini 4 Neon" || neonRes.Fraction5H != 0.62 {
+		t.Errorf("expected gemini-4-neon to match dedicated Gemini 4 Neon group (0.62), got %+v", neonRes)
+	}
+	orchNeonRes := ExtractModelQuotaDetails(neonSummary, "Orchestrator (Neon)")
+	if orchNeonRes == nil || orchNeonRes.GroupName != "Gemini 4 Neon" || orchNeonRes.Fraction5H != 0.62 {
+		t.Errorf("expected Orchestrator (Neon) to match dedicated Gemini 4 Neon group (0.62), got %+v", orchNeonRes)
+	}
 }
 
 func TestGetProfileFullQuotaDetailsFast_FreshAndStale(t *testing.T) {
@@ -830,5 +859,165 @@ func TestFetchProfileTier_CacheAndFingerprint(t *testing.T) {
 	writeToken("access-3", "refresh-2")
 	if _, ok := GetCachedTier("work", 0); ok {
 		t.Errorf("expected GetCachedTier to invalidate after refresh-token change")
+	}
+}
+
+func TestUnifiedOAuthTokenRoundTripAndEmailFastPath(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("uni-email")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	raw := `{"token":{"access_token":"acc-uni","token_type":"Bearer","refresh_token":"ref-uni","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}`
+	if err := WriteTokenToProfile(profDir, raw); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	// Verify OAuthToken round-trip preserves unified and id_token_email
+	tok, err := ReadToken("uni-email")
+	if err != nil {
+		t.Fatalf("ReadToken failed: %v", err)
+	}
+	if !tok.Unified || tok.IDTokenEmail != "tammy@example.com" || tok.AuthMethod != "consumer" {
+		t.Fatalf("expected unified metadata preserved, got %+v", tok)
+	}
+	marshaled, err := json.Marshal(tok)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if !strings.Contains(string(marshaled), `"unified":true`) || !strings.Contains(string(marshaled), `"id_token_email":"tammy@example.com"`) {
+		t.Errorf("expected marshaled token to preserve unified and id_token_email, got %s", string(marshaled))
+	}
+
+	// FetchProfileEmail should return and cache id_token_email without any network call
+	email, err := FetchProfileEmail(context.Background(), "uni-email")
+	if err != nil {
+		t.Fatalf("FetchProfileEmail failed: %v", err)
+	}
+	if email != "tammy@example.com" {
+		t.Errorf("expected email 'tammy@example.com', got %q", email)
+	}
+	cached, err := GetCachedEmail("uni-email")
+	if err != nil || cached != "tammy@example.com" {
+		t.Errorf("expected cached email 'tammy@example.com', got %q (err=%v)", cached, err)
+	}
+}
+
+func TestFetchProfileTier_UnifiedTokenIgnoresIDTokenEmail(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("uni-tier")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	raw := `{"token":{"access_token":"acc-uni","token_type":"Bearer","refresh_token":"ref-uni","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}`
+	if err := WriteTokenToProfile(profDir, raw); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"cloudaicompanionProject": "proj-uni",
+			"currentTier": {"id": "free-tier", "name": "Antigravity"},
+			"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro · Trial"}
+		}`))
+	}))
+	defer srv.Close()
+
+	origURL := loadCodeAssistURL
+	loadCodeAssistURL = srv.URL
+	t.Cleanup(func() { loadCodeAssistURL = origURL })
+
+	tier, err := FetchProfileTier(context.Background(), "uni-tier")
+	if err != nil {
+		t.Fatalf("FetchProfileTier failed: %v", err)
+	}
+	if tier != "Pro Trial" {
+		t.Errorf("expected tier 'Pro Trial' (not id_token_email), got %q", tier)
+	}
+}
+
+func TestFetchQuota_BypassesFreshCacheOnExpiredResetWindow(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("bypass-expired")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-exp","refresh_token":"ref-exp","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	if err := SaveCachedProjectID("bypass-expired", "proj-exp"); err != nil {
+		t.Fatalf("SaveCachedProjectID failed: %v", err)
+	}
+
+	// Cache is brand new (5s old, < 45s TTL) but contains a 5H bucket whose resetTime just passed
+	freshExpired := CachedProfileQuota{
+		UpdatedAt: time.Now().Add(-5 * time.Second),
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{
+							BucketID:          "gemini-5h",
+							Window:            "5h",
+							RemainingFraction: 0.25,
+							ResetTime:         time.Now().Add(-2 * time.Second),
+						},
+					},
+				},
+			},
+		},
+	}
+	rawCache, _ := json.Marshal(freshExpired)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawCache, 0600); err != nil {
+		t.Fatalf("failed to write fresh expired quota cache: %v", err)
+	}
+
+	apiCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2099-01-01T00:00:00Z"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	origQuotaURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origQuotaURL })
+
+	summary, err := FetchQuota(context.Background(), "bypass-expired")
+	if err != nil {
+		t.Fatalf("FetchQuota failed: %v", err)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected FetchQuota to bypass <45s cache on expired reset window and call API once, got %d", apiCalls)
+	}
+	if len(summary.Groups) == 0 || len(summary.Groups[0].Buckets) == 0 || summary.Groups[0].Buckets[0].RemainingFraction != 1.0 {
+		t.Errorf("expected fresh 1.0 quota from API, got %+v", summary)
 	}
 }

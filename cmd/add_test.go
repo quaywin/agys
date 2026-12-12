@@ -127,3 +127,83 @@ func TestAddCmd_ExistingUnauthenticatedProfile(t *testing.T) {
 		t.Errorf("expected pre-existing unauthenticated profile directory to be preserved, but it was removed")
 	}
 }
+
+func TestAddCmd_ExistingAuthenticatedProfile_Unified(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profName := "existing-unified-profile"
+	pDir, err := profile.Create(profName)
+	if err != nil {
+		t.Fatalf("failed to create profile: %v", err)
+	}
+
+	tokPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+	_ = os.MkdirAll(filepath.Dir(tokPath), 0700)
+	_ = os.WriteFile(tokPath, []byte(`{"token":{"access_token":"mock-uni"},"unified":true}`), 0600)
+
+	var buf bytes.Buffer
+	rootCmd.SetOut(&buf)
+	rootCmd.SetErr(&buf)
+	rootCmd.SetArgs([]string{"add", profName})
+	err = rootCmd.Execute()
+	if err == nil {
+		t.Fatalf("expected error adding profile that already exists with unified token")
+	}
+	if !strings.Contains(err.Error(), "already exists") {
+		t.Errorf("expected 'already exists' error, got %v", err)
+	}
+}
+
+func TestAddCmd_UnifiedAuthSavesProfile(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	// Place a fake `agy` binary in <tempHome>/.local/bin so GetAgyPath/SanitizeProfilePath picks it up
+	fakeBinDir := filepath.Join(tempHome, ".local", "bin")
+	if err := os.MkdirAll(fakeBinDir, 0755); err != nil {
+		t.Fatalf("failed to create fake bin dir: %v", err)
+	}
+	fakeAgyPath := filepath.Join(fakeBinDir, "agy")
+	fakeScript := `#!/bin/sh
+set -e
+mkdir -p "$HOME/.gemini/antigravity-cli"
+cat > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" <<'EOF'
+{"token":{"access_token":"uni-access","token_type":"Bearer","refresh_token":"uni-refresh","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}
+EOF
+: > "$HOME/.gemini/antigravity-unified-session"
+exit 0
+`
+	if err := os.WriteFile(fakeAgyPath, []byte(fakeScript), 0755); err != nil {
+		t.Fatalf("failed to write fake agy script: %v", err)
+	}
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	profName := "new-unified-prof"
+	addCmd.SetContext(context.Background())
+	if err := addCmd.RunE(addCmd, []string{profName}); err != nil {
+		t.Fatalf("addCmd.RunE failed: %v", err)
+	}
+
+	pDir, err := profile.GetProfileDir(profName)
+	if err != nil {
+		t.Fatalf("GetProfileDir failed: %v", err)
+	}
+	if _, statErr := os.Stat(pDir); os.IsNotExist(statErr) {
+		t.Fatalf("expected profile directory %s to be preserved, but it was removed", pDir)
+	}
+	if !profile.HasProfileToken(profName) {
+		t.Errorf("expected HasProfileToken(%q) to be true after unified auth", profName)
+	}
+	for _, p := range profile.GetUnifiedTokenFilePaths(pDir) {
+		data, err := os.ReadFile(p)
+		if err != nil || !strings.Contains(string(data), "uni-access") {
+			t.Errorf("expected unified token synced at %s, got %q (err=%v)", p, string(data), err)
+		}
+	}
+}

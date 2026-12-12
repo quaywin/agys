@@ -118,6 +118,7 @@ func syncProfileToRemote(ctx context.Context, server string, profileName string)
 
 	// 1. Tokens & Auth State: Always sync to keep token and identity fresh
 	alwaysSyncFiles := []string{
+		"antigravity-oauth-token-unified",
 		"antigravity-oauth-token",
 		"jetski-standalone-oauth-token",
 		"jetski_state.pbtxt",
@@ -142,6 +143,13 @@ func syncProfileToRemote(ctx context.Context, server string, profileName string)
 		args = append(args, fmt.Sprintf("%s:%s/", server, remoteCliDir))
 		_ = exec.CommandContext(ctx, "scp", args...).Run()
 		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("chmod 600 %s/*token* 2>/dev/null || true", remoteCliDir)).Run()
+	}
+
+	// Sync unified session marker if present locally
+	localUnifiedMarker := profile.GetUnifiedSessionMarkerPath(localProfileDir)
+	if _, err := os.Stat(localUnifiedMarker); err == nil {
+		remoteUnifiedMarker := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-unified-session", profileName)
+		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("touch %s && chmod 600 %s", remoteUnifiedMarker, remoteUnifiedMarker)).Run()
 	}
 
 	return nil

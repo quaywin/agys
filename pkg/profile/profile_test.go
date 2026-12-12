@@ -679,14 +679,14 @@ func TestWriteTokenToProfile_SkipsIdenticalContent(t *testing.T) {
 	profileDir := filepath.Join(tempHome, "test-profile")
 
 	tokenJSON := `{"token": {"access_token": "test-token-123", "refresh_token": "refresh-123"}}`
-	
+
 	// First write creates all candidate files
 	if err := WriteTokenToProfile(profileDir, tokenJSON); err != nil {
 		t.Fatalf("WriteTokenToProfile initial write failed: %v", err)
 	}
 
-	// Record mod times and verify files exist
-	paths := GetTokenFilePaths(profileDir)
+	// Record mod times and verify legacy files exist (and unified paths are NOT created for legacy JSON)
+	paths := GetLegacyTokenFilePaths(profileDir)
 	modTimes := make(map[string]time.Time)
 	for _, p := range paths {
 		info, err := os.Stat(p)
@@ -694,6 +694,11 @@ func TestWriteTokenToProfile_SkipsIdenticalContent(t *testing.T) {
 			t.Fatalf("expected token file %s to exist: %v", p, err)
 		}
 		modTimes[p] = info.ModTime()
+	}
+	for _, p := range GetUnifiedTokenFilePaths(profileDir) {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected unified token file %s NOT to exist for legacy JSON", p)
+		}
 	}
 
 	// Sleep slightly to ensure time tick
@@ -886,4 +891,115 @@ func TestSanitizeAgyEnv(t *testing.T) {
 			t.Errorf("expected TERM_PROGRAM to be present in default environment")
 		}
 	})
+}
+
+func TestWriteTokenToProfile_Unified(t *testing.T) {
+	tempHome := t.TempDir()
+	profileDir := filepath.Join(tempHome, "unified-profile")
+
+	unifiedJSON := `{"token":{"access_token":"uni-access-1","refresh_token":"uni-refresh-1"},"auth_method":"consumer","unified":true,"id_token_email":"user@example.com"}`
+
+	if err := WriteTokenToProfile(profileDir, unifiedJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile unified initial write failed: %v", err)
+	}
+
+	unifiedPaths := GetUnifiedTokenFilePaths(profileDir)
+	modTimes := make(map[string]time.Time)
+	for _, p := range unifiedPaths {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("expected unified token file %s to exist: %v", p, err)
+		}
+		modTimes[p] = info.ModTime()
+	}
+
+	// Unified session marker must be created
+	markerPath := filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
+	if _, err := os.Stat(markerPath); err != nil {
+		t.Fatalf("expected unified session marker %s to exist: %v", markerPath, err)
+	}
+
+	// Legacy paths must NOT be created
+	for _, p := range GetLegacyTokenFilePaths(profileDir) {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("expected legacy token file %s NOT to exist for unified JSON", p)
+		}
+	}
+
+	// Second write with identical content skips rewriting
+	time.Sleep(20 * time.Millisecond)
+	if err := WriteTokenToProfile(profileDir, unifiedJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile unified second write failed: %v", err)
+	}
+	for _, p := range unifiedPaths {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("expected unified token file %s to exist: %v", p, err)
+		}
+		if !info.ModTime().Equal(modTimes[p]) {
+			t.Errorf("expected file %s modtime to remain untouched, but changed", p)
+		}
+	}
+}
+
+func TestUnifiedTokenDiscoveryAndPriority(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profName := "unified-disc"
+	profDir, err := Create(profName)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Write only antigravity-cli unified token
+	unifiedCliPath := filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+	_ = os.MkdirAll(filepath.Dir(unifiedCliPath), 0700)
+	unifiedJSON := `{"token":{"access_token":"uni-tok","refresh_token":"uni-ref"},"unified":true,"id_token_email":"uni@example.com"}`
+	if err := os.WriteFile(unifiedCliPath, []byte(unifiedJSON), 0600); err != nil {
+		t.Fatalf("failed to write unified token: %v", err)
+	}
+
+	if !HasProfileToken(profName) {
+		t.Errorf("expected HasProfileToken to return true for unified token")
+	}
+	if !IsCLIConfigured(profName) {
+		t.Errorf("expected IsCLIConfigured to return true for unified token")
+	}
+
+	raw, err := ReadRawTokenData(profDir)
+	if err != nil || !strings.Contains(string(raw), "uni-tok") {
+		t.Errorf("expected ReadRawTokenData to read unified token, got %q (err=%v)", string(raw), err)
+	}
+
+	tok, err := ReadTokenFromDir(profDir)
+	if err != nil || !tok.Unified || tok.IDTokenEmail != "uni@example.com" {
+		t.Errorf("unexpected parsed unified token: %+v (err=%v)", tok, err)
+	}
+
+	// Plant a legacy token too; unified must still take priority
+	legacyPath := filepath.Join(profDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	_ = os.WriteFile(legacyPath, []byte(`{"token":{"access_token":"legacy-tok"}}`), 0600)
+
+	rawPriority, err := ReadRawTokenData(profDir)
+	if err != nil || !strings.Contains(string(rawPriority), "uni-tok") {
+		t.Errorf("expected unified token to take priority over legacy token, got %q (err=%v)", string(rawPriority), err)
+	}
+
+	// SyncAllTokenLocations on unified profile must populate all unified paths without touching other legacy files
+	if err := SyncAllTokenLocations(profDir); err != nil {
+		t.Fatalf("SyncAllTokenLocations failed: %v", err)
+	}
+	for _, p := range GetUnifiedTokenFilePaths(profDir) {
+		data, err := os.ReadFile(p)
+		if err != nil || !strings.Contains(string(data), "uni-tok") {
+			t.Errorf("expected synced unified token at %s, got %q (err=%v)", p, string(data), err)
+		}
+	}
+	otherLegacy := filepath.Join(profDir, ".gemini", "oauth_creds.json")
+	if _, err := os.Stat(otherLegacy); !os.IsNotExist(err) {
+		t.Errorf("expected SyncAllTokenLocations not to create %s for unified profile", otherLegacy)
+	}
 }

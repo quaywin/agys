@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -865,18 +867,18 @@ func TestReportHerdrMetadata_ClearsStaleQuotaTiers(t *testing.T) {
 
 	select {
 	case payload := <-received:
-		// Ensure warning and danger tokens are explicitly cleared to "" in payload to prevent Herdr from rendering stale tokens
-		if !strings.Contains(payload, `"quota_5h_warning":""`) {
-			t.Errorf("Expected payload to explicitly clear 'quota_5h_warning', got: %s", payload)
+		// Ensure warning and danger tokens are explicitly cleared to null in payload so newer Herdr versions delete stale tokens
+		if !strings.Contains(payload, `"quota_5h_warning":null`) {
+			t.Errorf("Expected payload to explicitly clear 'quota_5h_warning' to null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"quota_5h_danger":""`) {
-			t.Errorf("Expected payload to explicitly clear 'quota_5h_danger', got: %s", payload)
+		if !strings.Contains(payload, `"quota_5h_danger":null`) {
+			t.Errorf("Expected payload to explicitly clear 'quota_5h_danger' to null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"quota_week_warning":""`) {
-			t.Errorf("Expected payload to explicitly clear 'quota_week_warning', got: %s", payload)
+		if !strings.Contains(payload, `"quota_week_warning":null`) {
+			t.Errorf("Expected payload to explicitly clear 'quota_week_warning' to null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"quota_week_danger":""`) {
-			t.Errorf("Expected payload to explicitly clear 'quota_week_danger', got: %s", payload)
+		if !strings.Contains(payload, `"quota_week_danger":null`) {
+			t.Errorf("Expected payload to explicitly clear 'quota_week_danger' to null, got: %s", payload)
 		}
 	case <-time.After(2 * time.Second):
 		t.Errorf("No payload received on mock socket within timeout")
@@ -1495,17 +1497,17 @@ func TestReportHerdrMetadata_InitialSession_NoStaleTitleLeak(t *testing.T) {
 		if !strings.Contains(payload, `"title":"agys: fresh-profile"`) {
 			t.Errorf("Expected window title to reset to 'agys: fresh-profile', got: %s", payload)
 		}
-		if !strings.Contains(payload, `"conversation_title":""`) {
-			t.Errorf("Expected conversation_title token to be empty, got: %s", payload)
+		if !strings.Contains(payload, `"conversation_title":null`) {
+			t.Errorf("Expected conversation_title token to be null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"quota_model_context":""`) {
-			t.Errorf("Expected quota_model_context token to be empty, got: %s", payload)
+		if !strings.Contains(payload, `"quota_model_context":null`) {
+			t.Errorf("Expected quota_model_context token to be null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"quota_context":""`) {
-			t.Errorf("Expected quota_context token to be empty, got: %s", payload)
+		if !strings.Contains(payload, `"quota_context":null`) {
+			t.Errorf("Expected quota_context token to be null, got: %s", payload)
 		}
-		if !strings.Contains(payload, `"cost":""`) {
-			t.Errorf("Expected cost token to be empty, got: %s", payload)
+		if !strings.Contains(payload, `"cost":null`) {
+			t.Errorf("Expected cost token to be null, got: %s", payload)
 		}
 	case <-time.After(2 * time.Second):
 		t.Errorf("No payload received on mock socket within timeout")
@@ -1581,8 +1583,8 @@ func TestReportHerdrMetadata_FreshSessionWithEmptyTitle_ResetsStalePaneTitle(t *
 		if !strings.Contains(payload, `"title":"agys: fresh-profile-2"`) {
 			t.Errorf("Expected window title to reset to 'agys: fresh-profile-2', got: %s", payload)
 		}
-		if !strings.Contains(payload, `"conversation_title":""`) {
-			t.Errorf("Expected conversation_title token to be empty, got: %s", payload)
+		if !strings.Contains(payload, `"conversation_title":null`) {
+			t.Errorf("Expected conversation_title token to be null, got: %s", payload)
 		}
 	case <-time.After(2 * time.Second):
 		t.Errorf("No payload received on mock socket within timeout")
@@ -1675,7 +1677,6 @@ func TestReportHerdrMetadata_NeverOverwritesOtherAgentsOrPanes(t *testing.T) {
 		// No extra RPCs, perfect!
 	}
 }
-
 
 func TestHandleHerdrHook_InternalExecSuppression(t *testing.T) {
 	t.Setenv("AGYS_INTERNAL_EXEC", "1")
@@ -1861,5 +1862,331 @@ func TestReportHerdrQuotaOnly_UpdatesAllPanesOfProfile(t *testing.T) {
 	}
 }
 
+func TestReportHerdrQuotaOnly_ResetsDangerToNormalWithNullClear(t *testing.T) {
+	sockPath := fmt.Sprintf("/tmp/herdr_reset_null_%d.sock", time.Now().UnixNano())
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
 
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Failed to create mock unix listener: %v", err)
+	}
+	defer listener.Close()
 
+	received := make(chan string, 2)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			reqStr := string(buf[:n])
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if strings.Contains(reqStr, "pane.list") {
+				resp := `{"id":"agys:panes:1","result":{"panes":[{"pane_id":"w1:p1","agent":"Antigravity","display_agent":"reset-prof","title":"agys: reset-prof","tokens":{"profile":"reset-prof","model":"gemini-4-hydrogen","quota_5h_danger":"0% 1m","quota_week_normal":"90% 5d"}}]}}`
+				_, _ = conn.Write([]byte(resp + "\n"))
+			} else {
+				_, _ = conn.Write([]byte(`{"id":"agys:metadata:1","result":"ok"}` + "\n"))
+				if strings.Contains(reqStr, "pane.report_metadata") {
+					received <- reqStr
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_ENV", "1")
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+
+	profDir, err := Create("reset-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Write stale (>45s, <4h) cached quota with an expired 5H reset boundary (0.0 -> normalized to 100%)
+	cached := CachedProfileQuota{
+		UpdatedAt: time.Now().Add(-2 * time.Minute),
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{
+							BucketID:          "gemini-5h",
+							Window:            "5h",
+							RemainingFraction: 0.0,
+							ResetTime:         time.Now().Add(-1 * time.Minute),
+						},
+						{
+							BucketID:          "gemini-weekly",
+							Window:            "weekly",
+							RemainingFraction: 0.90,
+							ResetTime:         time.Now().Add(5 * 24 * time.Hour),
+						},
+					},
+				},
+			},
+		},
+	}
+	rawCache, _ := json.Marshal(cached)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawCache, 0600); err != nil {
+		t.Fatalf("failed to write quota cache: %v", err)
+	}
+
+	if err := ReportHerdrQuotaOnly(context.Background(), "reset-prof", "gemini-4-hydrogen"); err != nil {
+		t.Fatalf("ReportHerdrQuotaOnly failed: %v", err)
+	}
+
+	select {
+	case payload := <-received:
+		if !strings.Contains(payload, `"quota_5h_normal":"100%"`) {
+			t.Errorf("expected quota_5h_normal=100%%, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"quota_5h_warning":null`) {
+			t.Errorf("expected quota_5h_warning:null, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"quota_5h_danger":null`) {
+			t.Errorf("expected quota_5h_danger:null to clear stale red badge, got: %s", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for Herdr metadata update")
+	}
+}
+
+func TestReportHerdrQuotaOnly_FetchesFreshQuotaWhenCacheStale(t *testing.T) {
+	sockPath := fmt.Sprintf("/tmp/herdr_fresh_fetch_%d.sock", time.Now().UnixNano())
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
+
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Failed to create mock unix listener: %v", err)
+	}
+	defer listener.Close()
+
+	received := make(chan string, 2)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			reqStr := string(buf[:n])
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if strings.Contains(reqStr, "pane.list") {
+				resp := `{"id":"agys:panes:1","result":{"panes":[{"pane_id":"w1:p1","agent":"Antigravity","display_agent":"fresh-prof","title":"agys: fresh-prof","tokens":{"profile":"fresh-prof","model":"gemini-4-hydrogen","quota_5h_danger":"0%"}}]}}`
+				_, _ = conn.Write([]byte(resp + "\n"))
+			} else {
+				_, _ = conn.Write([]byte(`{"id":"agys:metadata:1","result":"ok"}` + "\n"))
+				if strings.Contains(reqStr, "pane.report_metadata") {
+					received <- reqStr
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_ENV", "1")
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+
+	profDir, err := Create("fresh-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-fresh","refresh_token":"ref-fresh","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	if err := SaveCachedProjectID("fresh-prof", "proj-fresh"); err != nil {
+		t.Fatalf("SaveCachedProjectID failed: %v", err)
+	}
+
+	// Seed a stale cache (>45s, <4h) with 0% and NO resetTime (cannot be normalized by time alone)
+	staleCached := CachedProfileQuota{
+		UpdatedAt: time.Now().Add(-2 * time.Minute),
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.0},
+					},
+				},
+			},
+		},
+	}
+	rawCache, _ := json.Marshal(staleCached)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawCache, 0600); err != nil {
+		t.Fatalf("failed to write stale quota cache: %v", err)
+	}
+
+	apiCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "2099-01-01T00:00:00Z"},
+						{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1.0, "resetTime": "2099-01-07T00:00:00Z"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	origQuotaURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origQuotaURL })
+
+	if err := ReportHerdrQuotaOnly(context.Background(), "fresh-prof", "gemini-4-hydrogen"); err != nil {
+		t.Fatalf("ReportHerdrQuotaOnly failed: %v", err)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected ReportHerdrQuotaOnly to call retrieveUserQuotaSummary once when cache >45s old, got %d", apiCalls)
+	}
+
+	select {
+	case payload := <-received:
+		if !strings.Contains(payload, `"quota_5h_normal":"100%"`) {
+			t.Errorf("expected quota_5h_normal=100%% from live API fetch, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"quota_5h_danger":null`) {
+			t.Errorf("expected quota_5h_danger:null, got: %s", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for Herdr metadata update")
+	}
+}
+
+func TestReportHerdrQuotaOnly_SingleAPIFetchAcrossMultiplePanesOnClockSkew(t *testing.T) {
+	sockPath := fmt.Sprintf("/tmp/herdr_single_fetch_%d.sock", time.Now().UnixNano())
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
+
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Failed to create mock unix listener: %v", err)
+	}
+	defer listener.Close()
+
+	received := make(chan string, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			reqStr := string(buf[:n])
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if strings.Contains(reqStr, "pane.list") {
+				resp := `{"id":"agys:panes:1","result":{"panes":[{"pane_id":"w1:p1","agent":"Antigravity","display_agent":"skew-prof","title":"agys: Pane 1","tokens":{"profile":"skew-prof","model":"gemini-4-hydrogen","conversation_title":"Pane 1"}},{"pane_id":"w1:p2","agent":"Antigravity","display_agent":"skew-prof","title":"agys: Pane 2","tokens":{"profile":"skew-prof","model":"claude-opus-5-5","conversation_title":"Pane 2"}}]}}`
+				_, _ = conn.Write([]byte(resp + "\n"))
+			} else {
+				_, _ = conn.Write([]byte(`{"id":"agys:metadata:1","result":"ok"}` + "\n"))
+				if strings.Contains(reqStr, "pane.report_metadata") {
+					received <- reqStr
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_ENV", "1")
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+
+	profDir, err := Create("skew-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-skew","refresh_token":"ref-skew","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	if err := SaveCachedProjectID("skew-prof", "proj-skew"); err != nil {
+		t.Fatalf("SaveCachedProjectID failed: %v", err)
+	}
+
+	pastReset := time.Now().Add(-2 * time.Second).UTC().Format(time.RFC3339)
+	futureReset := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
+
+	apiCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.40, "resetTime": %q}
+					]
+				},
+				{
+					"displayName": "Claude and GPT models",
+					"buckets": [
+						{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 0.85, "resetTime": %q}
+					]
+				}
+			]
+		}`, pastReset, futureReset)
+	}))
+	defer srv.Close()
+
+	origQuotaURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origQuotaURL })
+
+	if err := ReportHerdrQuotaOnly(context.Background(), "skew-prof", ""); err != nil {
+		t.Fatalf("ReportHerdrQuotaOnly failed: %v", err)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected single API fetch across both panes despite past resetTime, got %d", apiCalls)
+	}
+
+	got := make(map[string]string)
+	for i := 0; i < 2; i++ {
+		select {
+		case payload := <-received:
+			if strings.Contains(payload, `"pane_id":"w1:p1"`) {
+				got["w1:p1"] = payload
+			} else if strings.Contains(payload, `"pane_id":"w1:p2"`) {
+				got["w1:p2"] = payload
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timeout waiting for pane updates; received so far: %v", got)
+		}
+	}
+
+	if p1 := got["w1:p1"]; !strings.Contains(p1, `"quota_5h_normal":"40% due"`) || !strings.Contains(p1, `"group":"Gemini Models"`) {
+		t.Errorf("expected w1:p1 to receive Gemini Models 40%% quota, got: %s", p1)
+	}
+	if p2 := got["w1:p2"]; !strings.Contains(p2, `"quota_5h_normal":"85%`) || !strings.Contains(p2, `"group":"Claude and GPT models"`) {
+		t.Errorf("expected w1:p2 to receive Claude and GPT models 85%% quota, got: %s", p2)
+	}
+}

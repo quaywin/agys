@@ -40,11 +40,6 @@ func GetHerdrConfigPath() string {
 	return filepath.Join(homeDir, ".config", "herdr", "config.toml")
 }
 
-// GetHerdrBackupConfigPath returns the path to the backup config file.
-func GetHerdrBackupConfigPath() string {
-	return filepath.Join(filepath.Dir(GetHerdrConfigPath()), "config.original.toml")
-}
-
 const Compact2RowTOML = `[ui.sidebar.agents]
 rows = [
   ["state_icon", "workspace", { token = "agent", fg = "#38bdf8", bold = true }],
@@ -114,9 +109,6 @@ region = "bottom_non_empty_lines(3)"
 visible_idle = true
 line_regex = ['^\s*>\s*']
 `
-
-// Deprecated: AgysAgentDetectionTOML alias for backwards compatibility.
-const AgysAgentDetectionTOML = LegacyAgysAgentDetectionTOML
 
 // CleanStaleHerdrAgentDetectionManifest removes legacy local override manifests for agy
 // that contain the flawed prompt_box_idle rule (which caused premature "finished" notifications
