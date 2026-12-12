@@ -214,15 +214,14 @@ func SelectBestProfileDetailed(ctx context.Context) (*ProfileScore, error) {
 	return SelectBestProfileFilteredDetailed(ctx, nil)
 }
 
-// SelectBestProfileFilteredDetailed queries available profiles (filtered by filterFn if provided) in parallel and returns the winning ProfileScore with detailed 5h and Weekly quota scores.
-func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profileName string) bool) (*ProfileScore, error) {
+func resolveAutoCandidateTargets(filterFn func(profileName string) bool) ([]string, map[string]int, error) {
 	profiles, err := List()
 	if err != nil {
-		return nil, fmt.Errorf("failed to list profiles: %w", err)
+		return nil, nil, fmt.Errorf("failed to list profiles: %w", err)
 	}
 
 	if len(profiles) == 0 {
-		return nil, fmt.Errorf("no profiles found. Create one with `agys add <profile_name>`")
+		return nil, nil, fmt.Errorf("no profiles found. Create one with `agys add <profile_name>`")
 	}
 
 	// Filter out disabled profiles, reserved keywords, and apply custom filter function if provided
@@ -240,7 +239,7 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 	}
 
 	if len(enabledProfiles) == 0 {
-		return nil, fmt.Errorf("all profiles are disabled. Enable one with `agys enable <profile_name>`")
+		return nil, nil, fmt.Errorf("all profiles are disabled. Enable one with `agys enable <profile_name>`")
 	}
 
 	// Fallback to all enabled non-auto profiles if custom filter matches no candidates
@@ -249,7 +248,7 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 	}
 
 	if len(candidateProfiles) == 0 {
-		return nil, fmt.Errorf("no valid profiles available for auto-selection")
+		return nil, nil, fmt.Errorf("no valid profiles available for auto-selection")
 	}
 
 	// Filter candidate profiles: prefer configured profiles with valid tokens on disk
@@ -269,6 +268,50 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 	}
 
 	priorities, _ := GetAllPriorities()
+	return targets, priorities, nil
+}
+
+// SelectBestProfileFast selects the best profile purely from local disk quota caches (0ms network I/O).
+// Returns (nil, false, nil) if no profile has cached quota newer than maxCacheAge.
+func SelectBestProfileFast(maxCacheAge time.Duration) (*ProfileScore, bool, error) {
+	targets, priorities, err := resolveAutoCandidateTargets(nil)
+	if err != nil {
+		return nil, false, err
+	}
+
+	var validScores []ProfileScore
+	for _, name := range targets {
+		summary, ok := GetCachedQuota(name, maxCacheAge)
+		if !ok || summary == nil {
+			continue
+		}
+		score := Calculate5HQuotaScore(summary)
+		if score < 0 {
+			continue
+		}
+		validScores = append(validScores, ProfileScore{
+			ProfileName: name,
+			Priority:    priorities[name],
+			Active:      true,
+			Score:       score,
+			WeeklyScore: CalculateWeeklyQuotaScore(summary),
+		})
+	}
+
+	if len(validScores) == 0 {
+		return nil, false, nil
+	}
+
+	currentDefault, _ := GetCurrent()
+	return selectWinningProfileScore(validScores, currentDefault), true, nil
+}
+
+// SelectBestProfileFilteredDetailed queries available profiles (filtered by filterFn if provided) in parallel and returns the winning ProfileScore with detailed 5h and Weekly quota scores.
+func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profileName string) bool) (*ProfileScore, error) {
+	targets, priorities, err := resolveAutoCandidateTargets(filterFn)
+	if err != nil {
+		return nil, err
+	}
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -338,6 +381,10 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 		return nil, fmt.Errorf("no active profiles with valid 5h quota information found")
 	}
 
+	return selectWinningProfileScore(validScores, currentDefault), nil
+}
+
+func selectWinningProfileScore(validScores []ProfileScore, currentDefault string) *ProfileScore {
 	// 1. Group valid profiles by Priority tier
 	priorityMap := make(map[int][]ProfileScore)
 	var priorityTiers []int
@@ -369,7 +416,7 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 				return compareProfileScores(healthyCandidates[i], healthyCandidates[j], currentDefault)
 			})
 			winner := healthyCandidates[0]
-			return &winner, nil
+			return &winner
 		}
 	}
 
@@ -396,5 +443,5 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 	})
 
 	winner := validScores[0]
-	return &winner, nil
+	return &winner
 }

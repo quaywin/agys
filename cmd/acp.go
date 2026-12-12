@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/quaywin/agys/pkg/acpproxy"
 	"github.com/quaywin/agys/pkg/profile"
@@ -77,20 +78,31 @@ var acpCmd = &cobra.Command{
 
 		var targetProfile string
 		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileDetailed(baseCtx)
-			if err != nil {
-				return fmt.Errorf("auto profile selection failed: %w", err)
+			best, ok, fastErr := profile.SelectBestProfileFast(4 * time.Hour)
+			if fastErr != nil {
+				return fmt.Errorf("auto profile selection failed: %w", fastErr)
 			}
-			targetProfile = best.ProfileName
-			scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-			if best.Score < 0 {
-				scoreStr = "N/A"
+			if ok && best != nil {
+				targetProfile = best.ProfileName
+			} else if directMode {
+				var err error
+				best, err = profile.SelectBestProfileDetailed(baseCtx)
+				if err != nil {
+					return fmt.Errorf("auto profile selection failed: %w", err)
+				}
+				targetProfile = best.ProfileName
 			}
-			var weeklyStr string
-			if best.WeeklyScore >= 0 {
-				weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
+			if directMode && best != nil && targetProfile != "" {
+				scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
+				if best.Score < 0 {
+					scoreStr = "N/A"
+				}
+				var weeklyStr string
+				if best.WeeklyScore >= 0 {
+					weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
+				}
+				fmt.Fprintf(os.Stderr, "[agys] Auto-selected ACP profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
 			}
-			fmt.Fprintf(os.Stderr, "[agys] Auto-selected ACP profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
 		} else {
 			if profile.IsDisabled(profileName) {
 				return profile.DisabledProfileError(profileName)
@@ -98,7 +110,9 @@ var acpCmd = &cobra.Command{
 			targetProfile = profileName
 		}
 
-		_ = os.Setenv("AGYS_PROFILE", targetProfile)
+		if targetProfile != "" {
+			_ = os.Setenv("AGYS_PROFILE", targetProfile)
+		}
 
 		if !directMode {
 			sigCtx, stopSignal := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)

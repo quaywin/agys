@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,7 @@ type fakeCatalog struct {
 	fastQuotas   map[string]map[string]*QuotaSnapshot // model -> profile -> snap
 	freshQuotas  map[string]map[string]*QuotaSnapshot // model -> profile -> snap
 	sessionHome  map[string]string
+	diskSessions []SessionListItem
 	migrateCalls []migrateCall
 	migrateErr   error
 	onMigrate    func(convID, src, dest string)
@@ -113,6 +116,19 @@ func (c *fakeCatalog) MigrateConversation(convID, srcProfile, destProfile string
 		hook(convID, srcProfile, destProfile)
 	}
 	return err
+}
+
+func (c *fakeCatalog) ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []SessionListItem
+	for _, s := range c.diskSessions {
+		if cwd != "" && s.Cwd != "" && s.Cwd != cwd {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 type fakeBackendCall struct {
@@ -304,11 +320,22 @@ type proxyTestHarness struct {
 	clientIn   io.WriteCloser
 	messages   chan *RPCMessage
 	runDone    chan error
+	stopOnce   sync.Once
 	backendsMu sync.Mutex
 	backends   map[string][]*fakeBackend
 }
 
-func startProxyHarness(t *testing.T, initialSel, initialResolved string, cat ProfileCatalog, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
+func (h *proxyTestHarness) stop() {
+	h.stopOnce.Do(func() {
+		_ = h.clientIn.Close()
+		select {
+		case <-h.runDone:
+		case <-time.After(3 * time.Second):
+		}
+	})
+}
+
+func startProxyHarnessWithCache(t *testing.T, initialSel, initialResolved string, cat ProfileCatalog, initCache InitResultCache, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
 	t.Helper()
 	clientInR, clientInW := io.Pipe()
 	clientOutR, clientOutW := io.Pipe()
@@ -324,6 +351,7 @@ func startProxyHarness(t *testing.T, initialSel, initialResolved string, cat Pro
 		InitialSelection: initialSel,
 		InitialResolved:  initialResolved,
 		Catalog:          cat,
+		InitCache:        initCache,
 		Stdin:            clientInR,
 		Stdout:           clientOutW,
 		Stderr:           io.Discard,
@@ -361,14 +389,14 @@ func startProxyHarness(t *testing.T, initialSel, initialResolved string, cat Pro
 	}()
 
 	t.Cleanup(func() {
-		_ = clientInW.Close()
-		select {
-		case <-h.runDone:
-		case <-time.After(3 * time.Second):
-		}
+		h.stop()
 	})
 
 	return h
+}
+
+func startProxyHarness(t *testing.T, initialSel, initialResolved string, cat ProfileCatalog, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
+	return startProxyHarnessWithCache(t, initialSel, initialResolved, cat, nil, handler)
 }
 
 func (h *proxyTestHarness) send(t *testing.T, msg any) {
@@ -603,16 +631,19 @@ func TestProxy_SwitchProfileClosesIdleBackendAndRewritesSessionID(t *testing.T) 
 	cat.mu.Lock()
 	migCount := len(cat.migrateCalls)
 	cat.mu.Unlock()
-	if migCount != 0 {
-		t.Errorf("expected no MigrateConversation call before first prompt, got %d", migCount)
+	if migCount != 1 {
+		t.Errorf("expected single MigrateConversation call to keep canonical sessionId, got %d", migCount)
 	}
 
 	personalBackend := h.latestBackend("personal")
 	if personalBackend == nil || personalBackend.callCount("initialize") != 1 {
 		t.Fatalf("expected personal backend to replay initialize once")
 	}
+	if personalBackend.callCount("session/resume") != 1 {
+		t.Errorf("expected personal backend to call session/resume once, got %d", personalBackend.callCount("session/resume"))
+	}
 
-	// Send prompt on same proxySID -> must route to personalBackend and rewrite notification sessionId back to proxySID
+	// Send prompt on same proxySID -> must route cleanly to personalBackend with canonical sessionId
 	h.send(t, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      5,
@@ -623,7 +654,7 @@ func TestProxy_SwitchProfileClosesIdleBackendAndRewritesSessionID(t *testing.T) 
 		return m.Method == "session/update" && strings.Contains(string(m.Params), "from-personal")
 	})
 	if extractSessionID(chunkMsg.Params) != proxySID {
-		t.Errorf("expected rewritten proxySID %q in notification, got %q", proxySID, extractSessionID(chunkMsg.Params))
+		t.Errorf("expected proxySID %q in notification, got %q", proxySID, extractSessionID(chunkMsg.Params))
 	}
 	r5 := h.waitForID(t, "5")
 	if r5.Error != nil {
@@ -633,8 +664,8 @@ func TestProxy_SwitchProfileClosesIdleBackendAndRewritesSessionID(t *testing.T) 
 	if workPromptSID != "" {
 		t.Errorf("work backend should not receive prompt after switch, got %q", workPromptSID)
 	}
-	if personalPromptSID == "" || personalPromptSID == proxySID {
-		t.Errorf("expected personal backend to receive its own backend sessionId, got %q", personalPromptSID)
+	if personalPromptSID != proxySID {
+		t.Errorf("expected personal backend to receive canonical sessionId %q, got %q", proxySID, personalPromptSID)
 	}
 }
 
@@ -1061,13 +1092,24 @@ func TestProxy_SwitchProfileFallsBackToNewIfMigrationOrResumeFails(t *testing.T)
 	}
 
 	// Case 2: MigrateConversation succeeds, session/resume returns RPC error -> falls back to session/new
+	// and preserves bidirectional sessionId rewriting between proxySID and backendSID.
 	cat2 := &fakeCatalog{
 		profiles:   []string{"work", "personal"},
 		autoTarget: "work",
 	}
+	var personalPromptBackendSID string
 	h2 := startProxyHarness(t, "work", "work", cat2, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
 		if method == "session/resume" {
 			return nil, &RPCError{Code: -32000, Message: "corrupt db"}, nil
+		}
+		if b.profileName == "personal" && method == "session/prompt" {
+			personalPromptBackendSID = extractSessionID(params)
+			notif, _ := json.Marshal(map[string]any{
+				"sessionId": personalPromptBackendSID,
+				"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "text": "fallback-reply"},
+			})
+			b.onServerMsg("personal", &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: notif})
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
 		}
 		return b.defaultHandle(method, params)
 	})
@@ -1096,6 +1138,21 @@ func TestProxy_SwitchProfileFallsBackToNewIfMigrationOrResumeFails(t *testing.T)
 	personalB2 := h2.latestBackend("personal")
 	if personalB2.callCount("session/resume") != 1 || personalB2.callCount("session/new") != 1 {
 		t.Errorf("expected session/resume attempt followed by session/new fallback (resume=%d, new=%d)", personalB2.callCount("session/resume"), personalB2.callCount("session/new"))
+	}
+
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": map[string]any{"sessionId": s22.SessionID}})
+	chunk := h2.waitFor(t, "fallback prompt chunk", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "fallback-reply")
+	})
+	if extractSessionID(chunk.Params) != s22.SessionID {
+		t.Errorf("expected rewritten proxy sessionId %q on fallback update, got %q", s22.SessionID, extractSessionID(chunk.Params))
+	}
+	r25 := h2.waitForID(t, "5")
+	if r25.Error != nil {
+		t.Fatalf("follow-up prompt after fallback failed: %+v", r25.Error)
+	}
+	if personalPromptBackendSID == "" || personalPromptBackendSID == s22.SessionID {
+		t.Errorf("expected fallback personal backend to receive its own new backendSessionId != %q, got %q", s22.SessionID, personalPromptBackendSID)
 	}
 }
 
@@ -1227,7 +1284,7 @@ func TestProxy_LazySwitchRepliesImmediatelyAndPromptWaitsForReady(t *testing.T) 
 	var personalPromptCount atomic.Int32
 
 	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
-		if b.profileName == "personal" && method == "session/new" {
+		if b.profileName == "personal" && (method == "session/resume" || method == "session/new") {
 			close(personalNewStarted)
 			select {
 			case <-releasePersonalNew:
@@ -1351,12 +1408,16 @@ func TestProxy_LazySwitchSupersedesRapidSwitchesWithoutLeakingBackends(t *testin
 
 	personalStarted := make(chan struct{})
 	var khoiPrompts atomic.Int32
+	var khoiResumeSID string
 
 	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
-		if b.profileName == "personal" && method == "session/new" {
+		if b.profileName == "personal" && (method == "session/resume" || method == "session/new") {
 			close(personalStarted)
 			<-ctx.Done()
 			return nil, nil, ctx.Err()
+		}
+		if b.profileName == "khoi" && method == "session/resume" {
+			khoiResumeSID = extractSessionID(params)
 		}
 		if b.profileName == "khoi" && method == "session/prompt" {
 			khoiPrompts.Add(1)
@@ -1409,6 +1470,9 @@ func TestProxy_LazySwitchSupersedesRapidSwitchesWithoutLeakingBackends(t *testin
 	if khoiPrompts.Load() != 1 {
 		t.Errorf("expected prompt on khoi, got %d", khoiPrompts.Load())
 	}
+	if khoiResumeSID != s2.SessionID {
+		t.Errorf("expected khoi to resume canonical sessionId %q, got %q", s2.SessionID, khoiResumeSID)
+	}
 
 	// Wait briefly for superseded Switch 1 cleanup goroutine to finish releasing personal & work
 	deadline := time.Now().Add(2 * time.Second)
@@ -1434,7 +1498,7 @@ func TestProxy_LazySwitchFailureClearsHourglassAndSurfacesError(t *testing.T) {
 
 	var khoiPrompts atomic.Int32
 	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
-		if b.profileName == "personal" && method == "session/new" {
+		if b.profileName == "personal" && (method == "session/resume" || method == "session/new") {
 			return nil, &RPCError{Code: -32000, Message: "unauthenticated token"}, nil
 		}
 		if b.profileName == "khoi" && method == "session/prompt" {
@@ -1567,11 +1631,7 @@ func TestProxy_LazySwitchKeepsBackendAliveAfterSwitchCtxCancels(t *testing.T) {
 		h.runDone <- err
 	}()
 	t.Cleanup(func() {
-		_ = clientInW.Close()
-		select {
-		case <-h.runDone:
-		case <-time.After(3 * time.Second):
-		}
+		h.stop()
 	})
 
 	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
@@ -1621,5 +1681,390 @@ func TestProxy_LazySwitchKeepsBackendAliveAfterSwitchCtxCancels(t *testing.T) {
 	r5 := h.waitForID(t, "5")
 	if r5.Error != nil {
 		t.Fatalf("prompt after lazy switch failed: %+v", r5.Error)
+	}
+}
+
+func TestProxy_SessionListAggregatesAcrossProfilesAndRoutesLoad(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal", "khoi"},
+		autoTarget: "work",
+		diskSessions: []SessionListItem{
+			{SessionID: "sess-work-1", Cwd: "/repo", Title: "raw prompt work", UpdatedAt: "2026-12-12T10:00:00Z", Profile: "work"},
+			{SessionID: "sess-personal-1", Cwd: "/repo", Title: "Fix auth bug", UpdatedAt: "2026-12-12T12:00:00Z", Profile: "personal"},
+			{SessionID: "sess-khoi-1", Cwd: "/repo", Title: "Refactor UI", UpdatedAt: "2026-12-12T11:00:00Z", Profile: "khoi"},
+			{SessionID: "sess-other-repo", Cwd: "/other", Title: "Unrelated", UpdatedAt: "2026-12-12T13:00:00Z", Profile: "personal"},
+		},
+	}
+
+	var khoiLoadedSID string
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "work" && method == "session/list" {
+			// Live backend supplies fresher AI-generated title for sess-work-1; internal commit checks must be filtered out.
+			return json.RawMessage(`{"sessions":[{"sessionId":"sess-work-1","cwd":"/repo","title":"Live AI Title","updatedAt":"2026-12-12T12:30:00Z"},{"sessionId":"sess-internal-1","cwd":"/repo","title":"[AGYS_INTERNAL_COMMIT_CHECK] diff","updatedAt":"2026-12-12T12:45:00Z"}]}`), nil, nil
+		}
+		if b.profileName == "khoi" && method == "session/load" {
+			khoiLoadedSID = extractSessionID(params)
+			res, _ := json.Marshal(map[string]any{
+				"sessionId": khoiLoadedSID,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+				},
+			})
+			return res, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/list error: %+v", r2.Error)
+	}
+
+	var listRes struct {
+		Sessions []SessionListItem `json:"sessions"`
+	}
+	if err := json.Unmarshal(r2.Result, &listRes); err != nil {
+		t.Fatalf("unmarshal session/list: %v", err)
+	}
+	if len(listRes.Sessions) != 3 {
+		t.Fatalf("expected 3 sessions matching /repo across all profiles, got %d: %+v", len(listRes.Sessions), listRes.Sessions)
+	}
+	// Sorted newest first: work (12:30) -> personal (12:00) -> khoi (11:00)
+	if listRes.Sessions[0].SessionID != "sess-work-1" || listRes.Sessions[0].Title != "[work] Live AI Title" {
+		t.Errorf("expected live work title prioritized first, got %+v", listRes.Sessions[0])
+	}
+	if listRes.Sessions[1].SessionID != "sess-personal-1" || listRes.Sessions[1].Title != "[personal] Fix auth bug" {
+		t.Errorf("expected personal session second, got %+v", listRes.Sessions[1])
+	}
+	if listRes.Sessions[2].SessionID != "sess-khoi-1" || listRes.Sessions[2].Title != "[khoi] Refactor UI" {
+		t.Errorf("expected khoi session third, got %+v", listRes.Sessions[2])
+	}
+
+	// Loading sess-khoi-1 (discovered via session/list, not in FindProfileForSession) must route to khoi!
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": map[string]any{"sessionId": "sess-khoi-1", "cwd": "/repo"}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("session/load for khoi failed: %+v", r3.Error)
+	}
+	if khoiLoadedSID != "sess-khoi-1" {
+		t.Errorf("expected session/load routed to khoi with sess-khoi-1, got %q", khoiLoadedSID)
+	}
+	var loadRes struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r3.Result, &loadRes)
+	profOpt := findConfigOption(t, loadRes.ConfigOptions, ProfileConfigOptionID)
+	if profOpt.CurrentValue != "khoi" {
+		t.Errorf("expected loaded session profile currentValue=khoi, got %q", profOpt.CurrentValue)
+	}
+}
+
+func TestProxy_SessionLoadStreamsHistoricalUpdatesBeforeResponse(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "tammy"},
+		autoTarget: "work",
+		sessionHome: map[string]string{
+			"hist-sess-1": "tammy",
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "tammy" && method == "session/load" {
+			sid := extractSessionID(params)
+			// Real agy acp streams historical message chunks BEFORE returning session/load result!
+			for _, chunk := range []struct {
+				kind string
+				text string
+			}{
+				{kind: "user_message_chunk", text: "old user msg"},
+				{kind: "agent_message_chunk", text: "old agent reply"},
+			} {
+				notif, _ := json.Marshal(map[string]any{
+					"sessionId": sid,
+					"update":    map[string]any{"sessionUpdate": chunk.kind, "text": chunk.text},
+				})
+				b.onServerMsg("tammy", &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: notif})
+			}
+			res, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+				},
+			})
+			return res, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": map[string]any{"sessionId": "hist-sess-1", "cwd": "/repo", "mcpServers": []any{}}})
+
+	var gotUserChunk, gotAgentChunk bool
+	var r2 *RPCMessage
+	deadline := time.After(3 * time.Second)
+	for !gotUserChunk || !gotAgentChunk || r2 == nil {
+		select {
+		case msg, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("output closed waiting for history stream & load response")
+			}
+			if canonicalIDKey(msg.ID) == "2" {
+				r2 = msg
+			} else if msg.Method == "session/update" {
+				s := string(msg.Params)
+				if strings.Contains(s, "old user msg") && extractSessionID(msg.Params) == "hist-sess-1" {
+					gotUserChunk = true
+				}
+				if strings.Contains(s, "old agent reply") && extractSessionID(msg.Params) == "hist-sess-1" {
+					gotAgentChunk = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for historical chunks (user=%v, agent=%v, resp=%v)", gotUserChunk, gotAgentChunk, r2 != nil)
+		}
+	}
+	if r2.Error != nil {
+		t.Fatalf("session/load failed: %+v", r2.Error)
+	}
+}
+
+
+func setupTestAgyBinary(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	agyPath := filepath.Join(binDir, "agy")
+	if err := os.WriteFile(agyPath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatalf("write fake agy binary: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+}
+
+func TestProxy_InitCacheSkipsSpawningAutoOnSessionLoad(t *testing.T) {
+	setupTestAgyBinary(t)
+	cache := NewDiskInitResultCacheAt(filepath.Join(t.TempDir(), "acp_init_cache.json"))
+	initParams := json.RawMessage(`{"protocolVersion":1}`)
+	initKey := buildInitCacheKey(nil, initParams)
+	if initKey == "" {
+		t.Fatalf("expected non-empty initCacheKey")
+	}
+	cache.Save(initKey, json.RawMessage(`{"protocolVersion":1,"agentInfo":{"name":"cached-acp","version":"1.0"}}`))
+
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "tammy"},
+		autoTarget: "work",
+		sessionHome: map[string]string{
+			"tammy-conv-1": "tammy",
+		},
+		diskSessions: []SessionListItem{
+			{SessionID: "tammy-conv-1", Cwd: "/repo", Title: "Old Tammy Thread", UpdatedAt: "2026-12-12T12:00:00Z", Profile: "tammy"},
+		},
+	}
+
+	h := startProxyHarnessWithCache(t, "auto", "work", cat, cache, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "tammy" && method == "session/load" {
+			sid := extractSessionID(params)
+			res, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+				},
+			})
+			return res, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	r1 := h.waitForID(t, "1")
+	if r1.Error != nil || !strings.Contains(string(r1.Result), `"cached-acp"`) {
+		t.Fatalf("expected cached initialize response, got %+v", r1)
+	}
+	if h.latestBackend("work") != nil {
+		t.Fatalf("expected NO work/auto backend spawned on cached initialize")
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/list failed: %+v", r2.Error)
+	}
+	if h.latestBackend("work") != nil || h.latestBackend("tammy") != nil {
+		t.Fatalf("expected 0 backends spawned during session/list on cached initialize")
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": map[string]any{"sessionId": "tammy-conv-1", "cwd": "/repo", "mcpServers": []any{}}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("session/load failed: %+v", r3.Error)
+	}
+
+	if h.latestBackend("work") != nil {
+		t.Errorf("expected work/auto backend NEVER spawned when only loading tammy session")
+	}
+	tammyB := h.latestBackend("tammy")
+	if tammyB == nil {
+		t.Fatalf("expected tammy backend to be spawned")
+	}
+	if tammyB.callCount("initialize") != 1 {
+		t.Errorf("expected tammy backend to replay initialize once, got %d", tammyB.callCount("initialize"))
+	}
+	if tammyB.callCount("session/load") != 1 {
+		t.Errorf("expected tammy backend to handle session/load once, got %d", tammyB.callCount("session/load"))
+	}
+}
+
+func TestProxy_ColdInitCacheClosesUnusedInitialBackendOnSessionLoad(t *testing.T) {
+	setupTestAgyBinary(t)
+	cache := NewDiskInitResultCacheAt(filepath.Join(t.TempDir(), "acp_init_cache.json"))
+
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "tammy"},
+		autoTarget: "work",
+		sessionHome: map[string]string{
+			"tammy-conv-2": "tammy",
+		},
+	}
+
+	h := startProxyHarnessWithCache(t, "auto", "work", cat, cache, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "tammy" && method == "session/load" {
+			sid := extractSessionID(params)
+			res, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+				},
+			})
+			return res, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	workB := h.latestBackend("work")
+	if workB == nil {
+		t.Fatalf("expected work backend spawned on cold-cache initialize")
+	}
+	initKey := buildInitCacheKey(nil, json.RawMessage(`{"protocolVersion":1}`))
+	if _, ok := cache.Load(initKey); !ok {
+		t.Errorf("expected initialize result saved to cache on miss")
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": map[string]any{"sessionId": "tammy-conv-2", "cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/load failed: %+v", r2.Error)
+	}
+
+	if !workB.isClosed() {
+		t.Errorf("expected unused zero-ref work backend to be closed when session/load routes to tammy")
+	}
+	if tammyB := h.latestBackend("tammy"); tammyB == nil || tammyB.isClosed() {
+		t.Errorf("expected active tammy backend to remain open")
+	}
+}
+
+func TestProxy_LazySwitchCanonicalUUIDSurvivesReopen(t *testing.T) {
+	setupTestAgyBinary(t)
+	cache := NewDiskInitResultCacheAt(filepath.Join(t.TempDir(), "acp_init_cache.json"))
+
+	cat := &fakeCatalog{
+		profiles:    []string{"work", "personal"},
+		autoTarget:  "work",
+		sessionHome: map[string]string{},
+	}
+	cat.onMigrate = func(convID, src, dest string) {
+		cat.mu.Lock()
+		cat.sessionHome[convID] = dest
+		cat.mu.Unlock()
+	}
+
+	// Proxy #1: auto resolves to work -> session/new -> lazy switch to personal before first prompt -> chat.
+	var personalPromptSID string
+	h1 := startProxyHarnessWithCache(t, "auto", "work", cat, cache, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "personal" && method == "session/prompt" {
+			personalPromptSID = extractSessionID(params)
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h1.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h1.waitForID(t, "1")
+
+	h1.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h1.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+	proxySID := s2.SessionID
+
+	cat.mu.Lock()
+	cat.sessionHome[proxySID] = "work"
+	cat.mu.Unlock()
+
+	h1.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": proxySID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	h1.waitForID(t, "3")
+
+	h1.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": proxySID, "prompt": []any{map[string]any{"type": "text", "text": "hello personal"}}},
+	})
+	r4 := h1.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("prompt failed: %+v", r4.Error)
+	}
+	if personalPromptSID != proxySID {
+		t.Fatalf("expected personal backend prompt on canonical sessionId %q, got %q", proxySID, personalPromptSID)
+	}
+
+	// Shut down Proxy #1 cleanly.
+	h1.stop()
+
+	// Proxy #2: brand-new `agys acp auto` with warm InitCache -> session/load(proxySID) must spawn ONLY personal!
+	var loadedProfile, loadedSID string
+	h2 := startProxyHarnessWithCache(t, "auto", "work", cat, cache, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/load" {
+			loadedProfile = b.profileName
+			loadedSID = extractSessionID(params)
+			res, _ := json.Marshal(map[string]any{
+				"sessionId": loadedSID,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+				},
+			})
+			return res, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h2.waitForID(t, "1")
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": map[string]any{"sessionId": proxySID, "cwd": "/repo", "mcpServers": []any{}}})
+	r2Load := h2.waitForID(t, "2")
+	if r2Load.Error != nil {
+		t.Fatalf("reopen session/load failed: %+v", r2Load.Error)
+	}
+
+	if h2.latestBackend("work") != nil {
+		t.Errorf("expected auto/work backend NEVER spawned when reopening session migrated to personal")
+	}
+	if loadedProfile != "personal" || loadedSID != proxySID {
+		t.Errorf("expected session/load on personal with %q, got profile=%q sid=%q", proxySID, loadedProfile, loadedSID)
 	}
 }

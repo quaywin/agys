@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
 )
@@ -50,6 +51,15 @@ type QuotaSnapshot struct {
 	Email              string
 }
 
+// SessionListItem represents an ACP session/list entry with owning agys profile metadata.
+type SessionListItem struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd"`
+	Title     string `json:"title,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+	Profile   string `json:"-"`
+}
+
 // ProfileCatalog abstracts profile discovery, auto-selection, and quota lookups for testability.
 type ProfileCatalog interface {
 	ListEnabledProfiles() ([]string, error)
@@ -59,6 +69,7 @@ type ProfileCatalog interface {
 	ExistsAndEnabled(profileName string) error
 	FindProfileForSession(sessionID string) string
 	MigrateConversation(convID, srcProfile, destProfile string) error
+	ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error)
 }
 
 // DefaultProfileCatalog implements ProfileCatalog using pkg/profile.
@@ -82,8 +93,12 @@ func (DefaultProfileCatalog) ListEnabledProfiles() ([]string, error) {
 	return profiles, nil
 }
 
-// ResolveAutoProfile selects the best enabled profile based on remaining quota and priority.
+// ResolveAutoProfile selects the best enabled profile based on remaining quota and priority,
+// preferring fresh local quota caches before falling back to network fetches.
 func (DefaultProfileCatalog) ResolveAutoProfile(ctx context.Context) (string, error) {
+	if best, ok, fastErr := profile.SelectBestProfileFast(15 * time.Minute); fastErr == nil && ok && best != nil {
+		return best.ProfileName, nil
+	}
 	best, err := profile.SelectBestProfileDetailed(ctx)
 	if err != nil {
 		return "", err
@@ -201,6 +216,41 @@ func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
 // MigrateConversation moves a conversation's brain, DB, annotations, summaries, and history between profiles.
 func (DefaultProfileCatalog) MigrateConversation(convID, srcProfile, destProfile string) error {
 	return profile.MigrateConversation(convID, srcProfile, destProfile)
+}
+
+// ListAllSessions scans all enabled profiles on disk and returns ACP session/list items matching cwd.
+func (DefaultProfileCatalog) ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error) {
+	disabled, _ := profile.GetAllDisabled()
+	sessions, err := profile.ListSessions(ctx, profile.SessionFilter{
+		Project: cwd,
+		All:     cwd == "",
+		Limit:   limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]SessionListItem, 0, len(sessions))
+	for _, s := range sessions {
+		if disabled[s.Profile] {
+			continue
+		}
+		itemCwd := s.ProjectPath
+		if itemCwd == "" {
+			itemCwd = cwd
+		}
+		var updatedAt string
+		if !s.ModTime.IsZero() {
+			updatedAt = s.ModTime.UTC().Format(time.RFC3339)
+		}
+		items = append(items, SessionListItem{
+			SessionID: s.ConvID,
+			Cwd:       itemCwd,
+			Title:     profile.TruncateTitle(s.UserPrompt, 80),
+			UpdatedAt: updatedAt,
+			Profile:   s.Profile,
+		})
+	}
+	return items, nil
 }
 
 func formatPercent(fraction float64) int {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestIsAuto(t *testing.T) {
@@ -502,5 +503,47 @@ func TestSelectBestProfileWeeklyPreference(t *testing.T) {
 	}
 	if best.WeeklyScore != 0.85 {
 		t.Errorf("expected weekly score 0.85, got %f", best.WeeklyScore)
+	}
+}
+
+func TestSelectBestProfileFast(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	p1Dir, err := Create("fast-low")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	p2Dir, err := Create("fast-high")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	tokenData := []byte(`{"token":{"access_token":"mock-token","expiry":"2030-01-01T00:00:00Z"}}`)
+	for _, dir := range []string{p1Dir, p2Dir} {
+		tokPath := filepath.Join(dir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		_ = os.MkdirAll(filepath.Dir(tokPath), 0700)
+		_ = os.WriteFile(tokPath, tokenData, 0600)
+	}
+
+	// Without any cached quota, SelectBestProfileFast returns ok=false, err=nil so caller falls back to network.
+	if best, ok, fastErr := SelectBestProfileFast(15 * time.Minute); fastErr != nil || ok || best != nil {
+		t.Fatalf("expected (nil, false, nil) without cache, got (%+v, %v, %v)", best, ok, fastErr)
+	}
+
+	_ = SaveCachedQuota("fast-low", &QuotaSummary{
+		Groups: []QuotaGroup{{DisplayName: "Gemini", Buckets: []QuotaBucket{{Window: "5h", RemainingFraction: 0.40}}}},
+	})
+	_ = SaveCachedQuota("fast-high", &QuotaSummary{
+		Groups: []QuotaGroup{{DisplayName: "Gemini", Buckets: []QuotaBucket{{Window: "5h", RemainingFraction: 0.95}}}},
+	})
+
+	best, ok, fastErr := SelectBestProfileFast(15 * time.Minute)
+	if fastErr != nil || !ok || best == nil {
+		t.Fatalf("expected fast cache hit, got (%+v, %v, %v)", best, ok, fastErr)
+	}
+	if best.ProfileName != "fast-high" {
+		t.Errorf("expected 'fast-high', got %q", best.ProfileName)
 	}
 }
