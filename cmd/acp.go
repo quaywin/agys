@@ -1,18 +1,38 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
+	"github.com/quaywin/agys/pkg/acpproxy"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
 )
 
+func parseAcpFlags(args []string) (directMode bool, filteredArgs []string) {
+	filteredArgs = make([]string, 0, len(args))
+	for _, a := range args {
+		switch a {
+		case "--direct", "--no-proxy":
+			directMode = true
+		case "--login":
+			directMode = true
+			filteredArgs = append(filteredArgs, a)
+		default:
+			filteredArgs = append(filteredArgs, a)
+		}
+	}
+	return directMode, filteredArgs
+}
+
 var acpCmd = &cobra.Command{
 	Use:                "acp [profile_name] [flags]",
 	Short:              "Start the Agent Client Protocol (ACP) server with profile isolation",
-	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Supports profile auto-selection (agys acp auto) to dynamically pick the profile with the highest remaining quota.`,
+	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Injects a native Profile + Quota selector into ACP configOptions by default (use --direct to bypass the proxy). Supports profile auto-selection (agys acp auto) to dynamically pick the profile with the highest remaining quota.`,
 	DisableFlagParsing: true,
 	ValidArgsFunction:  CompleteProfileNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
@@ -36,6 +56,8 @@ var acpCmd = &cobra.Command{
 			}
 		}
 
+		directMode, filteredArgs := parseAcpFlags(passThroughArgs)
+
 		if profileName == "" {
 			defaultProf, err := resolveDefaultProfile()
 			if err != nil {
@@ -48,9 +70,14 @@ var acpCmd = &cobra.Command{
 			}
 		}
 
+		baseCtx := cmd.Context()
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+
 		var targetProfile string
 		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileDetailed(cmd.Context())
+			best, err := profile.SelectBestProfileDetailed(baseCtx)
 			if err != nil {
 				return fmt.Errorf("auto profile selection failed: %w", err)
 			}
@@ -73,6 +100,21 @@ var acpCmd = &cobra.Command{
 
 		_ = os.Setenv("AGYS_PROFILE", targetProfile)
 
+		if !directMode {
+			sigCtx, stopSignal := signal.NotifyContext(baseCtx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			defer stopSignal()
+
+			proxy := acpproxy.New(acpproxy.Config{
+				InitialSelection: profileName,
+				InitialResolved:  targetProfile,
+				PassThroughArgs:  filteredArgs,
+				Stdin:            os.Stdin,
+				Stdout:           os.Stdout,
+				Stderr:           os.Stderr,
+			})
+			return proxy.Run(sigCtx)
+		}
+
 		profileDir, err := profile.GetProfileDir(targetProfile)
 		if err != nil {
 			return err
@@ -89,8 +131,8 @@ var acpCmd = &cobra.Command{
 			expectedRefreshToken = initTok.Token.RefreshToken
 		}
 
-		agyArgs := append([]string{"acp"}, passThroughArgs...)
-		runErr := profile.RunCmdWithSignalsInDir(cmd.Context(), profileDir, "", agyArgs...)
+		agyArgs := append([]string{"acp"}, filteredArgs...)
+		runErr := profile.RunCmdWithSignalsInDir(baseCtx, profileDir, "", agyArgs...)
 
 		// Persist any token updated or created during execution to profile disk storage
 		profile.SyncKeychainTokenToDisk(profileDir, expectedRefreshToken)

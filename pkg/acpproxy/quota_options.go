@@ -1,0 +1,428 @@
+package acpproxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/quaywin/agys/pkg/profile"
+)
+
+const (
+	// ProfileConfigOptionID is the ACP configOptions ID for switching agys profiles.
+	ProfileConfigOptionID = "agys_profile"
+	// ProfileConfigCategory uses the ACP custom category prefix `_` so clients render it cleanly alongside standard controls.
+	ProfileConfigCategory = "_profile"
+	// ProfileConfigName is the display label of the profile selector.
+	ProfileConfigName = "Profile"
+)
+
+// ConfigSelectOption represents an individual item in an ACP select configOption.
+type ConfigSelectOption struct {
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+// ConfigOption represents an ACP SessionConfigOption of type "select".
+type ConfigOption struct {
+	ID           string               `json:"id"`
+	Name         string               `json:"name"`
+	Description  string               `json:"description,omitempty"`
+	Category     string               `json:"category,omitempty"`
+	Type         string               `json:"type"`
+	CurrentValue string               `json:"currentValue"`
+	Options      []ConfigSelectOption `json:"options"`
+}
+
+// QuotaSnapshot holds normalized display metadata for a profile's quota and identity.
+type QuotaSnapshot struct {
+	Fraction5H         float64
+	CompactReset5H     string
+	FractionWeekly     float64
+	CompactResetWeekly string
+	Tier               string
+	Email              string
+}
+
+// ProfileCatalog abstracts profile discovery, auto-selection, and quota lookups for testability.
+type ProfileCatalog interface {
+	ListEnabledProfiles() ([]string, error)
+	ResolveAutoProfile(ctx context.Context) (string, error)
+	GetFastQuota(profileName, modelName string) *QuotaSnapshot
+	RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot
+	ExistsAndEnabled(profileName string) error
+	FindProfileForSession(sessionID string) string
+	MigrateConversation(convID, srcProfile, destProfile string) error
+}
+
+// DefaultProfileCatalog implements ProfileCatalog using pkg/profile.
+type DefaultProfileCatalog struct{}
+
+// ListEnabledProfiles returns enabled profiles sorted by priority descending, then alphabetically.
+func (DefaultProfileCatalog) ListEnabledProfiles() ([]string, error) {
+	profiles, err := profile.ListEnabled()
+	if err != nil {
+		return nil, err
+	}
+	priorities, _ := profile.GetAllPriorities()
+	sort.SliceStable(profiles, func(i, j int) bool {
+		pi := priorities[profiles[i]]
+		pj := priorities[profiles[j]]
+		if pi != pj {
+			return pi > pj
+		}
+		return profiles[i] < profiles[j]
+	})
+	return profiles, nil
+}
+
+// ResolveAutoProfile selects the best enabled profile based on remaining quota and priority.
+func (DefaultProfileCatalog) ResolveAutoProfile(ctx context.Context) (string, error) {
+	best, err := profile.SelectBestProfileDetailed(ctx)
+	if err != nil {
+		return "", err
+	}
+	return best.ProfileName, nil
+}
+
+// GetFastQuota reads locally cached quota, tier, and email immediately without network I/O.
+func (DefaultProfileCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot {
+	if profileName == "" || profile.IsAuto(profileName) {
+		return nil
+	}
+	var snap QuotaSnapshot
+	snap.Fraction5H = -1
+	snap.FractionWeekly = -1
+
+	if details, ok := profile.GetProfileFullQuotaDetailsFast(profileName, modelName); ok && details != nil {
+		snap.Fraction5H = details.Fraction5H
+		snap.CompactReset5H = details.CompactReset5H
+		snap.FractionWeekly = details.FractionWeekly
+		snap.CompactResetWeekly = details.CompactResetWeekly
+	}
+	if tier, ok := profile.GetCachedTier(profileName, profile.TierCacheTTL); ok {
+		snap.Tier = tier
+	}
+	if email, err := profile.GetCachedEmail(profileName); err == nil {
+		snap.Email = email
+	}
+	return &snap
+}
+
+// RefreshQuota fetches live quota details for a profile and combines them with cached tier/email.
+func (DefaultProfileCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	if profileName == "" || profile.IsAuto(profileName) {
+		return nil
+	}
+	snap := QuotaSnapshot{
+		Fraction5H:     -1,
+		FractionWeekly: -1,
+	}
+
+	if details, err := profile.GetProfileFullQuotaDetailsForModel(ctx, profileName, modelName); err == nil && details != nil {
+		snap.Fraction5H = details.Fraction5H
+		snap.CompactReset5H = details.CompactReset5H
+		snap.FractionWeekly = details.FractionWeekly
+		snap.CompactResetWeekly = details.CompactResetWeekly
+	} else if fast, ok := profile.GetProfileFullQuotaDetailsFast(profileName, modelName); ok && fast != nil {
+		snap.Fraction5H = fast.Fraction5H
+		snap.CompactReset5H = fast.CompactReset5H
+		snap.FractionWeekly = fast.FractionWeekly
+		snap.CompactResetWeekly = fast.CompactResetWeekly
+	}
+
+	if tier, ok := profile.GetCachedTier(profileName, profile.TierCacheTTL); ok {
+		snap.Tier = tier
+	}
+	if email, err := profile.GetCachedEmail(profileName); err == nil {
+		snap.Email = email
+	}
+	return &snap
+}
+
+// ExistsAndEnabled validates that profileName exists and is not disabled.
+func (DefaultProfileCatalog) ExistsAndEnabled(profileName string) error {
+	if profile.IsAuto(profileName) {
+		return nil
+	}
+	exists, _, err := profile.Exists(profileName)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("profile %q does not exist", profileName)
+	}
+	if profile.IsDisabled(profileName) {
+		return profile.DisabledProfileError(profileName)
+	}
+	return nil
+}
+
+// FindProfileForSession locates which enabled profile owns the given conversation/session ID on disk.
+func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
+	if strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	profiles, err := profile.ListEnabled()
+	if err != nil {
+		return ""
+	}
+	for _, p := range profiles {
+		dir, err := profile.GetProfileDir(p)
+		if err != nil {
+			continue
+		}
+		for _, sub := range []string{
+			filepath.Join(".gemini", "antigravity-cli", "brain", sessionID),
+			filepath.Join(".gemini", "antigravity", "brain", sessionID),
+		} {
+			if info, statErr := os.Stat(filepath.Join(dir, sub)); statErr == nil && info.IsDir() {
+				return p
+			}
+		}
+		for _, sub := range []string{
+			filepath.Join(".gemini", "antigravity-cli", "conversations", sessionID+".db"),
+			filepath.Join(".gemini", "antigravity", "conversations", sessionID+".db"),
+		} {
+			if info, statErr := os.Stat(filepath.Join(dir, sub)); statErr == nil && !info.IsDir() {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// MigrateConversation moves a conversation's brain, DB, annotations, summaries, and history between profiles.
+func (DefaultProfileCatalog) MigrateConversation(convID, srcProfile, destProfile string) error {
+	return profile.MigrateConversation(convID, srcProfile, destProfile)
+}
+
+func formatPercent(fraction float64) int {
+	pct := int(math.Round(fraction * 100))
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func formatCompactQuotaBadge(snap *QuotaSnapshot) string {
+	if snap == nil {
+		return ""
+	}
+	has5H := snap.Fraction5H >= 0
+	hasWeekly := snap.FractionWeekly >= 0
+	switch {
+	case has5H && hasWeekly:
+		return fmt.Sprintf("%d%%/%d%%", formatPercent(snap.Fraction5H), formatPercent(snap.FractionWeekly))
+	case has5H:
+		return fmt.Sprintf("%d%%", formatPercent(snap.Fraction5H))
+	case hasWeekly:
+		return fmt.Sprintf("W%d%%", formatPercent(snap.FractionWeekly))
+	default:
+		return ""
+	}
+}
+
+func formatProfileLabel(profileName string, snap *QuotaSnapshot) string {
+	if badge := formatCompactQuotaBadge(snap); badge != "" {
+		return fmt.Sprintf("%s · %s", profileName, badge)
+	}
+	return profileName
+}
+
+func formatQuotaSummaryParts(snap *QuotaSnapshot) []string {
+	if snap == nil {
+		return nil
+	}
+	var parts []string
+	if snap.Fraction5H >= 0 {
+		s := fmt.Sprintf("5h: %d%%", formatPercent(snap.Fraction5H))
+		if snap.CompactReset5H != "" && snap.CompactReset5H != "-" {
+			s += fmt.Sprintf(" (%s)", snap.CompactReset5H)
+		}
+		parts = append(parts, s)
+	}
+	if snap.FractionWeekly >= 0 {
+		s := fmt.Sprintf("Wk: %d%%", formatPercent(snap.FractionWeekly))
+		if snap.CompactResetWeekly != "" && snap.CompactResetWeekly != "-" {
+			s += fmt.Sprintf(" (%s)", snap.CompactResetWeekly)
+		}
+		parts = append(parts, s)
+	}
+	return parts
+}
+
+func formatProfileDescription(snap *QuotaSnapshot) string {
+	if snap == nil {
+		return "Quota unavailable"
+	}
+	parts := formatQuotaSummaryParts(snap)
+	hasQuota := len(parts) > 0
+	if snap.Tier != "" {
+		parts = append(parts, snap.Tier)
+	}
+	if snap.Email != "" {
+		parts = append(parts, snap.Email)
+	}
+	if !hasQuota {
+		parts = append([]string{"Quota pending"}, parts...)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatAutoOption(resolvedProfile string, snap *QuotaSnapshot) ConfigSelectOption {
+	name := profile.AutoProfileKeyword
+	if resolvedProfile != "" {
+		if badge := formatCompactQuotaBadge(snap); badge != "" {
+			name = fmt.Sprintf("auto → %s · %s", resolvedProfile, badge)
+		} else {
+			name = fmt.Sprintf("auto → %s", resolvedProfile)
+		}
+	}
+
+	descParts := []string{"Auto-select best quota profile"}
+	if resolvedProfile != "" {
+		qParts := formatQuotaSummaryParts(snap)
+		if len(qParts) > 0 {
+			descParts = append(descParts, strings.Join(qParts, " · "))
+		}
+	}
+	return ConfigSelectOption{
+		Value:       profile.AutoProfileKeyword,
+		Name:        name,
+		Description: strings.Join(descParts, " · "),
+	}
+}
+
+// BuildProfileConfigOption constructs the ACP select configOption for switching agys profiles.
+func BuildProfileConfigOption(selection, resolvedProfile, modelName string, profiles []string, quotas map[string]*QuotaSnapshot) ConfigOption {
+	current := selection
+	if current == "" {
+		current = resolvedProfile
+	}
+	if current == "" {
+		current = profile.AutoProfileKeyword
+	}
+
+	var resolvedSnap *QuotaSnapshot
+	if resolvedProfile != "" && quotas != nil {
+		resolvedSnap = quotas[resolvedProfile]
+	}
+
+	options := make([]ConfigSelectOption, 0, len(profiles)+2)
+	options = append(options, formatAutoOption(resolvedProfile, resolvedSnap))
+
+	seen := map[string]bool{
+		profile.AutoProfileKeyword: true,
+	}
+
+	for _, p := range profiles {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		var snap *QuotaSnapshot
+		if quotas != nil {
+			snap = quotas[p]
+		}
+		options = append(options, ConfigSelectOption{
+			Value:       p,
+			Name:        formatProfileLabel(p, snap),
+			Description: formatProfileDescription(snap),
+		})
+	}
+
+	// Guarantee currentValue always exists in options so strict ACP clients never reject it.
+	if !seen[current] {
+		var snap *QuotaSnapshot
+		if quotas != nil {
+			snap = quotas[current]
+		}
+		options = append(options, ConfigSelectOption{
+			Value:       current,
+			Name:        formatProfileLabel(current, snap),
+			Description: formatProfileDescription(snap),
+		})
+	}
+
+	desc := "Select agys account profile (shows live 5h/weekly quota)"
+	if modelName != "" {
+		desc = fmt.Sprintf("Select agys account profile (quota for %s)", modelName)
+	}
+
+	return ConfigOption{
+		ID:           ProfileConfigOptionID,
+		Name:         ProfileConfigName,
+		Description:  desc,
+		Category:     ProfileConfigCategory,
+		Type:         "select",
+		CurrentValue: current,
+		Options:      options,
+	}
+}
+
+// injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array.
+func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
+	var items []json.RawMessage
+	if len(rawConfigOptions) > 0 && string(rawConfigOptions) != "null" {
+		_ = json.Unmarshal(rawConfigOptions, &items)
+	}
+
+	filtered := make([]json.RawMessage, 0, len(items)+1)
+	for _, item := range items {
+		var probe struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(item, &probe) == nil && probe.ID == ProfileConfigOptionID {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+
+	encoded, err := json.Marshal(profOpt)
+	if err != nil {
+		return rawConfigOptions
+	}
+	filtered = append(filtered, encoded)
+
+	out, err := json.Marshal(filtered)
+	if err != nil {
+		return rawConfigOptions
+	}
+	return out
+}
+
+// extractModelAndSettings inspects backend configOptions to track the active model, thought level, and mode.
+func extractModelAndSettings(rawConfigOptions json.RawMessage) (model, thoughtLevel, mode string) {
+	if len(rawConfigOptions) == 0 || string(rawConfigOptions) == "null" {
+		return "", "", ""
+	}
+	var opts []struct {
+		ID           string `json:"id"`
+		Category     string `json:"category"`
+		CurrentValue string `json:"currentValue"`
+	}
+	if err := json.Unmarshal(rawConfigOptions, &opts); err != nil {
+		return "", "", ""
+	}
+	for _, opt := range opts {
+		switch {
+		case opt.ID == "model" || opt.Category == "model":
+			model = opt.CurrentValue
+		case opt.ID == "thought_level" || opt.Category == "thought_level":
+			thoughtLevel = opt.CurrentValue
+		case opt.ID == "mode" || opt.Category == "mode":
+			mode = opt.CurrentValue
+		}
+	}
+	return model, thoughtLevel, mode
+}

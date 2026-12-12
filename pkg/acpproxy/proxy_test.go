@@ -1,0 +1,1210 @@
+package acpproxy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type migrateCall struct {
+	convID string
+	src    string
+	dest   string
+}
+
+type fakeCatalog struct {
+	mu           sync.Mutex
+	profiles     []string
+	autoTarget   string
+	fastQuotas   map[string]map[string]*QuotaSnapshot // model -> profile -> snap
+	freshQuotas  map[string]map[string]*QuotaSnapshot // model -> profile -> snap
+	sessionHome  map[string]string
+	migrateCalls []migrateCall
+	migrateErr   error
+	onMigrate    func(convID, src, dest string)
+	refreshCnt   atomic.Int32
+}
+
+func (c *fakeCatalog) ListEnabledProfiles() ([]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, len(c.profiles))
+	copy(out, c.profiles)
+	return out, nil
+}
+
+func (c *fakeCatalog) ResolveAutoProfile(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.autoTarget == "" {
+		return "", fmt.Errorf("no profiles")
+	}
+	return c.autoTarget, nil
+}
+
+func (c *fakeCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m, ok := c.fastQuotas[modelName]; ok {
+		if q, ok := m[profileName]; ok {
+			cp := *q
+			return &cp
+		}
+	}
+	if m, ok := c.fastQuotas[""]; ok {
+		if q, ok := m[profileName]; ok {
+			cp := *q
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (c *fakeCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	c.refreshCnt.Add(1)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if m, ok := c.freshQuotas[modelName]; ok {
+		if q, ok := m[profileName]; ok {
+			cp := *q
+			return &cp
+		}
+	}
+	if m, ok := c.freshQuotas[""]; ok {
+		if q, ok := m[profileName]; ok {
+			cp := *q
+			return &cp
+		}
+	}
+	return nil
+}
+
+func (c *fakeCatalog) ExistsAndEnabled(profileName string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.profiles {
+		if p == profileName {
+			return nil
+		}
+	}
+	return fmt.Errorf("profile %q does not exist", profileName)
+}
+
+func (c *fakeCatalog) FindProfileForSession(sessionID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionHome[sessionID]
+}
+
+func (c *fakeCatalog) MigrateConversation(convID, srcProfile, destProfile string) error {
+	c.mu.Lock()
+	c.migrateCalls = append(c.migrateCalls, migrateCall{convID: convID, src: srcProfile, dest: destProfile})
+	err := c.migrateErr
+	hook := c.onMigrate
+	c.mu.Unlock()
+	if hook != nil {
+		hook(convID, srcProfile, destProfile)
+	}
+	return err
+}
+
+type fakeBackendCall struct {
+	method string
+	params json.RawMessage
+}
+
+type fakeBackend struct {
+	profileName string
+	onServerMsg func(string, *RPCMessage)
+
+	mu        sync.Mutex
+	calls     []fakeBackendCall
+	notifies  []fakeBackendCall
+	responses map[string]*RPCMessage
+	closed    bool
+	done      chan struct{}
+	sessSeq   atomic.Int32
+
+	// Optional custom handler per method
+	handler func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error)
+}
+
+func newFakeBackend(profileName string, onServerMsg func(string, *RPCMessage), handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *fakeBackend {
+	return &fakeBackend{
+		profileName: profileName,
+		onServerMsg: onServerMsg,
+		responses:   make(map[string]*RPCMessage),
+		done:        make(chan struct{}),
+		handler:     handler,
+	}
+}
+
+func (b *fakeBackend) Profile() string { return b.profileName }
+func (b *fakeBackend) Done() <-chan struct{} {
+	return b.done
+}
+
+func (b *fakeBackend) Call(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+	b.mu.Lock()
+	b.calls = append(b.calls, fakeBackendCall{method: method, params: append(json.RawMessage(nil), params...)})
+	b.mu.Unlock()
+
+	if b.handler != nil {
+		return b.handler(b, ctx, method, params)
+	}
+	return b.defaultHandle(method, params)
+}
+
+func (b *fakeBackend) defaultHandle(method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+	switch method {
+	case "initialize":
+		return json.RawMessage(`{"protocolVersion":1,"agentInfo":{"name":"fake","version":"1.0"}}`), nil, nil
+	case "session/new":
+		sid := fmt.Sprintf("%s-sess-%d", b.profileName, b.sessSeq.Add(1))
+		res, _ := json.Marshal(map[string]any{
+			"sessionId": sid,
+			"configOptions": []ConfigOption{
+				{
+					ID:           "model",
+					Name:         "Model",
+					Category:     "model",
+					Type:         "select",
+					CurrentValue: "gemini-4-neon",
+					Options: []ConfigSelectOption{
+						{Value: "gemini-4-neon", Name: "Gemini 4 Neon"},
+						{Value: "claude-opus-5-5", Name: "Claude Opus 5.5"},
+					},
+				},
+				{
+					ID:           "thought_level",
+					Name:         "Thinking Level",
+					Category:     "thought_level",
+					Type:         "select",
+					CurrentValue: "high",
+					Options: []ConfigSelectOption{
+						{Value: "low", Name: "Low"},
+						{Value: "high", Name: "High"},
+					},
+				},
+				{
+					ID:           "mode",
+					Name:         "Mode",
+					Category:     "mode",
+					Type:         "select",
+					CurrentValue: "default",
+					Options: []ConfigSelectOption{
+						{Value: "default", Name: "Default"},
+						{Value: "auto", Name: "Auto"},
+					},
+				},
+			},
+		})
+		return res, nil, nil
+	case "session/set_config_option":
+		var req struct {
+			ConfigID string `json:"configId"`
+			Value    string `json:"value"`
+		}
+		_ = json.Unmarshal(params, &req)
+		model := "gemini-4-neon"
+		if req.ConfigID == "model" {
+			model = req.Value
+		}
+		thought := "high"
+		if req.ConfigID == "thought_level" {
+			thought = req.Value
+		}
+		mode := "default"
+		if req.ConfigID == "mode" {
+			mode = req.Value
+		}
+		res, _ := json.Marshal(map[string]any{
+			"configOptions": []ConfigOption{
+				{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: model, Options: []ConfigSelectOption{{Value: model, Name: model}}},
+				{ID: "thought_level", Name: "Thinking Level", Category: "thought_level", Type: "select", CurrentValue: thought, Options: []ConfigSelectOption{{Value: thought, Name: thought}}},
+				{ID: "mode", Name: "Mode", Category: "mode", Type: "select", CurrentValue: mode, Options: []ConfigSelectOption{{Value: mode, Name: mode}}},
+			},
+		})
+		return res, nil, nil
+	case "session/resume":
+		sid := extractSessionID(params)
+		res, _ := json.Marshal(map[string]any{
+			"sessionId": sid,
+			"configOptions": []ConfigOption{
+				{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}, {Value: "claude-opus-5-5", Name: "Claude Opus 5.5"}}},
+				{ID: "thought_level", Name: "Thinking Level", Category: "thought_level", Type: "select", CurrentValue: "high", Options: []ConfigSelectOption{{Value: "low", Name: "Low"}, {Value: "high", Name: "High"}}},
+				{ID: "mode", Name: "Mode", Category: "mode", Type: "select", CurrentValue: "default", Options: []ConfigSelectOption{{Value: "default", Name: "Default"}, {Value: "auto", Name: "Auto"}}},
+			},
+		})
+		return res, nil, nil
+	case "session/close":
+		return json.RawMessage(`{}`), nil, nil
+	default:
+		return json.RawMessage(`{}`), nil, nil
+	}
+}
+
+func (b *fakeBackend) Notify(method string, params json.RawMessage) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.notifies = append(b.notifies, fakeBackendCall{method: method, params: append(json.RawMessage(nil), params...)})
+	return nil
+}
+
+func (b *fakeBackend) Respond(id json.RawMessage, result json.RawMessage, rpcErr *RPCError) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.responses[canonicalIDKey(id)] = &RPCMessage{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result:  result,
+		Error:   rpcErr,
+	}
+	return nil
+}
+
+func (b *fakeBackend) Close() error {
+	b.mu.Lock()
+	already := b.closed
+	b.closed = true
+	b.mu.Unlock()
+	if !already {
+		close(b.done)
+	}
+	return nil
+}
+
+func (b *fakeBackend) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
+}
+
+func (b *fakeBackend) callCount(method string) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, c := range b.calls {
+		if c.method == method {
+			n++
+		}
+	}
+	return n
+}
+
+type proxyTestHarness struct {
+	proxy      *Proxy
+	clientIn   io.WriteCloser
+	messages   chan *RPCMessage
+	runDone    chan error
+	backendsMu sync.Mutex
+	backends   map[string][]*fakeBackend
+}
+
+func startProxyHarness(t *testing.T, initialSel, initialResolved string, cat ProfileCatalog, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
+	t.Helper()
+	clientInR, clientInW := io.Pipe()
+	clientOutR, clientOutW := io.Pipe()
+
+	h := &proxyTestHarness{
+		clientIn: clientInW,
+		messages: make(chan *RPCMessage, 64),
+		runDone:  make(chan error, 1),
+		backends: make(map[string][]*fakeBackend),
+	}
+
+	p := New(Config{
+		InitialSelection: initialSel,
+		InitialResolved:  initialResolved,
+		Catalog:          cat,
+		Stdin:            clientInR,
+		Stdout:           clientOutW,
+		Stderr:           io.Discard,
+		Factory: func(ctx context.Context, profileName string, args []string, onServerMsg func(string, *RPCMessage)) (Backend, error) {
+			fb := newFakeBackend(profileName, onServerMsg, handler)
+			h.backendsMu.Lock()
+			h.backends[profileName] = append(h.backends[profileName], fb)
+			h.backendsMu.Unlock()
+			return fb, nil
+		},
+	})
+	h.proxy = p
+
+	go func() {
+		defer close(h.messages)
+		r := bufio.NewReader(clientOutR)
+		for {
+			line, err := readLine(r)
+			if len(line) > 0 {
+				var msg RPCMessage
+				if json.Unmarshal(line, &msg) == nil {
+					h.messages <- &msg
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	go func() {
+		err := p.Run(context.Background())
+		_ = clientOutW.Close()
+		h.runDone <- err
+	}()
+
+	t.Cleanup(func() {
+		_ = clientInW.Close()
+		select {
+		case <-h.runDone:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	return h
+}
+
+func (h *proxyTestHarness) send(t *testing.T, msg any) {
+	t.Helper()
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal error: %v", err)
+	}
+	data = append(data, '\n')
+	if _, err := h.clientIn.Write(data); err != nil {
+		t.Fatalf("write error: %v", err)
+	}
+}
+
+func (h *proxyTestHarness) waitForID(t *testing.T, idKey string) *RPCMessage {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case msg, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("output stream closed waiting for id %s", idKey)
+			}
+			if canonicalIDKey(msg.ID) == idKey {
+				return msg
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for response id %s", idKey)
+		}
+	}
+}
+
+func (h *proxyTestHarness) waitFor(t *testing.T, desc string, pred func(*RPCMessage) bool) *RPCMessage {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case msg, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("output stream closed waiting for %s", desc)
+			}
+			if pred(msg) {
+				return msg
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for %s", desc)
+		}
+	}
+}
+
+func (h *proxyTestHarness) latestBackend(profileName string) *fakeBackend {
+	h.backendsMu.Lock()
+	defer h.backendsMu.Unlock()
+	list := h.backends[profileName]
+	if len(list) == 0 {
+		return nil
+	}
+	return list[len(list)-1]
+}
+
+func findConfigOption(t *testing.T, raw json.RawMessage, id string) ConfigOption {
+	t.Helper()
+	var opts []ConfigOption
+	if err := json.Unmarshal(raw, &opts); err != nil {
+		t.Fatalf("unmarshal configOptions: %v", err)
+	}
+	for _, o := range opts {
+		if o.ID == id {
+			return o
+		}
+	}
+	t.Fatalf("configOption %q not found in %s", id, string(raw))
+	return ConfigOption{}
+}
+
+func TestProxy_SessionNewInjectsProfileAndQuota(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.92, CompactReset5H: "2h15m", FractionWeekly: 0.84, CompactResetWeekly: "4d", Tier: "Pro", Email: "work@co.com"},
+				"personal": {Fraction5H: 0.50, CompactReset5H: "1h05m", FractionWeekly: 0.95, CompactResetWeekly: "6d", Tier: "Free", Email: "me@gmail.com"},
+			},
+			"claude-opus-5-5": {
+				"work":     {Fraction5H: 0.30, CompactReset5H: "40m", FractionWeekly: 0.70, CompactResetWeekly: "3d", Tier: "Pro", Email: "work@co.com"},
+				"personal": {Fraction5H: 0.88, CompactReset5H: "3h", FractionWeekly: 0.90, CompactResetWeekly: "5d", Tier: "Free", Email: "me@gmail.com"},
+			},
+		},
+	}
+
+	h := startProxyHarness(t, "auto", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	initResp := h.waitForID(t, "1")
+	if initResp.Error != nil {
+		t.Fatalf("initialize error: %+v", initResp.Error)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/tmp", "mcpServers": []any{}}})
+	sessResp := h.waitForID(t, "2")
+	var res struct {
+		SessionID     string          `json:"sessionId"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if err := json.Unmarshal(sessResp.Result, &res); err != nil {
+		t.Fatalf("unmarshal session/new: %v", err)
+	}
+
+	profOpt := findConfigOption(t, res.ConfigOptions, ProfileConfigOptionID)
+	if profOpt.Category != ProfileConfigCategory || profOpt.Type != "select" || profOpt.CurrentValue != "auto" {
+		t.Fatalf("unexpected profile option: %+v", profOpt)
+	}
+	if len(profOpt.Options) != 3 {
+		t.Fatalf("expected 3 options (auto, work, personal), got %d", len(profOpt.Options))
+	}
+	if profOpt.Options[0].Name != "auto → work · 92%/84%" {
+		t.Errorf("unexpected auto label: %q", profOpt.Options[0].Name)
+	}
+	if profOpt.Options[1].Name != "work · 92%/84%" || !strings.Contains(profOpt.Options[1].Description, "5h: 92% (2h15m)") || !strings.Contains(profOpt.Options[1].Description, "Wk: 84% (4d)") {
+		t.Errorf("unexpected work option: %+v", profOpt.Options[1])
+	}
+
+	// Changing model must preserve agys_profile and recompute quota percentages for Claude.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": res.SessionID, "configId": "model", "value": "claude-opus-5-5"},
+	})
+	modelResp := h.waitForID(t, "3")
+	var modelRes struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(modelResp.Result, &modelRes)
+	profAfterModel := findConfigOption(t, modelRes.ConfigOptions, ProfileConfigOptionID)
+	if profAfterModel.Options[1].Name != "work · 30%/70%" || profAfterModel.Options[2].Name != "personal · 88%/90%" {
+		t.Errorf("expected recalculated model quotas, got: %+v", profAfterModel.Options)
+	}
+}
+
+func TestProxy_SwitchProfileClosesIdleBackendAndRewritesSessionID(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"": {
+				"work":     {Fraction5H: 0.90},
+				"personal": {Fraction5H: 0.75},
+			},
+		},
+	}
+
+	var workPromptSID, personalPromptSID string
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/prompt" {
+			sid := extractSessionID(params)
+			if b.profileName == "work" {
+				workPromptSID = sid
+			} else {
+				personalPromptSID = sid
+			}
+			// Emit a backend session/update notification
+			notif, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "text": "from-" + b.profileName},
+			})
+			b.onServerMsg(b.profileName, &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: notif})
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+	proxySID := s2.SessionID
+
+	// Select a non-default mode to verify it carries over to the switched profile.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": proxySID, "configId": "mode", "value": "auto"},
+	})
+	h.waitForID(t, "3")
+
+	workBackend := h.latestBackend("work")
+
+	// Switch profile from work -> personal
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": proxySID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("switch profile failed: %+v", r4.Error)
+	}
+	var s4 struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r4.Result, &s4)
+	if got := findConfigOption(t, s4.ConfigOptions, ProfileConfigOptionID).CurrentValue; got != "personal" {
+		t.Errorf("expected currentValue=personal, got %q", got)
+	}
+	if gotMode := findConfigOption(t, s4.ConfigOptions, "mode").CurrentValue; gotMode != "auto" {
+		t.Errorf("expected mode=auto preserved across profile switch, got %q", gotMode)
+	}
+
+	// Wait for config_option_update notification emitted on switch
+	h.waitFor(t, "config_option_update", func(m *RPCMessage) bool {
+		if m.Method != "session/update" {
+			return false
+		}
+		return strings.Contains(string(m.Params), `"config_option_update"`) && strings.Contains(string(m.Params), `"personal"`)
+	})
+
+	if !workBackend.isClosed() {
+		t.Errorf("expected idle work backend to be closed after switching away")
+	}
+	cat.mu.Lock()
+	migCount := len(cat.migrateCalls)
+	cat.mu.Unlock()
+	if migCount != 0 {
+		t.Errorf("expected no MigrateConversation call before first prompt, got %d", migCount)
+	}
+
+	personalBackend := h.latestBackend("personal")
+	if personalBackend == nil || personalBackend.callCount("initialize") != 1 {
+		t.Fatalf("expected personal backend to replay initialize once")
+	}
+
+	// Send prompt on same proxySID -> must route to personalBackend and rewrite notification sessionId back to proxySID
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": proxySID, "prompt": []any{map[string]any{"type": "text", "text": "hi"}}},
+	})
+	chunkMsg := h.waitFor(t, "prompt chunk", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "from-personal")
+	})
+	if extractSessionID(chunkMsg.Params) != proxySID {
+		t.Errorf("expected rewritten proxySID %q in notification, got %q", proxySID, extractSessionID(chunkMsg.Params))
+	}
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("follow-up prompt failed: %+v", r5.Error)
+	}
+
+	if workPromptSID != "" {
+		t.Errorf("work backend should not receive prompt after switch, got %q", workPromptSID)
+	}
+	if personalPromptSID == "" || personalPromptSID == proxySID {
+		t.Errorf("expected personal backend to receive its own backend sessionId, got %q", personalPromptSID)
+	}
+}
+
+func TestProxy_MultiTabConcurrentDifferentProfilesAndBidirectionalRequests(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/prompt" {
+			sid := extractSessionID(params)
+			// Backend sends a server-initiated permission request to client while prompt is running
+			permParams, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"toolCall":  map[string]any{"title": "edit-" + b.profileName},
+			})
+			b.onServerMsg(b.profileName, &RPCMessage{
+				JSONRPC: "2.0",
+				ID:      json.RawMessage(`99`), // Intentionally identical backend ID across both profiles!
+				Method:  "session/request_permission",
+				Params:  permParams,
+			})
+			// Wait until fakeBackend receives response to ID 99
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				b.mu.Lock()
+				resp := b.responses["99"]
+				b.mu.Unlock()
+				if resp != nil {
+					return json.RawMessage(`{"stopReason":"end_turn","profile":"` + b.profileName + `"}`), nil, nil
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			return nil, &RPCError{Code: -32000, Message: "permission timeout"}, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	// Tab 1: work
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var tab1 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &tab1)
+
+	// Tab 2: starts as work then switches to personal while Tab 1 remains open on work
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r3 := h.waitForID(t, "3")
+	var tab2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r3.Result, &tab2)
+
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": tab2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	h.waitForID(t, "4")
+
+	workB := h.latestBackend("work")
+	personalB := h.latestBackend("personal")
+	if workB.isClosed() || personalB.isClosed() {
+		t.Fatalf("both work and personal backends must remain alive concurrently")
+	}
+
+	// Start prompts concurrently on both Tab 1 (work) and Tab 2 (personal)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": map[string]any{"sessionId": tab1.SessionID}})
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 11, "method": "session/prompt", "params": map[string]any{"sessionId": tab2.SessionID}})
+
+	// Answer both server-initiated permission requests regardless of arrival order
+	answered := 0
+	var gotResp10, gotResp11 bool
+	deadline := time.After(3 * time.Second)
+	for !(gotResp10 && gotResp11) {
+		select {
+		case msg := <-h.messages:
+			if msg.Method == "session/request_permission" {
+				answered++
+				sid := extractSessionID(msg.Params)
+				outcome := "allow-unknown"
+				if sid == tab1.SessionID && strings.Contains(string(msg.Params), "edit-work") {
+					outcome = "allow-work"
+				} else if sid == tab2.SessionID && strings.Contains(string(msg.Params), "edit-personal") {
+					outcome = "allow-personal"
+				} else {
+					t.Errorf("mismatched session/toolCall routing: sid=%s params=%s", sid, string(msg.Params))
+				}
+				h.send(t, map[string]any{
+					"jsonrpc": "2.0",
+					"id":      msg.ID,
+					"result":  map[string]any{"outcome": outcome},
+				})
+			} else if canonicalIDKey(msg.ID) == "10" {
+				if msg.Error != nil {
+					t.Fatalf("prompt 10 error: %+v", msg.Error)
+				}
+				gotResp10 = true
+			} else if canonicalIDKey(msg.ID) == "11" {
+				if msg.Error != nil {
+					t.Fatalf("prompt 11 error: %+v", msg.Error)
+				}
+				gotResp11 = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for concurrent prompt completion (answered=%d, r10=%v, r11=%v)", answered, gotResp10, gotResp11)
+		}
+	}
+
+	workB.mu.Lock()
+	wResp := workB.responses["99"]
+	workB.mu.Unlock()
+	personalB.mu.Lock()
+	pResp := personalB.responses["99"]
+	personalB.mu.Unlock()
+
+	if wResp == nil || !strings.Contains(string(wResp.Result), "allow-work") {
+		t.Errorf("expected work backend to get allow-work, got %+v", wResp)
+	}
+	if pResp == nil || !strings.Contains(string(pResp.Result), "allow-personal") {
+		t.Errorf("expected personal backend to get allow-personal, got %+v", pResp)
+	}
+}
+
+func TestProxy_MultiTabSameProfileSharesBackendAndTracksRefCount(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+	}
+	h := startProxyHarness(t, "work", "work", cat, nil)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r3 := h.waitForID(t, "3")
+	var s3 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r3.Result, &s3)
+
+	if s2.SessionID == "" || s3.SessionID == "" || s2.SessionID == s3.SessionID {
+		t.Fatalf("expected two distinct sessionIds, got %q and %q", s2.SessionID, s3.SessionID)
+	}
+	if len(h.backends["work"]) != 1 {
+		t.Fatalf("expected 1 shared backend for work, got %d", len(h.backends["work"]))
+	}
+	workB := h.latestBackend("work")
+
+	// Closing Tab 1 must keep backend alive for Tab 2
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": s2.SessionID}})
+	h.waitForID(t, "4")
+	if workB.isClosed() {
+		t.Fatalf("backend should stay alive while Tab 2 is open")
+	}
+
+	// Closing Tab 2 drops refCount to 0 -> backend closes
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/close", "params": map[string]any{"sessionId": s3.SessionID}})
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("follow-up prompt failed: %+v", r5.Error)
+	}
+	if !workB.isClosed() {
+		t.Fatalf("expected backend to close once all sessions closed")
+	}
+}
+
+func TestProxy_RejectsSwitchWhilePromptInFlight(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	promptEntered := make(chan struct{})
+	releasePrompt := make(chan struct{})
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/prompt" {
+			close(promptEntered)
+			<-releasePrompt
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	<-promptEntered
+
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error == nil || !strings.Contains(r4.Error.Message, "prompt is in progress") {
+		t.Fatalf("expected rejection during in-flight prompt, got %+v", r4)
+	}
+
+	close(releasePrompt)
+	h.waitForID(t, "3")
+}
+
+func TestProxy_BackgroundQuotaRefreshAndBackendConfigOptionUpdate(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work": {Fraction5H: 0.90},
+			},
+		},
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.85, CompactReset5H: "2h"},
+				"personal": {Fraction5H: 0.99, CompactReset5H: "4h50m"},
+			},
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Background refresh should push config_option_update with fresh quotas
+	updMsg := h.waitFor(t, "background quota config_option_update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "personal · 99%")
+	})
+	if !strings.Contains(string(updMsg.Params), "work · 85%") {
+		t.Errorf("expected refreshed work 85%% in update: %s", string(updMsg.Params))
+	}
+
+	// Backend-initiated config_option_update must still retain agys_profile
+	workB := h.latestBackend("work")
+	backendUpd, _ := json.Marshal(map[string]any{
+		"sessionId": s2.SessionID,
+		"update": map[string]any{
+			"sessionUpdate": "config_option_update",
+			"configOptions": []ConfigOption{
+				{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon", Options: []ConfigSelectOption{{Value: "gemini-4-neon", Name: "Gemini 4 Neon"}}},
+			},
+		},
+	})
+	workB.onServerMsg("work", &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: backendUpd})
+
+	msg := h.waitFor(t, "backend config_option_update with injected profile", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), `"config_option_update"`) && strings.Contains(string(m.Params), ProfileConfigOptionID)
+	})
+	if !strings.Contains(string(msg.Params), `"model"`) {
+		t.Errorf("expected model option preserved alongside agys_profile: %s", string(msg.Params))
+	}
+}
+
+func TestProxy_SwitchProfileMigratesAndResumesAfterPrompt(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	var mu sync.Mutex
+	var events []string
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		mu.Lock()
+		events = append(events, b.profileName+":"+method+":"+extractSessionID(params))
+		mu.Unlock()
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+	proxySID := s2.SessionID
+
+	// Send first prompt on work so the session has conversation history.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": proxySID, "prompt": []any{map[string]any{"type": "text", "text": "hello"}}},
+	})
+	h.waitForID(t, "3")
+
+	workB := h.latestBackend("work")
+
+	// Switch profile mid-conversation: work -> personal
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": proxySID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("switch profile failed: %+v", r4.Error)
+	}
+
+	cat.mu.Lock()
+	migs := append([]migrateCall(nil), cat.migrateCalls...)
+	cat.mu.Unlock()
+	if len(migs) != 1 || migs[0].convID != proxySID || migs[0].src != "work" || migs[0].dest != "personal" {
+		t.Fatalf("expected single MigrateConversation(%q, work, personal), got %+v", proxySID, migs)
+	}
+
+	personalB := h.latestBackend("personal")
+	if personalB == nil {
+		t.Fatalf("expected personal backend to be spawned")
+	}
+	if personalB.callCount("session/resume") != 1 {
+		t.Errorf("expected session/resume called once on personal backend, got %d", personalB.callCount("session/resume"))
+	}
+	if personalB.callCount("session/new") != 0 {
+		t.Errorf("expected session/new NOT called when session/resume succeeded, got %d", personalB.callCount("session/new"))
+	}
+	if !workB.isClosed() {
+		t.Errorf("expected idle work backend to be closed after migration")
+	}
+
+	// Verify work closed its session before personal resumed it.
+	mu.Lock()
+	evSnapshot := append([]string(nil), events...)
+	mu.Unlock()
+	closeIdx, resumeIdx := -1, -1
+	for i, ev := range evSnapshot {
+		if ev == "work:session/close:"+proxySID && closeIdx == -1 {
+			closeIdx = i
+		}
+		if ev == "personal:session/resume:"+proxySID && resumeIdx == -1 {
+			resumeIdx = i
+		}
+	}
+	if closeIdx == -1 || resumeIdx == -1 || closeIdx >= resumeIdx {
+		t.Errorf("expected work:session/close before personal:session/resume, events=%v", evSnapshot)
+	}
+
+	// Follow-up prompt must route to personal with the migrated conversation ID.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": proxySID, "prompt": []any{map[string]any{"type": "text", "text": "continue"}}},
+	})
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("follow-up prompt failed: %+v", r5.Error)
+	}
+
+	mu.Lock()
+	lastEv := events[len(events)-1]
+	mu.Unlock()
+	if lastEv != "personal:session/prompt:"+proxySID {
+		t.Errorf("expected follow-up prompt on personal with %q, got %q", proxySID, lastEv)
+	}
+}
+
+func TestProxy_SwitchProfileFallsBackToNewIfMigrationOrResumeFails(t *testing.T) {
+	// Case 1: MigrateConversation returns error -> falls back to session/new
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		migrateErr: fmt.Errorf("disk busy"),
+	}
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	h.waitForID(t, "3")
+
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("expected clean fallback when migration fails, got error: %+v", r4.Error)
+	}
+	personalB := h.latestBackend("personal")
+	if personalB.callCount("session/new") != 1 || personalB.callCount("session/resume") != 0 {
+		t.Errorf("expected fallback to session/new on migration failure (new=%d, resume=%d)", personalB.callCount("session/new"), personalB.callCount("session/resume"))
+	}
+
+	// Case 2: MigrateConversation succeeds, session/resume returns RPC error -> falls back to session/new
+	cat2 := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+	h2 := startProxyHarness(t, "work", "work", cat2, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/resume" {
+			return nil, &RPCError{Code: -32000, Message: "corrupt db"}, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h2.waitForID(t, "1")
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r22 := h2.waitForID(t, "2")
+	var s22 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r22.Result, &s22)
+
+	h2.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s22.SessionID}})
+	h2.waitForID(t, "3")
+
+	h2.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s22.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	r24 := h2.waitForID(t, "4")
+	if r24.Error != nil {
+		t.Fatalf("expected clean fallback when session/resume fails, got error: %+v", r24.Error)
+	}
+	personalB2 := h2.latestBackend("personal")
+	if personalB2.callCount("session/resume") != 1 || personalB2.callCount("session/new") != 1 {
+		t.Errorf("expected session/resume attempt followed by session/new fallback (resume=%d, new=%d)", personalB2.callCount("session/resume"), personalB2.callCount("session/new"))
+	}
+}
+
+func TestProxy_ConcurrentQuotaCacheAccessNoRace(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.85, FractionWeekly: 0.90},
+				"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+			},
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			opt := h.proxy.buildProfileOptionFast("work", "work", "gemini-4-neon")
+			if opt.ID != ProfileConfigOptionID {
+				t.Errorf("unexpected opt ID: %s", opt.ID)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			h.proxy.refreshSessionQuotas(context.Background(), s2.SessionID, true)
+		}()
+	}
+	wg.Wait()
+}
+
+func TestProxy_SwitchProfilePreservesUsageUpdateDuringSyncAndClosesBeforeMigrate(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	var workClosedBeforeMigrate atomic.Bool
+	var h *proxyTestHarness
+	cat.onMigrate = func(convID, src, dest string) {
+		if wb := h.latestBackend("work"); wb != nil && wb.isClosed() {
+			workClosedBeforeMigrate.Store(true)
+		}
+	}
+
+	h = startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if b.profileName == "personal" && method == "session/set_config_option" {
+			// Emit usage_update while syncSettingIfDifferent is still running during profile switch.
+			sid := extractSessionID(params)
+			upd, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"update": map[string]any{
+					"sessionUpdate": "usage_update",
+					"used":          42,
+					"size":          1000,
+				},
+			})
+			b.onServerMsg("personal", &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: upd})
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Select non-default mode so handleSwitchProfile triggers syncSettingIfDifferent on personal.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": "mode", "value": "auto"},
+	})
+	h.waitForID(t, "3")
+
+	// Send a prompt so mid-conversation migration triggers.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	h.waitForID(t, "4")
+
+	// Switch work -> personal.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+
+	usageMsg := h.waitFor(t, "usage_update emitted during syncSettingIfDifferent", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), `"usage_update"`)
+	})
+	if extractSessionID(usageMsg.Params) != s2.SessionID {
+		t.Errorf("expected usage_update rewritten to %q, got %q", s2.SessionID, extractSessionID(usageMsg.Params))
+	}
+
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("switch failed: %+v", r5.Error)
+	}
+	if !workClosedBeforeMigrate.Load() {
+		t.Errorf("expected idle work backend to be closed before MigrateConversation runs")
+	}
+}

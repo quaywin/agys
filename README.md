@@ -270,17 +270,20 @@ agys ide auto /path/to/my-project
 ### 8. Agent Client Protocol Server (`agys acp`)
 Start the **Agent Client Protocol (ACP)** stdio JSON-RPC server to integrate Antigravity directly into modern code editors and IDEs (such as **Zed**, **JetBrains AI Assistant**, **Neovim** via `avante.nvim` / `CodeCompanion.nvim`, etc.).
 
-Supports multi-profile isolation and **dynamic quota auto-selection (`auto`)** so your IDE never gets blocked by rate limits:
+Supports multi-profile isolation, **dynamic quota auto-selection (`auto`)**, and a native **Profile + Quota dropdown** injected into ACP `configOptions` (so you can view live 5h/weekly quotas and switch profiles right inside Zed's Agent Panel; mid-conversation switches automatically migrate and resume the conversation on the destination profile, and `--direct` / `--no-proxy` bypasses the proxy):
 
 ```bash
-# Start ACP stdio server with auto quota profile selection (recommended for IDEs)
+# Start ACP stdio server with auto quota profile selection + Profile/Quota dropdown (recommended for IDEs)
 agys acp auto
 
-# Start ACP server for a specific profile
+# Start ACP server for a specific initial profile (still switchable via UI dropdown)
 agys acp work
 
 # Pass ACP flags directly (e.g. auto-approve tool execution permissions)
 agys acp auto --dangerously-skip-permissions
+
+# Bypass the ACP proxy and connect directly to agy acp
+agys acp work --direct
 ```
 
 #### Editor Configuration Examples

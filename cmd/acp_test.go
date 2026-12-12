@@ -57,3 +57,28 @@ func TestAcpCommand_NoProfilesAutoFallback(t *testing.T) {
 		t.Errorf("Expected error to mention no profiles found, got: %v", err)
 	}
 }
+
+func TestParseAcpFlags(t *testing.T) {
+	direct, filtered := parseAcpFlags([]string{"--dangerously-skip-permissions", "--direct", "--sandbox"})
+	if !direct {
+		t.Errorf("expected direct=true for --direct")
+	}
+	if len(filtered) != 2 || filtered[0] != "--dangerously-skip-permissions" || filtered[1] != "--sandbox" {
+		t.Errorf("unexpected filtered args: %v", filtered)
+	}
+
+	direct, filtered = parseAcpFlags([]string{"--no-proxy"})
+	if !direct || len(filtered) != 0 {
+		t.Errorf("expected direct=true and empty filtered for --no-proxy, got direct=%v filtered=%v", direct, filtered)
+	}
+
+	direct, filtered = parseAcpFlags([]string{"--login"})
+	if !direct || len(filtered) != 1 || filtered[0] != "--login" {
+		t.Errorf("expected direct=true and --login preserved, got direct=%v filtered=%v", direct, filtered)
+	}
+
+	direct, filtered = parseAcpFlags([]string{"--sandbox"})
+	if direct || len(filtered) != 1 || filtered[0] != "--sandbox" {
+		t.Errorf("expected direct=false for --sandbox, got direct=%v filtered=%v", direct, filtered)
+	}
+}
