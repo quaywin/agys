@@ -396,7 +396,9 @@ func (p *Proxy) ensureBackend(ctx context.Context, profileName string, increment
 	shouldReplayInit := p.initDone && len(initParams) > 0
 	p.mu.Unlock()
 
-	backend, err := p.cfg.Factory(ctx, profileName, p.cfg.PassThroughArgs, p.onBackendMessage)
+	// Backend processes must be bound to the proxy lifetime (runCtx), NOT a transient request/switch ctx,
+	// otherwise cancelling a switch context kills the newly spawned agy acp process.
+	backend, err := p.cfg.Factory(p.getRunCtx(), profileName, p.cfg.PassThroughArgs, p.onBackendMessage)
 	if err != nil {
 		return nil, err
 	}
@@ -1069,10 +1071,12 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		p.mu.Unlock()
 
 		profOpt := p.buildProfileOptionFast(value, targetProfile, curModel)
+		baseOpts := curBackendCfgOpts
 		if isPending {
 			profOpt = markProfileOptionSwitching(profOpt, targetProfile)
+			baseOpts = markModelOptionSwitching(baseOpts)
 		}
-		merged := injectProfileOption(curBackendCfgOpts, profOpt)
+		merged := injectProfileOption(baseOpts, profOpt)
 		p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 		return
 	}
@@ -1130,7 +1134,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 
 		profOpt := p.buildProfileOptionFast(value, targetProfile, curModel)
 		profOpt = markProfileOptionSwitching(profOpt, targetProfile)
-		merged := injectProfileOption(curBackendCfgOpts, profOpt)
+		merged := injectProfileOption(markModelOptionSwitching(curBackendCfgOpts), profOpt)
 		p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 
 		p.bgWg.Add(1)
@@ -1842,10 +1846,12 @@ func (p *Proxy) maybeInjectConfigOptionUpdate(proxySID string, params json.RawMe
 	p.mu.Unlock()
 
 	profOpt := p.buildProfileOptionFast(sel, prof, effectiveModel)
+	baseOpts := rawCfgOpts
 	if isPending {
 		profOpt = markProfileOptionSwitching(profOpt, prof)
+		baseOpts = markModelOptionSwitching(baseOpts)
 	}
-	updateMap["configOptions"] = injectProfileOption(rawCfgOpts, profOpt)
+	updateMap["configOptions"] = injectProfileOption(baseOpts, profOpt)
 	encodedUpdate, err := json.Marshal(updateMap)
 	if err != nil {
 		return params
@@ -2006,12 +2012,14 @@ func (p *Proxy) refreshSessionQuotas(ctx context.Context, proxySID string, force
 	}
 
 	profOpt := BuildProfileConfigOption(sel, prof, model, profiles, quotas)
+	baseOpts := rawBackendOpts
 	if isPending {
 		profOpt = markProfileOptionSwitching(profOpt, prof)
+		baseOpts = markModelOptionSwitching(baseOpts)
 	} else if lastErr != nil && !hasActiveSID {
 		profOpt = markProfileOptionFailed(profOpt, prof, lastErr)
 	}
-	merged := injectProfileOption(rawBackendOpts, profOpt)
+	merged := injectProfileOption(baseOpts, profOpt)
 	p.emitConfigOptionUpdate(proxySID, merged)
 }
 

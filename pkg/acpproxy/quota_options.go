@@ -405,6 +405,64 @@ func markProfileOptionFailed(opt ConfigOption, resolvedProfile string, err error
 	return annotateActiveProfileOption(opt, resolvedProfile, "⚠️", "", desc)
 }
 
+// markModelOptionSwitching appends " · ⏳" to the active model option inside rawConfigOptions
+// without modifying the caller's underlying slice.
+func markModelOptionSwitching(rawConfigOptions json.RawMessage) json.RawMessage {
+	if len(rawConfigOptions) == 0 || string(rawConfigOptions) == "null" {
+		return rawConfigOptions
+	}
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(rawConfigOptions, &items); err != nil {
+		return rawConfigOptions
+	}
+	modified := false
+	for idx, item := range items {
+		id := decodeStringField(item["id"])
+		cat := decodeStringField(item["category"])
+		if id != "model" && cat != "model" {
+			continue
+		}
+		curVal := decodeStringField(item["currentValue"])
+		if curVal == "" {
+			continue
+		}
+		var opts []map[string]json.RawMessage
+		if err := json.Unmarshal(item["options"], &opts); err != nil {
+			continue
+		}
+		for oIdx, opt := range opts {
+			if decodeStringField(opt["value"]) != curVal {
+				continue
+			}
+			curName := decodeStringField(opt["name"])
+			if strings.HasSuffix(curName, "⏳") {
+				break
+			}
+			newName := "⏳"
+			if curName != "" {
+				newName = curName + " · ⏳"
+			}
+			if encoded, mErr := json.Marshal(newName); mErr == nil {
+				opts[oIdx]["name"] = encoded
+				if encodedOpts, oErr := json.Marshal(opts); oErr == nil {
+					items[idx]["options"] = encodedOpts
+					modified = true
+				}
+			}
+			break
+		}
+		break
+	}
+	if !modified {
+		return rawConfigOptions
+	}
+	out, err := json.Marshal(items)
+	if err != nil {
+		return rawConfigOptions
+	}
+	return out
+}
+
 // injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array.
 func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
 	var items []json.RawMessage

@@ -1281,6 +1281,16 @@ func TestProxy_LazySwitchRepliesImmediatelyAndPromptWaitsForReady(t *testing.T) 
 	if switchingLabel != "personal · ⏳" {
 		t.Errorf("expected immediate switching label 'personal · ⏳', got %q", switchingLabel)
 	}
+	modelSwitching := findConfigOption(t, s3.ConfigOptions, "model")
+	var modelSwitchingLabel string
+	for _, o := range modelSwitching.Options {
+		if o.Value == modelSwitching.CurrentValue {
+			modelSwitchingLabel = o.Name
+		}
+	}
+	if modelSwitchingLabel != "Gemini 4 Neon · ⏳" {
+		t.Errorf("expected immediate model switching label 'Gemini 4 Neon · ⏳', got %q", modelSwitchingLabel)
+	}
 
 	<-personalNewStarted
 
@@ -1312,7 +1322,8 @@ func TestProxy_LazySwitchRepliesImmediatelyAndPromptWaitsForReady(t *testing.T) 
 				}
 				if json.Unmarshal(msg.Params, &p) == nil {
 					opt := findConfigOption(t, p.Update.ConfigOptions, ProfileConfigOptionID)
-					if opt.CurrentValue == "personal" {
+					mOpt := findConfigOption(t, p.Update.ConfigOptions, "model")
+					if opt.CurrentValue == "personal" && mOpt.Options[0].Name == "Gemini 4 Neon" {
 						gotReadyUpdate = true
 					}
 				}
@@ -1494,5 +1505,121 @@ func TestProxy_LazySwitchFailureClearsHourglassAndSurfacesError(t *testing.T) {
 	}
 	if khoiPrompts.Load() != 1 {
 		t.Errorf("expected prompt on khoi after recovery, got %d", khoiPrompts.Load())
+	}
+}
+
+func TestProxy_LazySwitchKeepsBackendAliveAfterSwitchCtxCancels(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+	}
+
+	clientInR, clientInW := io.Pipe()
+	clientOutR, clientOutW := io.Pipe()
+	h := &proxyTestHarness{
+		clientIn: clientInW,
+		messages: make(chan *RPCMessage, 64),
+		runDone:  make(chan error, 1),
+		backends: make(map[string][]*fakeBackend),
+	}
+
+	p := New(Config{
+		InitialSelection: "work",
+		InitialResolved:  "work",
+		Catalog:          cat,
+		Stdin:            clientInR,
+		Stdout:           clientOutW,
+		Stderr:           io.Discard,
+		Factory: func(ctx context.Context, profileName string, args []string, onServerMsg func(string, *RPCMessage)) (Backend, error) {
+			fb := newFakeBackend(profileName, onServerMsg, nil)
+			// Mirror ProcessBackend's exec.CommandContext behavior: close backend if Factory ctx cancels!
+			go func() {
+				<-ctx.Done()
+				_ = fb.Close()
+			}()
+			h.backendsMu.Lock()
+			h.backends[profileName] = append(h.backends[profileName], fb)
+			h.backendsMu.Unlock()
+			return fb, nil
+		},
+	})
+	h.proxy = p
+
+	go func() {
+		defer close(h.messages)
+		r := bufio.NewReader(clientOutR)
+		for {
+			line, err := readLine(r)
+			if len(line) > 0 {
+				var msg RPCMessage
+				if json.Unmarshal(line, &msg) == nil {
+					h.messages <- &msg
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		err := p.Run(context.Background())
+		_ = clientOutW.Close()
+		h.runDone <- err
+	}()
+	t.Cleanup(func() {
+		_ = clientInW.Close()
+		select {
+		case <-h.runDone:
+		case <-time.After(3 * time.Second):
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Lazy switch work -> personal; wait for background switch (and its defer swCancel()) to finish.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+	})
+	h.waitForID(t, "3")
+	if err := h.proxy.waitForPendingSwitch(context.Background(), s2.SessionID); err != nil {
+		t.Fatalf("waitForPendingSwitch failed: %v", err)
+	}
+
+	personalB := h.latestBackend("personal")
+	if personalB == nil || personalB.isClosed() {
+		t.Fatalf("expected personal backend to stay alive after lazy switch context cancelled")
+	}
+
+	// Changing mode and sending prompt must both succeed on the live personal backend.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": "mode", "value": "auto"},
+	})
+	r4 := h.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("changing mode after lazy switch failed: %+v", r4.Error)
+	}
+
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "session/prompt",
+		"params":  map[string]any{"sessionId": s2.SessionID},
+	})
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("prompt after lazy switch failed: %+v", r5.Error)
 	}
 }
