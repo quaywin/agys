@@ -27,10 +27,10 @@ var httpClient = &http.Client{
 
 const (
 	projectIDFilename            = "project_id"
+	noProjectCacheFilename       = "no_project_cache.json"
 	emailFilename                = "email"
 	tierCacheFilename            = "tier_cache.json"
 	quotaCacheFilename           = "quota_cache.json"
-	oauthTokenURL                = "https://oauth2.googleapis.com/token"
 	minAntigravityQuotaClientVer = "2.35.0"
 	cliUsageReuseTTL = 3 * time.Minute
 	// TierCacheTTL defines how long cached profile subscription tier metadata stays fresh.
@@ -40,11 +40,15 @@ const (
 const (
 	defaultLoadCodeAssistURL           = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 	defaultRetrieveUserQuotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	defaultFetchLicensesURL            = "https://aicode.googleapis.com/v1alpha:fetchLicenses"
+	defaultOAuthTokenURL               = "https://oauth2.googleapis.com/token"
 )
 
 var (
 	loadCodeAssistURL           = defaultLoadCodeAssistURL
 	retrieveUserQuotaSummaryURL = defaultRetrieveUserQuotaSummaryURL
+	fetchLicensesURL            = defaultFetchLicensesURL
+	oauthTokenURL               = defaultOAuthTokenURL
 )
 
 var (
@@ -457,24 +461,38 @@ func FetchProfileEmail(ctx context.Context, profileName string) (string, error) 
 }
 
 var (
-	cidBytes = []byte{107, 106, 109, 107, 106, 106, 108, 106, 108, 106, 111, 99, 107, 119, 46, 55, 50, 41, 41, 51, 52, 104, 50, 104, 107, 54, 57, 40, 63, 104, 105, 111, 44, 46, 53, 54, 53, 48, 50, 110, 61, 110, 106, 105, 63, 42, 116, 59, 42, 42, 41, 116, 61, 53, 53, 61, 54, 63, 47, 41, 63, 40, 57, 53, 52, 46, 63, 52, 46, 116, 57, 53, 55}
-	secBytes = []byte{29, 21, 25, 9, 10, 2, 119, 17, 111, 98, 28, 13, 8, 110, 98, 108, 22, 62, 22, 16, 107, 55, 22, 24, 98, 41, 2, 25, 110, 32, 108, 43, 30, 27, 60}
+	cidBytes        = []byte{107, 106, 109, 107, 106, 106, 108, 106, 108, 106, 111, 99, 107, 119, 46, 55, 50, 41, 41, 51, 52, 104, 50, 104, 107, 54, 57, 40, 63, 104, 105, 111, 44, 46, 53, 54, 53, 48, 50, 110, 61, 110, 106, 105, 63, 42, 116, 59, 42, 42, 41, 116, 61, 53, 53, 61, 54, 63, 47, 41, 63, 40, 57, 53, 52, 46, 63, 52, 46, 116, 57, 53, 55}
+	secBytes        = []byte{29, 21, 25, 9, 10, 2, 119, 17, 111, 98, 28, 13, 8, 110, 98, 108, 22, 62, 22, 16, 107, 55, 22, 24, 98, 41, 2, 25, 110, 32, 108, 43, 30, 27, 60}
+	unifiedCidBytes = []byte{98, 98, 110, 105, 111, 110, 99, 107, 99, 106, 111, 104, 119, 105, 108, 46, 40, 57, 107, 48, 48, 56, 105, 46, 61, 47, 51, 59, 57, 105, 104, 53, 44, 108, 57, 53, 62, 104, 108, 98, 57, 111, 56, 54, 50, 116, 59, 42, 42, 41, 116, 61, 53, 53, 61, 54, 63, 47, 41, 63, 40, 57, 53, 52, 46, 63, 52, 46, 116, 57, 53, 55}
+	unifiedSecBytes = []byte{29, 21, 25, 9, 10, 2, 119, 99, 3, 11, 13, 42, 28, 109, 8, 13, 30, 25, 106, 11, 14, 62, 48, 119, 3, 34, 17, 23, 45, 8, 106, 0, 46, 41, 2}
 )
 
+func decodeXORBytes(encoded []byte) string {
+	out := make([]byte, len(encoded))
+	for i, b := range encoded {
+		out[i] = b ^ 0x5A
+	}
+	return string(out)
+}
+
 func getOAuthCredentials() (string, string) {
-	cid := make([]byte, len(cidBytes))
-	sec := make([]byte, len(secBytes))
-	for i, b := range cidBytes {
-		cid[i] = b ^ 0x5A
-	}
-	for i, b := range secBytes {
-		sec[i] = b ^ 0x5A
-	}
-	return string(cid), string(sec)
+	return decodeXORBytes(cidBytes), decodeXORBytes(secBytes)
+}
+
+func getUnifiedOAuthCredentials() (string, string) {
+	return decodeXORBytes(unifiedCidBytes), decodeXORBytes(unifiedSecBytes)
 }
 
 // ErrUnauthenticated indicates that the session has expired or credentials are invalid.
 var ErrUnauthenticated = errors.New("session expired or invalid credentials (re-login required: agys switch <profile>)")
+
+var errEmptyProjectID = errors.New("cloudaicompanionProject is empty in response")
+
+type noProjectCacheEntry struct {
+	TierOmitted bool      `json:"tierOmitted,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	UpdatedAt   time.Time `json:"updatedAt"`
+}
 
 // OAuthToken represents the structure of antigravity-oauth-token or antigravity-oauth-token-unified file.
 type OAuthToken struct {
@@ -560,6 +578,58 @@ func IsTokenExpired(token *OAuthToken) bool {
 	return time.Now().Add(2 * time.Minute).After(token.Token.Expiry)
 }
 
+type oauthRefreshResponse struct {
+	AccessToken  string `json:"access_token"`
+	ExpiresIn    int    `json:"expires_in"`
+	RefreshToken string `json:"refresh_token"`
+	TokenType    string `json:"token_type"`
+}
+
+func isUnauthorizedClientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unauthorized_client")
+}
+
+func exchangeRefreshToken(ctx context.Context, clientID, clientSecret, refreshToken string) (*oauthRefreshResponse, error) {
+	data := url.Values{}
+	data.Set("client_id", clientID)
+	data.Set("client_secret", clientSecret)
+	data.Set("grant_type", "refresh_token")
+	data.Set("refresh_token", refreshToken)
+
+	req, err := http.NewRequestWithContext(ctx, "POST", oauthTokenURL, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("OAuth token refresh request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "invalid_grant") {
+			return nil, fmt.Errorf("%w (%s)", ErrUnauthenticated, string(body))
+		}
+		return nil, fmt.Errorf("OAuth token refresh failed (status %d): %s", resp.StatusCode, string(body))
+	}
+
+	var res oauthRefreshResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("failed to parse OAuth token response: %w", err)
+	}
+	if res.AccessToken == "" {
+		return nil, fmt.Errorf("received empty access_token from OAuth endpoint")
+	}
+	return &res, nil
+}
+
 // refreshOAuthTokenDirect refreshes the OAuth access token using Google's OAuth endpoint and saves the new token to disk.
 func refreshOAuthTokenDirect(ctx context.Context, profileName string) error {
 	token, err := ReadToken(profileName)
@@ -572,46 +642,26 @@ func refreshOAuthTokenDirect(ctx context.Context, profileName string) error {
 		return fmt.Errorf("refresh_token is empty")
 	}
 
-	clientID, clientSecret := getOAuthCredentials()
-
-	data := url.Values{}
-	data.Set("client_id", clientID)
-	data.Set("client_secret", clientSecret)
-	data.Set("grant_type", "refresh_token")
-	data.Set("refresh_token", refreshToken)
-
-	req, err := http.NewRequestWithContext(ctx, "POST", oauthTokenURL, strings.NewReader(data.Encode()))
+	profileDir, err := GetProfileDir(profileName)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("OAuth token refresh request failed: %w", err)
+	isUnified := token.Unified || hasUnifiedTokenFile(profileDir)
+	primaryCID, primarySec := getOAuthCredentials()
+	fallbackCID, fallbackSec := getUnifiedOAuthCredentials()
+	if isUnified {
+		primaryCID, primarySec, fallbackCID, fallbackSec = fallbackCID, fallbackSec, primaryCID, primarySec
 	}
-	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "invalid_grant") {
-			return fmt.Errorf("%w (%s)", ErrUnauthenticated, string(body))
+	res, err := exchangeRefreshToken(ctx, primaryCID, primarySec, refreshToken)
+	if err != nil && isUnauthorizedClientError(err) {
+		if fbRes, fbErr := exchangeRefreshToken(ctx, fallbackCID, fallbackSec, refreshToken); fbErr == nil {
+			res, err = fbRes, nil
 		}
-		return fmt.Errorf("OAuth token refresh failed (status %d): %s", resp.StatusCode, string(body))
 	}
-
-	var res struct {
-		AccessToken  string `json:"access_token"`
-		ExpiresIn    int    `json:"expires_in"`
-		RefreshToken string `json:"refresh_token"`
-		TokenType    string `json:"token_type"`
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		return fmt.Errorf("failed to parse OAuth token response: %w", err)
-	}
-
-	if res.AccessToken == "" {
-		return fmt.Errorf("received empty access_token from OAuth endpoint")
+	if err != nil {
+		return err
 	}
 
 	// Update token fields
@@ -628,11 +678,6 @@ func refreshOAuthTokenDirect(ctx context.Context, profileName string) error {
 		token.Token.TokenType = res.TokenType
 	}
 
-	// Save updated token to file
-	profileDir, err := GetProfileDir(profileName)
-	if err != nil {
-		return err
-	}
 	updatedData, err := json.MarshalIndent(token, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal updated token: %w", err)
@@ -782,20 +827,17 @@ func FetchProfileTier(ctx context.Context, profileName string) (string, error) {
 		return "", fmt.Errorf("access token is empty")
 	}
 
-	projectID, tierInfo, loadErr := loadCodeAssistWithTier(ctx, token.Token.AccessToken)
+	projectID, tierInfo, loadErr := resolveCodeAssistAndTier(ctx, profileName, token.Token.AccessToken, true, false)
 	if loadErr != nil && (isUnauthenticatedError(loadErr) || IsTokenExpired(token)) {
 		if refreshErr := RefreshToken(ctx, profileName); refreshErr == nil {
 			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
-				projectID, tierInfo, loadErr = loadCodeAssistWithTier(ctx, refreshedToken.Token.AccessToken)
+				projectID, tierInfo, loadErr = resolveCodeAssistAndTier(ctx, profileName, refreshedToken.Token.AccessToken, true, false)
 			}
 		}
 	}
 
-	if projectID != "" {
-		_ = SaveCachedProjectID(profileName, projectID)
-	}
+	_ = projectID
 	if tierInfo != nil {
-		_ = SaveCachedTier(profileName, tierInfo)
 		return tierInfo.Label, nil
 	}
 	if stale, ok := GetCachedTier(profileName, 0); ok {
@@ -824,8 +866,67 @@ func SaveCachedProjectID(profileName string, projectID string) error {
 	if err != nil {
 		return err
 	}
+	trimmed := strings.TrimSpace(projectID)
+	if trimmed != "" {
+		_ = os.Remove(filepath.Join(profileDir, noProjectCacheFilename))
+	}
 	cachePath := filepath.Join(profileDir, projectIDFilename)
-	return os.WriteFile(cachePath, []byte(strings.TrimSpace(projectID)+"\n"), 0600)
+	return os.WriteFile(cachePath, []byte(trimmed+"\n"), 0600)
+}
+
+func getNoProjectCache(profileName string, maxAge time.Duration) (*noProjectCacheEntry, bool) {
+	token, err := ReadToken(profileName)
+	if err != nil {
+		if profileDir, dirErr := GetProfileDir(profileName); dirErr == nil {
+			_ = os.Remove(filepath.Join(profileDir, noProjectCacheFilename))
+		}
+		return nil, false
+	}
+	profileDir, err := GetProfileDir(profileName)
+	if err != nil {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(profileDir, noProjectCacheFilename))
+	if err != nil {
+		return nil, false
+	}
+	var entry noProjectCacheEntry
+	if err := json.Unmarshal(data, &entry); err != nil {
+		return nil, false
+	}
+	currentFP := calculateTierFingerprint(token)
+	if currentFP == "" || entry.Fingerprint != currentFP {
+		return nil, false
+	}
+	if maxAge > 0 && time.Since(entry.UpdatedAt) > maxAge {
+		return nil, false
+	}
+	return &entry, true
+}
+
+func saveNoProjectCache(profileName string, tierOmitted bool) {
+	if profileName == "" {
+		return
+	}
+	profileDir, err := GetProfileDir(profileName)
+	if err != nil {
+		return
+	}
+	token, _ := ReadToken(profileName)
+	fp := calculateTierFingerprint(token)
+	if fp == "" {
+		return
+	}
+	entry := noProjectCacheEntry{
+		TierOmitted: tierOmitted,
+		Fingerprint: fp,
+		UpdatedAt:   time.Now(),
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	_ = WriteFileAtomic(filepath.Join(profileDir, noProjectCacheFilename), data, 0600)
 }
 
 // isUnauthenticatedError checks if an error indicates a 401 or unauthenticated response.
@@ -918,16 +1019,10 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 	}
 
 	// 2. First attempt: try using existing access_token directly
+	_, hasCachedTier := GetCachedTier(profileName, TierCacheTTL)
 	projectID, err := GetCachedProjectID(profileName)
 	if err != nil || projectID == "" {
-		var tierInfo *ProfileTierInfo
-		projectID, tierInfo, err = loadCodeAssistWithTier(ctx, accessToken)
-		if err == nil && projectID != "" {
-			_ = SaveCachedProjectID(profileName, projectID)
-		}
-		if tierInfo != nil {
-			_ = SaveCachedTier(profileName, tierInfo)
-		}
+		projectID, _, err = resolveCodeAssistAndTier(ctx, profileName, accessToken, !hasCachedTier, true)
 	}
 
 	var summary *QuotaSummary
@@ -941,12 +1036,8 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 			if refreshedToken, readErr := ReadToken(profileName); readErr == nil && refreshedToken.Token.AccessToken != "" {
 				accessToken = refreshedToken.Token.AccessToken
 				// Invalidate potentially stale cached project ID & re-fetch
-				newProjectID, tierInfo, loadErr := loadCodeAssistWithTier(ctx, accessToken)
-				if tierInfo != nil {
-					_ = SaveCachedTier(profileName, tierInfo)
-				}
+				newProjectID, _, loadErr := resolveCodeAssistAndTier(ctx, profileName, accessToken, !hasCachedTier, true)
 				if loadErr == nil && newProjectID != "" {
-					_ = SaveCachedProjectID(profileName, newProjectID)
 					summary, err = retrieveUserQuotaSummary(ctx, accessToken, newProjectID)
 				} else if loadErr != nil {
 					err = loadErr
@@ -1357,10 +1448,136 @@ func loadCodeAssistWithTier(ctx context.Context, accessToken string) (string, *P
 	}
 
 	if res.CloudaicompanionProject == "" {
-		return "", tierInfo, fmt.Errorf("cloudaicompanionProject is empty in response")
+		return "", tierInfo, errEmptyProjectID
 	}
 
 	return res.CloudaicompanionProject, tierInfo, nil
+}
+
+func tierLabelPriority(label string) int {
+	switch label {
+	case "Ultra":
+		return 70
+	case "Ultra Trial":
+		return 65
+	case "Enterprise":
+		return 60
+	case "Pro":
+		return 50
+	case "Pro Trial":
+		return 45
+	case "Standard":
+		return 40
+	case "Free":
+		return 10
+	default:
+		if strings.TrimSpace(label) != "" {
+			return 20
+		}
+		return 0
+	}
+}
+
+// fetchAICodeLicensesTier queries the AICode fetchLicenses endpoint to resolve the
+// subscription tier for unified OAuth / AICode-routed profiles when loadCodeAssist omits tier metadata.
+func fetchAICodeLicensesTier(ctx context.Context, accessToken string) (*ProfileTierInfo, error) {
+	if fetchLicensesURL == defaultFetchLicensesURL && loadCodeAssistURL != defaultLoadCodeAssistURL {
+		return nil, fmt.Errorf("aicode fetchLicenses skipped for mocked loadCodeAssist endpoint")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "GET", fetchLicensesURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("User-Agent", getAntigravityUserAgent())
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, formatHTTPError(resp.StatusCode, body)
+	}
+
+	var res struct {
+		Licenses []struct {
+			UserTier        string `json:"userTier"`
+			TierDisplayName string `json:"tierDisplayName"`
+		} `json:"licenses"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, err
+	}
+
+	var best *ProfileTierInfo
+	bestRank := -1
+	for _, lic := range res.Licenses {
+		label := NormalizeTierLabel(&CodeAssistTier{
+			ID:   lic.UserTier,
+			Name: lic.TierDisplayName,
+		}, nil)
+		rank := tierLabelPriority(label)
+		if label != "" && rank > bestRank {
+			bestRank = rank
+			best = &ProfileTierInfo{
+				TierID:    strings.TrimSpace(lic.UserTier),
+				TierName:  strings.TrimSpace(lic.TierDisplayName),
+				Label:     label,
+				UpdatedAt: time.Now(),
+			}
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("no valid license tier in response")
+	}
+	return best, nil
+}
+
+// resolveCodeAssistAndTier resolves CCPA project ID and tier via loadCodeAssist, falling back
+// to AICode fetchLicenses when loadCodeAssist returns no tier metadata, and caches both on disk.
+// When skipLoadIfCachedEmpty is true (used by quota fetch), a fresh negative cache of empty
+// cloudaicompanionProject avoids repeating the loadCodeAssist round-trip.
+func resolveCodeAssistAndTier(ctx context.Context, profileName, accessToken string, allowLicenseFallback, skipLoadIfCachedEmpty bool) (string, *ProfileTierInfo, error) {
+	noProj, hasNoProj := getNoProjectCache(profileName, TierCacheTTL)
+	if hasNoProj && (skipLoadIfCachedEmpty || noProj.TierOmitted) {
+		if allowLicenseFallback {
+			licTier, licErr := fetchAICodeLicensesTier(ctx, accessToken)
+			if licErr == nil && licTier != nil {
+				_ = SaveCachedTier(profileName, licTier)
+				return "", licTier, errEmptyProjectID
+			}
+			if isUnauthenticatedError(licErr) {
+				return "", nil, licErr
+			}
+		}
+		if skipLoadIfCachedEmpty {
+			return "", nil, errEmptyProjectID
+		}
+	}
+
+	projectID, tierInfo, err := loadCodeAssistWithTier(ctx, accessToken)
+	if errors.Is(err, errEmptyProjectID) {
+		saveNoProjectCache(profileName, tierInfo == nil)
+	}
+	if tierInfo == nil && allowLicenseFallback && !isUnauthenticatedError(err) {
+		licTier, licErr := fetchAICodeLicensesTier(ctx, accessToken)
+		if licErr == nil && licTier != nil {
+			tierInfo = licTier
+		} else if isUnauthenticatedError(licErr) {
+			err = licErr
+		}
+	}
+	if projectID != "" {
+		_ = SaveCachedProjectID(profileName, projectID)
+	}
+	if tierInfo != nil {
+		_ = SaveCachedTier(profileName, tierInfo)
+	}
+	return projectID, tierInfo, err
 }
 
 func retrieveUserQuotaSummary(ctx context.Context, accessToken, projectID string) (*QuotaSummary, error) {

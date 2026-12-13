@@ -65,7 +65,7 @@ func callCLIUsageFallback(ctx context.Context, profileName string) (*QuotaSummar
 	}
 
 	hook := getCLIUsageFallbackHook()
-	if hook == nil && (loadCodeAssistURL != defaultLoadCodeAssistURL || retrieveUserQuotaSummaryURL != defaultRetrieveUserQuotaSummaryURL) {
+	if hook == nil && (loadCodeAssistURL != defaultLoadCodeAssistURL || retrieveUserQuotaSummaryURL != defaultRetrieveUserQuotaSummaryURL || fetchLicensesURL != defaultFetchLicensesURL) {
 		// Unit tests that override CCPA HTTP URLs should not accidentally invoke real `agy` unless they also mock the fallback.
 		return nil, fmt.Errorf("CLI usage fallback skipped for mocked HTTP endpoint")
 	}

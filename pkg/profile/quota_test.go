@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1113,6 +1114,407 @@ func TestFetchQuotaFresh_Bypasses45sCache(t *testing.T) {
 	fastDetails, updatedAt, ok := GetProfileFullQuotaDetailsFastWithTime("fresh-bypass", "gemini-4-neon")
 	if !ok || fastDetails == nil || fastDetails.Fraction5H != 0.65 || updatedAt.IsZero() {
 		t.Errorf("expected updated fast details 0.65 with non-zero UpdatedAt, got ok=%v details=%+v updatedAt=%v", ok, fastDetails, updatedAt)
+	}
+}
+
+func TestFetchProfileTier_FallbackToAICodeFetchLicenses(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("tammy-uni")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-uni","token_type":"Bearer","refresh_token":"ref-uni","expiry":%q},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	loadCalls := 0
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loadCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"allowedTiers": [{"id": "standard-tier", "name": "Antigravity"}],
+			"ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT", "tierId": "free-tier", "tierName": "Antigravity"}],
+			"isWorkspaceUser": false
+		}`))
+	}))
+	defer loadSrv.Close()
+
+	licCalls := 0
+	licSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		licCalls++
+		if r.Method != http.MethodGet {
+			t.Errorf("expected GET for fetchLicenses, got %s", r.Method)
+		}
+		if gotAuth := r.Header.Get("Authorization"); gotAuth != "Bearer acc-uni" {
+			t.Errorf("expected Bearer acc-uni, got %q", gotAuth)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"licenses": [
+				{"userTier": "free-tier", "tierDisplayName": "Antigravity Starter Quota"},
+				{"userTier": "g1-pro-tier", "tierDisplayName": "Google AI Pro"}
+			]
+		}`))
+	}))
+	defer licSrv.Close()
+
+	origLoad := loadCodeAssistURL
+	origLic := fetchLicensesURL
+	loadCodeAssistURL = loadSrv.URL
+	fetchLicensesURL = licSrv.URL
+	t.Cleanup(func() {
+		loadCodeAssistURL = origLoad
+		fetchLicensesURL = origLic
+	})
+
+	tier, err := FetchProfileTier(context.Background(), "tammy-uni")
+	if err != nil {
+		t.Fatalf("FetchProfileTier failed: %v", err)
+	}
+	if tier != "Pro" {
+		t.Fatalf("expected tier 'Pro', got %q", tier)
+	}
+	if loadCalls != 1 || licCalls != 1 {
+		t.Errorf("expected 1 loadCodeAssist + 1 fetchLicenses call, got load=%d lic=%d", loadCalls, licCalls)
+	}
+
+	// Second call must hit tier_cache.json with zero HTTP requests
+	tier2, err := FetchProfileTier(context.Background(), "tammy-uni")
+	if err != nil || tier2 != "Pro" || loadCalls != 1 || licCalls != 1 {
+		t.Errorf("expected cached 'Pro' with no extra HTTP calls, got %q (err=%v, load=%d, lic=%d)", tier2, err, loadCalls, licCalls)
+	}
+}
+
+func TestFetchProfileTier_LoadCodeAssistTakesPrecedenceOverAICode(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("legacy-trial")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-leg","refresh_token":"ref-leg","expiry":%q}}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"cloudaicompanionProject": "aicode-consumers",
+			"currentTier": {"id": "free-tier", "name": "Antigravity"},
+			"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro · Trial"}
+		}`))
+	}))
+	defer loadSrv.Close()
+
+	licCalls := 0
+	licSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		licCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]}`))
+	}))
+	defer licSrv.Close()
+
+	origLoad := loadCodeAssistURL
+	origLic := fetchLicensesURL
+	loadCodeAssistURL = loadSrv.URL
+	fetchLicensesURL = licSrv.URL
+	t.Cleanup(func() {
+		loadCodeAssistURL = origLoad
+		fetchLicensesURL = origLic
+	})
+
+	tier, err := FetchProfileTier(context.Background(), "legacy-trial")
+	if err != nil {
+		t.Fatalf("FetchProfileTier failed: %v", err)
+	}
+	if tier != "Pro Trial" {
+		t.Errorf("expected 'Pro Trial' from loadCodeAssist, got %q", tier)
+	}
+	if licCalls != 0 {
+		t.Errorf("expected fetchLicenses not to be called when loadCodeAssist provides tier, got %d", licCalls)
+	}
+}
+
+func TestFetchQuota_CachesTierFromAICodeWithoutRepeatingWhenCached(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("tammy-quota-tier")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-q","refresh_token":"ref-q","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	loadCalls := 0
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		loadCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ineligibleTiers":[{"reasonCode":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT","tierId":"free-tier"}]}`))
+	}))
+	defer loadSrv.Close()
+
+	licCalls := 0
+	licSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		licCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]}`))
+	}))
+	defer licSrv.Close()
+
+	origLoad := loadCodeAssistURL
+	origLic := fetchLicensesURL
+	loadCodeAssistURL = loadSrv.URL
+	fetchLicensesURL = licSrv.URL
+	t.Cleanup(func() {
+		loadCodeAssistURL = origLoad
+		fetchLicensesURL = origLic
+	})
+
+	t.Cleanup(setCLIUsageFallbackForTest(func(ctx context.Context, profileName string) (*QuotaSummary, error) {
+		return ParseAgyUsageOutput("Gemini Models\tWeekly Limit Remaining\t88%\t2099-01-01T00:00:00Z\nGemini Models\tFive Hour Limit Remaining\t95%\t2099-01-01T00:00:00Z\n"), nil
+	}))
+
+	if _, err := FetchQuotaFresh(context.Background(), "tammy-quota-tier"); err != nil {
+		t.Fatalf("FetchQuotaFresh (1) failed: %v", err)
+	}
+	if gotTier, ok := GetCachedTier("tammy-quota-tier", TierCacheTTL); !ok || gotTier != "Pro" {
+		t.Fatalf("expected cached tier 'Pro', got %q (ok=%v)", gotTier, ok)
+	}
+	if loadCalls != 1 || licCalls != 1 {
+		t.Fatalf("expected 1 loadCodeAssist + 1 fetchLicenses call, got load=%d lic=%d", loadCalls, licCalls)
+	}
+
+	// Second FetchQuotaFresh bypasses 45s quota cache, but negative project cache + fresh tier cache
+	// must skip both loadCodeAssist and fetchLicenses.
+	if _, err := FetchQuotaFresh(context.Background(), "tammy-quota-tier"); err != nil {
+		t.Fatalf("FetchQuotaFresh (2) failed: %v", err)
+	}
+	if loadCalls != 1 || licCalls != 1 {
+		t.Errorf("expected negative project cache and fresh tier cache to skip extra HTTP calls, got load=%d lic=%d", loadCalls, licCalls)
+	}
+
+	// Rotating refresh_token invalidates no_project_cache.json and re-probes loadCodeAssist
+	tokJSON2 := fmt.Sprintf(`{"token":{"access_token":"acc-q2","refresh_token":"ref-q2","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON2); err != nil {
+		t.Fatalf("WriteTokenToProfile(2) failed: %v", err)
+	}
+	if _, err := FetchQuotaFresh(context.Background(), "tammy-quota-tier"); err != nil {
+		t.Fatalf("FetchQuotaFresh (3) failed: %v", err)
+	}
+	if loadCalls != 2 || licCalls != 2 {
+		t.Errorf("expected refresh_token change to invalidate caches and re-probe once, got load=%d lic=%d", loadCalls, licCalls)
+	}
+}
+
+func TestFetchProfileTier_RetriesRefreshWhenAICodeReturns401(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("tammy-401-lic")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"stale-acc","refresh_token":"ref-401","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ineligibleTiers":[{"reasonCode":"GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT","tierId":"free-tier"}]}`))
+	}))
+	defer loadSrv.Close()
+
+	licCalls := 0
+	licSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		licCalls++
+		if r.Header.Get("Authorization") != "Bearer fresh-acc" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"licenses":[{"userTier":"g1-pro-tier","tierDisplayName":"Google AI Pro"}]}`))
+	}))
+	defer licSrv.Close()
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh-acc","expires_in":3600,"token_type":"Bearer"}`))
+	}))
+	defer oauthSrv.Close()
+
+	origLoad := loadCodeAssistURL
+	origLic := fetchLicensesURL
+	origOAuth := oauthTokenURL
+	loadCodeAssistURL = loadSrv.URL
+	fetchLicensesURL = licSrv.URL
+	oauthTokenURL = oauthSrv.URL
+	t.Cleanup(func() {
+		loadCodeAssistURL = origLoad
+		fetchLicensesURL = origLic
+		oauthTokenURL = origOAuth
+	})
+
+	tier, err := FetchProfileTier(context.Background(), "tammy-401-lic")
+	if err != nil {
+		t.Fatalf("FetchProfileTier failed: %v", err)
+	}
+	if tier != "Pro" || licCalls != 2 {
+		t.Errorf("expected 'Pro' after 1 retry (2 fetchLicenses calls), got %q (licCalls=%d)", tier, licCalls)
+	}
+}
+
+func TestRefreshToken_UnifiedAndLegacyCredentials(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	legacyCID, legacySec := getOAuthCredentials()
+	uniCID, uniSec := getUnifiedOAuthCredentials()
+	if legacyCID == "" || legacySec == "" || uniCID == "" || uniSec == "" || legacyCID == uniCID {
+		t.Fatalf("expected distinct non-empty legacy and unified OAuth credentials")
+	}
+
+	uniDir, err := Create("uni-refresh")
+	if err != nil {
+		t.Fatalf("Create(uni-refresh) failed: %v", err)
+	}
+	if err := WriteTokenToProfile(uniDir, `{"token":{"access_token":"old-uni","token_type":"Bearer","refresh_token":"ref-uni","expiry":"2020-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}`); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	legDir, err := Create("leg-refresh")
+	if err != nil {
+		t.Fatalf("Create(leg-refresh) failed: %v", err)
+	}
+	if err := WriteTokenToProfile(legDir, `{"token":{"access_token":"old-leg","token_type":"Bearer","refresh_token":"ref-leg","expiry":"2020-01-01T00:00:00Z"}}`); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	fbDir, err := Create("fb-refresh")
+	if err != nil {
+		t.Fatalf("Create(fb-refresh) failed: %v", err)
+	}
+	// Stored without unified flag, but server only accepts unified client for ref-fb
+	if err := WriteTokenToProfile(fbDir, `{"token":{"access_token":"old-fb","token_type":"Bearer","refresh_token":"ref-fb","expiry":"2020-01-01T00:00:00Z"}}`); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	revokedDir, err := Create("revoked-refresh")
+	if err != nil {
+		t.Fatalf("Create(revoked-refresh) failed: %v", err)
+	}
+	if err := WriteTokenToProfile(revokedDir, `{"token":{"access_token":"old-rev","refresh_token":"ref-rev","expiry":"2020-01-01T00:00:00Z"},"unified":true}`); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+
+	var calls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm failed: %v", err)
+		}
+		cid := r.FormValue("client_id")
+		csec := r.FormValue("client_secret")
+		rt := r.FormValue("refresh_token")
+		calls = append(calls, rt+":"+cid)
+
+		w.Header().Set("Content-Type", "application/json")
+		switch rt {
+		case "ref-uni":
+			if cid != uniCID || csec != uniSec {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"new-uni","expires_in":3600,"token_type":"Bearer"}`))
+		case "ref-leg":
+			if cid != legacyCID || csec != legacySec {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"new-leg","expires_in":3600,"token_type":"Bearer"}`))
+		case "ref-fb":
+			if cid != uniCID || csec != uniSec {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized_client","error_description":"Unauthorized"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"new-fb","expires_in":3600,"token_type":"Bearer"}`))
+		case "ref-rev":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+		}
+	}))
+	defer srv.Close()
+
+	origTokenURL := oauthTokenURL
+	oauthTokenURL = srv.URL
+	t.Cleanup(func() { oauthTokenURL = origTokenURL })
+
+	// 1. Unified token uses unified credentials directly in 1 call and preserves unified metadata
+	if err := RefreshToken(context.Background(), "uni-refresh"); err != nil {
+		t.Fatalf("RefreshToken(uni-refresh) failed: %v", err)
+	}
+	gotUni, err := ReadToken("uni-refresh")
+	if err != nil || gotUni.Token.AccessToken != "new-uni" || !gotUni.Unified || gotUni.IDTokenEmail != "tammy@example.com" {
+		t.Fatalf("unexpected refreshed unified token: %+v (err=%v)", gotUni, err)
+	}
+	if len(calls) != 1 || calls[0] != "ref-uni:"+uniCID {
+		t.Errorf("expected single unified credential request, got %v", calls)
+	}
+
+	// 2. Legacy token uses legacy credentials directly
+	calls = nil
+	if err := RefreshToken(context.Background(), "leg-refresh"); err != nil {
+		t.Fatalf("RefreshToken(leg-refresh) failed: %v", err)
+	}
+	gotLeg, err := ReadToken("leg-refresh")
+	if err != nil || gotLeg.Token.AccessToken != "new-leg" {
+		t.Fatalf("unexpected refreshed legacy token: %+v (err=%v)", gotLeg, err)
+	}
+	if len(calls) != 1 || calls[0] != "ref-leg:"+legacyCID {
+		t.Errorf("expected single legacy credential request, got %v", calls)
+	}
+
+	// 3. Mismatched client falls back on unauthorized_client
+	calls = nil
+	if err := RefreshToken(context.Background(), "fb-refresh"); err != nil {
+		t.Fatalf("RefreshToken(fb-refresh) failed: %v", err)
+	}
+	gotFB, err := ReadToken("fb-refresh")
+	if err != nil || gotFB.Token.AccessToken != "new-fb" {
+		t.Fatalf("unexpected refreshed fallback token: %+v (err=%v)", gotFB, err)
+	}
+	if len(calls) != 2 || calls[0] != "ref-fb:"+legacyCID || calls[1] != "ref-fb:"+uniCID {
+		t.Errorf("expected legacy->unified fallback sequence, got %v", calls)
+	}
+
+	// 4. invalid_grant returns ErrUnauthenticated immediately without fallback
+	calls = nil
+	if err := RefreshToken(context.Background(), "revoked-refresh"); !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("expected ErrUnauthenticated, got %v", err)
+	}
+	if len(calls) != 1 {
+		t.Errorf("expected no fallback on invalid_grant, got %d calls: %v", len(calls), calls)
 	}
 }
 
