@@ -13,12 +13,19 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/quaywin/agys/pkg/profile"
 )
 
 type migrateCall struct {
 	convID string
 	src    string
 	dest   string
+}
+
+type deleteCall struct {
+	profileName string
+	sessionID   string
 }
 
 type fakeCatalog struct {
@@ -30,6 +37,7 @@ type fakeCatalog struct {
 	sessionHome  map[string]string
 	diskSessions []SessionListItem
 	migrateCalls []migrateCall
+	deletedCalls []deleteCall
 	migrateErr   error
 	onMigrate    func(convID, src, dest string)
 	refreshCnt   atomic.Int32
@@ -129,6 +137,21 @@ func (c *fakeCatalog) ListAllSessions(ctx context.Context, cwd string, limit int
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+func (c *fakeCatalog) DeleteEmptySession(profileName, sessionID string) error {
+	c.mu.Lock()
+	c.deletedCalls = append(c.deletedCalls, deleteCall{profileName: profileName, sessionID: sessionID})
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *fakeCatalog) getDeletedCalls() []deleteCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]deleteCall, len(c.deletedCalls))
+	copy(out, c.deletedCalls)
+	return out
 }
 
 type fakeBackendCall struct {
@@ -2163,5 +2186,352 @@ func TestFormatCompactQuotaBadge_IncludesResetTimes(t *testing.T) {
 				t.Errorf("formatCompactQuotaBadge() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+
+func TestInjectProfileOption_PromotesProfileAndDemotesThoughtLevel(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work": {Fraction5H: 0.90, CompactReset5H: "2h", FractionWeekly: 0.80, CompactResetWeekly: "4d"},
+			},
+		},
+	}
+
+	var receivedThoughtVal string
+	h := startProxyHarness(t, "auto", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/set_config_option" {
+			var req struct {
+				ConfigID string `json:"configId"`
+				Value    string `json:"value"`
+			}
+			if json.Unmarshal(params, &req) == nil && req.ConfigID == "thought_level" {
+				receivedThoughtVal = req.Value
+			}
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID     string          `json:"sessionId"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	if err := json.Unmarshal(r2.Result, &s2); err != nil {
+		t.Fatalf("unmarshal session/new: %v", err)
+	}
+
+	profOpt := findConfigOption(t, s2.ConfigOptions, ProfileConfigOptionID)
+	if profOpt.Category != "thought_level" {
+		t.Errorf("expected agys_profile category=thought_level, got %q", profOpt.Category)
+	}
+	thoughtOpt := findConfigOption(t, s2.ConfigOptions, "thought_level")
+	if thoughtOpt.ID != "thought_level" || thoughtOpt.Category != "_thought_level" {
+		t.Errorf("expected backend thought_level demoted to category=_thought_level keeping id=thought_level, got %+v", thoughtOpt)
+	}
+
+	// extractModelAndSettings on the merged array must still read real thought_level ("high"), not "auto".
+	model, thought, mode := extractModelAndSettings(s2.ConfigOptions)
+	if model != "gemini-4-neon" || thought != "high" || mode != "default" {
+		t.Errorf("unexpected extracted settings: model=%q thought=%q mode=%q", model, thought, mode)
+	}
+
+	// Changing demoted thought_level via session/set_config_option still routes cleanly to backend.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": "thought_level", "value": "low"},
+	})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("changing thought_level failed: %+v", r3.Error)
+	}
+	if receivedThoughtVal != "low" {
+		t.Errorf("expected backend to receive thought_level=low, got %q", receivedThoughtVal)
+	}
+	var s3 struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r3.Result, &s3)
+	if gotCat := findConfigOption(t, s3.ConfigOptions, "thought_level").Category; gotCat != "_thought_level" {
+		t.Errorf("expected thought_level category preserved as _thought_level after update, got %q", gotCat)
+	}
+	if gotProfCat := findConfigOption(t, s3.ConfigOptions, ProfileConfigOptionID).Category; gotProfCat != "thought_level" {
+		t.Errorf("expected agys_profile category preserved as thought_level after update, got %q", gotProfCat)
+	}
+}
+
+func TestProxy_SessionListFiltersEmptyUntitledAndZeroTurnDrafts(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+		diskSessions: []SessionListItem{
+			{SessionID: "sess-keep-disk", Cwd: "/repo", Title: "Keep disk", UpdatedAt: "2026-12-12T10:00:00Z", Profile: "work"},
+			{SessionID: "sess-no-summary", Cwd: "/repo", Title: "(No prompt summary)", UpdatedAt: "2026-12-12T10:01:00Z", Profile: "work"},
+			{SessionID: "sess-untitled", Cwd: "/repo", Title: "Untitled", UpdatedAt: "2026-12-12T10:02:00Z", Profile: "work"},
+			{SessionID: "sess-new-thread", Cwd: "/repo", Title: "New Thread", UpdatedAt: "2026-12-12T10:03:00Z", Profile: "work"},
+			{SessionID: "sess-blank", Cwd: "/repo", Title: "   ", UpdatedAt: "2026-12-12T10:04:00Z", Profile: "work"},
+			{SessionID: "sess-rescue-live", Cwd: "/repo", Title: "(No prompt summary)", UpdatedAt: "2026-12-12T10:05:00Z", Profile: "work"},
+			{SessionID: "sess-preserve-real", Cwd: "/repo", Title: "Keep Real Disk", UpdatedAt: "2026-12-12T10:06:00Z", Profile: "work"},
+		},
+	}
+
+	var draftBackendSID string
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/new":
+			res, err, callErr := b.defaultHandle(method, params)
+			var parsed struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(res, &parsed)
+			draftBackendSID = parsed.SessionID
+			return res, err, callErr
+		case "session/list":
+			resObj := map[string]any{
+				"sessions": []map[string]any{
+					{"sessionId": "sess-rescue-live", "cwd": "/repo", "title": "Rescued Live Title", "updatedAt": "2026-12-12T11:00:00Z"},
+					{"sessionId": "sess-preserve-real", "cwd": "/repo", "title": "(No prompt summary)", "updatedAt": "2026-12-12T10:50:00Z"},
+					{"sessionId": "sess-live-new-session", "cwd": "/repo", "title": "New Session", "updatedAt": "2026-12-12T10:55:00Z"},
+					{"sessionId": draftBackendSID, "cwd": "/repo", "title": "Transient Draft Placeholder", "updatedAt": "2026-12-12T11:10:00Z"},
+				},
+			}
+			raw, _ := json.Marshal(resObj)
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	// Open an active session with zero prompts so its backend SID must also be filtered from session/list.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/new failed: %+v", r2.Error)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/list", "params": map[string]any{"cwd": "/repo"}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("session/list error: %+v", r3.Error)
+	}
+
+	var listRes struct {
+		Sessions []SessionListItem `json:"sessions"`
+	}
+	if err := json.Unmarshal(r3.Result, &listRes); err != nil {
+		t.Fatalf("unmarshal session/list: %v", err)
+	}
+	if len(listRes.Sessions) != 3 {
+		t.Fatalf("expected 3 real sessions after filtering noisy/draft entries, got %d: %+v", len(listRes.Sessions), listRes.Sessions)
+	}
+	if listRes.Sessions[0].SessionID != "sess-rescue-live" || listRes.Sessions[0].Title != "[work] Rescued Live Title" {
+		t.Errorf("expected rescued live title first, got %+v", listRes.Sessions[0])
+	}
+	if listRes.Sessions[1].SessionID != "sess-preserve-real" || listRes.Sessions[1].Title != "[work] Keep Real Disk" {
+		t.Errorf("expected preserved real disk title second, got %+v", listRes.Sessions[1])
+	}
+	if listRes.Sessions[2].SessionID != "sess-keep-disk" || listRes.Sessions[2].Title != "[work] Keep disk" {
+		t.Errorf("expected keep-disk third, got %+v", listRes.Sessions[2])
+	}
+}
+
+func TestProxy_AutoPrunesEmptySessionOnCloseAndShutdownPreservesRealSessions(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:    []string{"work"},
+		autoTarget:  "work",
+		sessionHome: map[string]string{"sess-real-shutdown": "work"},
+	}
+
+	var seq atomic.Int32
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/new":
+			id := fmt.Sprintf("backend-sess-%d", seq.Add(1))
+			raw, _ := json.Marshal(map[string]any{"sessionId": id, "configOptions": []ConfigOption{}})
+			return raw, nil, nil
+		case "session/prompt":
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		case "session/load":
+			sid := extractSessionID(params)
+			raw, _ := json.Marshal(map[string]any{"sessionId": sid, "configOptions": []ConfigOption{}})
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	newSess := func(id int) string {
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": id, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		res := h.waitForID(t, fmt.Sprintf("%d", id))
+		if res.Error != nil {
+			t.Fatalf("session/new %d error: %+v", id, res.Error)
+		}
+		var out struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(res.Result, &out)
+		return out.SessionID
+	}
+
+	// 1. Unused session closed explicitly -> must prune.
+	emptyCloseSID := newSess(2)
+	// 2. Real session with a completed prompt closed explicitly -> must preserve.
+	realCloseSID := newSess(3)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": realCloseSID, "prompt": []any{}}})
+	if r := h.waitForID(t, "4"); r.Error != nil {
+		t.Fatalf("session/prompt error: %+v", r.Error)
+	}
+	// 3. Unused session left open until shutdown -> must prune on shutdown.
+	emptyShutdownSID := newSess(5)
+	// 4. Loaded historical session left open until shutdown -> must preserve.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "session/load", "params": map[string]any{"sessionId": "sess-real-shutdown", "cwd": "/repo"}})
+	if r := h.waitForID(t, "6"); r.Error != nil {
+		t.Fatalf("session/load error: %+v", r.Error)
+	}
+
+	// Close #1 and #2.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 7, "method": "session/close", "params": map[string]any{"sessionId": emptyCloseSID}})
+	if r := h.waitForID(t, "7"); r.Error != nil {
+		t.Fatalf("session/close empty failed: %+v", r.Error)
+	}
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 8, "method": "session/close", "params": map[string]any{"sessionId": realCloseSID}})
+	if r := h.waitForID(t, "8"); r.Error != nil {
+		t.Fatalf("session/close real failed: %+v", r.Error)
+	}
+
+	deleted := cat.getDeletedCalls()
+	if len(deleted) != 1 || deleted[0] != (deleteCall{profileName: "work", sessionID: "backend-sess-1"}) {
+		t.Fatalf("expected only empty closed session backend-sess-1 deleted before shutdown, got %+v", deleted)
+	}
+
+	// Shut down proxy and verify shutdown prunes backend-sess-3 but not loaded/real sessions.
+	h.stop()
+
+	deleted = cat.getDeletedCalls()
+	if len(deleted) != 2 {
+		t.Fatalf("expected 2 total deleted empty sessions after shutdown (%s, %s), got %+v", emptyCloseSID, emptyShutdownSID, deleted)
+	}
+	seen := map[string]bool{}
+	for _, call := range deleted {
+		seen[call.profileName+":"+call.sessionID] = true
+	}
+	if !seen["work:backend-sess-1"] || !seen["work:backend-sess-3"] {
+		t.Errorf("unexpected deleted set: %+v", deleted)
+	}
+	if seen["work:backend-sess-2"] || seen["work:sess-real-shutdown"] {
+		t.Errorf("real session was erroneously pruned: %+v", deleted)
+	}
+}
+
+func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
+	t.Setenv("AGYS_DIR", filepath.Join(t.TempDir(), ".agys"))
+
+	profDir, err := profile.GetProfileDir("work")
+	if err != nil {
+		t.Fatalf("GetProfileDir failed: %v", err)
+	}
+
+	const draftID = "draft-0001"
+	const realID = "real-0002"
+	for _, root := range []string{
+		filepath.Join(profDir, ".gemini", "antigravity-cli"),
+		filepath.Join(profDir, ".gemini", "antigravity"),
+	} {
+		convDir := filepath.Join(root, "conversations")
+		if err := os.MkdirAll(convDir, 0755); err != nil {
+			t.Fatalf("mkdir conversations: %v", err)
+		}
+		for _, suffix := range []string{".db", ".db-wal", ".db-shm"} {
+			if err := os.WriteFile(filepath.Join(convDir, draftID+suffix), []byte("empty"), 0644); err != nil {
+				t.Fatalf("write draft %s: %v", suffix, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(convDir, realID+".db"), []byte("keep"), 0644); err != nil {
+			t.Fatalf("write real db: %v", err)
+		}
+		draftBrain := filepath.Join(root, "brain", draftID, "logs")
+		realBrain := filepath.Join(root, "brain", realID, "logs")
+		if err := os.MkdirAll(draftBrain, 0755); err != nil {
+			t.Fatalf("mkdir draft brain: %v", err)
+		}
+		if err := os.MkdirAll(realBrain, 0755); err != nil {
+			t.Fatalf("mkdir real brain: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(draftBrain, "note.txt"), []byte("trash"), 0644); err != nil {
+			t.Fatalf("write draft note: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(realBrain, "note.txt"), []byte("keep"), 0644); err != nil {
+			t.Fatalf("write real note: %v", err)
+		}
+	}
+
+	if err := profile.SaveSessionCache(profile.SessionCache{
+		"work:" + draftID: {Profile: "work", ConvID: draftID, UserPrompt: "(No prompt summary)"},
+		"work:" + realID:  {Profile: "work", ConvID: realID, UserPrompt: "Keep this thread"},
+	}); err != nil {
+		t.Fatalf("SaveSessionCache: %v", err)
+	}
+
+	var cat DefaultProfileCatalog
+	if err := cat.DeleteEmptySession("work", draftID); err != nil {
+		t.Fatalf("DeleteEmptySession failed: %v", err)
+	}
+
+	for _, root := range []string{
+		filepath.Join(profDir, ".gemini", "antigravity-cli"),
+		filepath.Join(profDir, ".gemini", "antigravity"),
+	} {
+		for _, suffix := range []string{".db", ".db-wal", ".db-shm"} {
+			if _, err := os.Stat(filepath.Join(root, "conversations", draftID+suffix)); !os.IsNotExist(err) {
+				t.Errorf("expected draft %s deleted under %s", suffix, root)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(root, "brain", draftID)); !os.IsNotExist(err) {
+			t.Errorf("expected draft brain deleted under %s", root)
+		}
+		if _, err := os.Stat(filepath.Join(root, "conversations", realID+".db")); err != nil {
+			t.Errorf("expected real db kept under %s: %v", root, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "brain", realID, "logs", "note.txt")); err != nil {
+			t.Errorf("expected real brain kept under %s: %v", root, err)
+		}
+	}
+
+	cache, err := profile.LoadSessionCache()
+	if err != nil {
+		t.Fatalf("LoadSessionCache: %v", err)
+	}
+	if _, exists := cache["work:"+draftID]; exists {
+		t.Errorf("expected draft cache entry deleted")
+	}
+	if _, exists := cache["work:"+realID]; !exists {
+		t.Errorf("expected real cache entry preserved")
+	}
+
+	for _, bad := range []struct{ prof, sid string }{
+		{"", draftID},
+		{"../bad", draftID},
+		{"work", ""},
+		{"work", "../escape"},
+		{"work", "a/b"},
+	} {
+		if err := cat.DeleteEmptySession(bad.prof, bad.sid); err == nil {
+			t.Errorf("expected validation error for (%q, %q)", bad.prof, bad.sid)
+		}
 	}
 }

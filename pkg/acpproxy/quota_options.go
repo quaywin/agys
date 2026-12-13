@@ -3,6 +3,7 @@ package acpproxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -17,8 +18,11 @@ import (
 const (
 	// ProfileConfigOptionID is the ACP configOptions ID for switching agys profiles.
 	ProfileConfigOptionID = "agys_profile"
-	// ProfileConfigCategory uses the ACP custom category prefix `_` so clients render it cleanly alongside standard controls.
-	ProfileConfigCategory = "_profile"
+	// ProfileConfigCategory uses the built-in "thought_level" slot so Zed renders the active
+	// profile name + quota directly on an inline composer button instead of hiding it under an icon.
+	ProfileConfigCategory = "thought_level"
+	// demotedThoughtLevelCategory moves the backend's Thinking Level option into the custom config icon menu.
+	demotedThoughtLevelCategory = "_thought_level"
 	// ProfileConfigName is the display label of the profile selector.
 	ProfileConfigName = "Profile"
 )
@@ -70,6 +74,7 @@ type ProfileCatalog interface {
 	FindProfileForSession(sessionID string) string
 	MigrateConversation(convID, srcProfile, destProfile string) error
 	ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error)
+	DeleteEmptySession(profileName, sessionID string) error
 }
 
 // DefaultProfileCatalog implements ProfileCatalog using pkg/profile.
@@ -216,6 +221,59 @@ func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
 // MigrateConversation moves a conversation's brain, DB, annotations, summaries, and history between profiles.
 func (DefaultProfileCatalog) MigrateConversation(convID, srcProfile, destProfile string) error {
 	return profile.MigrateConversation(convID, srcProfile, destProfile)
+}
+
+var errSessionCacheNoChange = errors.New("session cache entry not present")
+
+// DeleteEmptySession removes an unused draft conversation's SQLite files, brain directory,
+// and cached summary entry for profileName/sessionID without touching real conversations.
+func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) error {
+	profileName = strings.TrimSpace(profileName)
+	sessionID = strings.TrimSpace(sessionID)
+	if err := profile.ValidateName(profileName); err != nil {
+		return err
+	}
+	if sessionID == "" || sessionID == "." || sessionID == ".." ||
+		filepath.Base(sessionID) != sessionID || strings.ContainsAny(sessionID, `/\`) {
+		return fmt.Errorf("invalid session ID %q", sessionID)
+	}
+
+	profileDir, err := profile.GetProfileDir(profileName)
+	if err != nil {
+		return err
+	}
+
+	var firstErr error
+	roots := []string{
+		filepath.Join(".gemini", "antigravity-cli"),
+		filepath.Join(".gemini", "antigravity"),
+	}
+	for _, root := range roots {
+		base := filepath.Join(profileDir, root)
+		for _, suffix := range []string{".db", ".db-wal", ".db-shm"} {
+			dbPath := filepath.Join(base, "conversations", sessionID+suffix)
+			if err := os.Remove(dbPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
+		}
+		brainPath := filepath.Join(base, "brain", sessionID)
+		if err := os.RemoveAll(brainPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+
+	cacheKey := profileName + ":" + sessionID
+	if err := profile.UpdateSessionCache(func(diskCache profile.SessionCache) error {
+		if _, ok := diskCache[cacheKey]; !ok {
+			return errSessionCacheNoChange
+		}
+		delete(diskCache, cacheKey)
+		return nil
+	}); err != nil && !errors.Is(err, errSessionCacheNoChange) && firstErr == nil {
+		firstErr = err
+	}
+
+	return firstErr
 }
 
 // ListAllSessions scans all enabled profiles on disk and returns ACP session/list items matching cwd.
@@ -524,20 +582,31 @@ func markModelOptionSwitching(rawConfigOptions json.RawMessage) json.RawMessage 
 	return out
 }
 
-// injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array.
+// injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array,
+// demoting any backend thought_level option to `_thought_level` so Profile owns the visible slot.
 func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
 	var items []json.RawMessage
 	if len(rawConfigOptions) > 0 && string(rawConfigOptions) != "null" {
 		_ = json.Unmarshal(rawConfigOptions, &items)
 	}
 
+	demotedCatJSON, _ := json.Marshal(demotedThoughtLevelCategory)
 	filtered := make([]json.RawMessage, 0, len(items)+1)
 	for _, item := range items {
-		var probe struct {
-			ID string `json:"id"`
-		}
-		if json.Unmarshal(item, &probe) == nil && probe.ID == ProfileConfigOptionID {
-			continue
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(item, &obj) == nil && obj != nil {
+			id := decodeStringField(obj["id"])
+			cat := decodeStringField(obj["category"])
+			if id == ProfileConfigOptionID {
+				continue
+			}
+			if id == "thought_level" || cat == ProfileConfigCategory {
+				obj["category"] = demotedCatJSON
+				if reencoded, mErr := json.Marshal(obj); mErr == nil {
+					filtered = append(filtered, reencoded)
+					continue
+				}
+			}
 		}
 		filtered = append(filtered, item)
 	}
@@ -569,10 +638,13 @@ func extractModelAndSettings(rawConfigOptions json.RawMessage) (model, thoughtLe
 		return "", "", ""
 	}
 	for _, opt := range opts {
+		if opt.ID == ProfileConfigOptionID {
+			continue
+		}
 		switch {
 		case opt.ID == "model" || opt.Category == "model":
 			model = opt.CurrentValue
-		case opt.ID == "thought_level" || opt.Category == "thought_level":
+		case opt.ID == "thought_level" || opt.Category == "thought_level" || opt.Category == demotedThoughtLevelCategory:
 			thoughtLevel = opt.CurrentValue
 		case opt.ID == "mode" || opt.Category == "mode":
 			mode = opt.CurrentValue

@@ -239,8 +239,45 @@ readLoop:
 	waitWithTimeout(&wg, 2*time.Second)
 	waitWithTimeout(&p.bgWg, 500*time.Millisecond)
 	p.closeAllBackends()
+	p.cleanupEmptySessions()
 
 	return runErr
+}
+
+type emptySessionTarget struct {
+	profileName string
+	sessionID   string
+}
+
+func (p *Proxy) cleanupEmptySessions() {
+	if p.cfg.Catalog == nil {
+		return
+	}
+	var targets []emptySessionTarget
+	p.mu.Lock()
+	for _, sess := range p.sessions {
+		if sess == nil || sess.hasHistory {
+			continue
+		}
+		prof := sess.diskProfile
+		sid := sess.diskSessionID
+		if prof == "" {
+			prof = sess.profileName
+		}
+		if sid == "" {
+			sid = sess.backendSessionID
+		}
+		if prof != "" && sid != "" {
+			targets = append(targets, emptySessionTarget{profileName: prof, sessionID: sid})
+		}
+	}
+	p.mu.Unlock()
+
+	for _, t := range targets {
+		if err := p.cfg.Catalog.DeleteEmptySession(t.profileName, t.sessionID); err != nil {
+			p.logf("failed to prune empty session %s/%s: %v", t.profileName, t.sessionID, err)
+		}
+	}
 }
 
 func waitWithTimeout(wg *sync.WaitGroup, timeout time.Duration) {
@@ -728,6 +765,19 @@ func (p *Proxy) lookupSessionOwner(sessionID string) string {
 	return owner
 }
 
+func isEmptyOrNoisySessionTitle(rawTitle string) bool {
+	t := strings.TrimSpace(rawTitle)
+	if t == "" || profile.IsInternalAutomatedSession(t) {
+		return true
+	}
+	switch strings.ToLower(t) {
+	case "(no prompt summary)", "untitled", "new session", "new thread", "new chat":
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 	var req struct {
 		Cwd string `json:"cwd"`
@@ -806,7 +856,7 @@ func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 				continue
 			}
 			if existing, ok := mergedMap[item.SessionID]; ok {
-				if item.Title != "" {
+				if item.Title != "" && (!isEmptyOrNoisySessionTitle(item.Title) || isEmptyOrNoisySessionTitle(existing.Title)) {
 					existing.Title = item.Title
 				}
 				if item.UpdatedAt != "" {
@@ -827,13 +877,30 @@ func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 
 	merged := make([]SessionListItem, 0, len(mergedMap))
 	p.mu.Lock()
+	activeEmptyIDs := make(map[string]bool)
+	for _, sess := range p.sessions {
+		if sess == nil || sess.hasHistory {
+			continue
+		}
+		if sess.proxySessionID != "" {
+			activeEmptyIDs[sess.proxySessionID] = true
+		}
+		if sess.backendSessionID != "" {
+			activeEmptyIDs[sess.backendSessionID] = true
+		}
+		if sess.diskSessionID != "" {
+			activeEmptyIDs[sess.diskSessionID] = true
+		}
+	}
 	for _, item := range mergedMap {
 		if item.Profile != "" {
 			p.sessionOwners[item.SessionID] = item.Profile
+		}
+		if isEmptyOrNoisySessionTitle(item.Title) || activeEmptyIDs[item.SessionID] {
+			continue
+		}
+		if item.Profile != "" {
 			title := strings.TrimSpace(item.Title)
-			if title == "" {
-				title = "Untitled"
-			}
 			prefix := fmt.Sprintf("[%s] ", item.Profile)
 			if !strings.HasPrefix(title, prefix) {
 				item.Title = prefix + title
@@ -2005,6 +2072,9 @@ func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
 	}
 	profileName := sess.profileName
 	backendSID := sess.backendSessionID
+	diskProfile := sess.diskProfile
+	diskSID := sess.diskSessionID
+	hasHistory := sess.hasHistory
 	var backend Backend
 	if backendSID != "" {
 		if entry, exists := p.backends[profileName]; exists {
@@ -2029,6 +2099,22 @@ func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
 		select {
 		case <-ps.done:
 		case <-time.After(oldSessionCloseWait):
+		}
+	}
+
+	if !hasHistory && p.cfg.Catalog != nil {
+		delProfile := diskProfile
+		delSID := diskSID
+		if delProfile == "" {
+			delProfile = profileName
+		}
+		if delSID == "" {
+			delSID = backendSID
+		}
+		if delProfile != "" && delSID != "" {
+			if err := p.cfg.Catalog.DeleteEmptySession(delProfile, delSID); err != nil {
+				p.logf("failed to prune empty session %s/%s on close: %v", delProfile, delSID, err)
+			}
 		}
 	}
 
