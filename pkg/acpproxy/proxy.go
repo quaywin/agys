@@ -54,11 +54,12 @@ type serverReqRoute struct {
 }
 
 type pendingSwitch struct {
-	gen    uint64
-	target string
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	gen             uint64
+	target          string
+	cancel          context.CancelFunc
+	done            chan struct{}
+	err             error
+	migratedProfile string
 }
 
 type sessionState struct {
@@ -249,6 +250,15 @@ type emptySessionTarget struct {
 	sessionID   string
 }
 
+func (p *Proxy) pruneEmptySession(profileName, sessionID, reason string) {
+	if p.cfg.Catalog == nil || profileName == "" || sessionID == "" {
+		return
+	}
+	if err := p.cfg.Catalog.DeleteEmptySession(profileName, sessionID); err != nil {
+		p.logf("failed to prune empty session %s/%s (%s): %v", profileName, sessionID, reason, err)
+	}
+}
+
 func (p *Proxy) cleanupEmptySessions() {
 	if p.cfg.Catalog == nil {
 		return
@@ -274,9 +284,7 @@ func (p *Proxy) cleanupEmptySessions() {
 	p.mu.Unlock()
 
 	for _, t := range targets {
-		if err := p.cfg.Catalog.DeleteEmptySession(t.profileName, t.sessionID); err != nil {
-			p.logf("failed to prune empty session %s/%s: %v", t.profileName, t.sessionID, err)
-		}
+		p.pruneEmptySession(t.profileName, t.sessionID, "shutdown")
 	}
 }
 
@@ -1556,7 +1564,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		p.releaseBackend(curProfile)
 		oldReleased = true
 
-		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(ctx, proxySID, newBackend, targetProfile, curProfile, curBackendSID, newParamsCopy)
+		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, targetProfile, curProfile, curBackendSID, newParamsCopy)
 	}
 
 	if !usedResume {
@@ -1660,6 +1668,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 func (p *Proxy) tryMigrateAndResume(
 	ctx context.Context,
 	proxySID string,
+	ps *pendingSwitch,
 	newBackend Backend,
 	targetProfile, srcProfile, srcSID string,
 	newParamsCopy map[string]json.RawMessage,
@@ -1676,6 +1685,9 @@ func (p *Proxy) tryMigrateAndResume(
 		if cur, ok := p.sessions[proxySID]; ok {
 			cur.diskProfile = targetProfile
 			cur.diskSessionID = srcSID
+		}
+		if ps != nil {
+			ps.migratedProfile = targetProfile
 		}
 		p.sessionOwners[srcSID] = targetProfile
 		p.mu.Unlock()
@@ -1772,7 +1784,7 @@ func (p *Proxy) runLazySwitch(
 	var usedResume bool
 
 	if canonicalSID != "" && srcDiskProfile != "" {
-		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(swCtx, proxySID, newBackend, targetProfile, srcDiskProfile, canonicalSID, newParamsCopy)
+		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(swCtx, proxySID, ps, newBackend, targetProfile, srcDiskProfile, canonicalSID, newParamsCopy)
 		if swCtx.Err() != nil {
 			if usedResume {
 				resumedSID := canonicalSID
@@ -1782,6 +1794,9 @@ func (p *Proxy) runLazySwitch(
 					}
 				}
 				p.closeAndReleaseBackendSession(newBackend, targetProfile, resumedSID)
+				if resumedSID != "" && resumedSID != canonicalSID {
+					p.pruneEmptySession(targetProfile, resumedSID, "abandoned lazy-switch resume")
+				}
 			} else {
 				p.releaseBackend(targetProfile)
 			}
@@ -1826,6 +1841,9 @@ func (p *Proxy) runLazySwitch(
 	if !ok || cur.switchGen != ps.gen || swCtx.Err() != nil {
 		p.mu.Unlock()
 		p.closeAndReleaseBackendSession(newBackend, targetProfile, newBackendSID)
+		if !usedResume || (newBackendSID != "" && newBackendSID != canonicalSID) {
+			p.pruneEmptySession(targetProfile, newBackendSID, "abandoned lazy-switch")
+		}
 		return
 	}
 	p.backendToProxy[backendSessionKey{profileName: targetProfile, backendSessionID: newBackendSID}] = proxySID
@@ -1848,9 +1866,14 @@ func (p *Proxy) runLazySwitch(
 		delete(p.backendToProxy, backendSessionKey{profileName: targetProfile, backendSessionID: newBackendSID})
 		p.mu.Unlock()
 		p.closeAndReleaseBackendSession(newBackend, targetProfile, newBackendSID)
+		if !usedResume || (newBackendSID != "" && newBackendSID != canonicalSID) {
+			p.pruneEmptySession(targetProfile, newBackendSID, "abandoned lazy-switch")
+		}
 		return
 	}
 
+	prevDiskProfile := cur.diskProfile
+	prevDiskSID := cur.diskSessionID
 	cur.backendSessionID = newBackendSID
 	cur.diskProfile = targetProfile
 	cur.diskSessionID = newBackendSID
@@ -1870,6 +1893,10 @@ func (p *Proxy) runLazySwitch(
 	sel := cur.selection
 	effectiveModel := cur.activeModel
 	p.mu.Unlock()
+
+	if !usedResume && prevDiskProfile != "" && prevDiskSID != "" && (prevDiskProfile != targetProfile || prevDiskSID != newBackendSID) {
+		p.pruneEmptySession(prevDiskProfile, prevDiskSID, "superseded empty fallback")
+	}
 
 	profOpt := p.buildProfileOptionFast(sel, targetProfile, effectiveModel)
 	merged := injectProfileOption(newBackendCfgOpts, profOpt)
@@ -2102,7 +2129,16 @@ func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
 		}
 	}
 
-	if !hasHistory && p.cfg.Catalog != nil {
+	if ps != nil {
+		p.mu.Lock()
+		migratedProf := ps.migratedProfile
+		p.mu.Unlock()
+		if migratedProf != "" {
+			diskProfile = migratedProf
+		}
+	}
+
+	if !hasHistory {
 		delProfile := diskProfile
 		delSID := diskSID
 		if delProfile == "" {
@@ -2111,11 +2147,7 @@ func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
 		if delSID == "" {
 			delSID = backendSID
 		}
-		if delProfile != "" && delSID != "" {
-			if err := p.cfg.Catalog.DeleteEmptySession(delProfile, delSID); err != nil {
-				p.logf("failed to prune empty session %s/%s on close: %v", delProfile, delSID, err)
-			}
-		}
+		p.pruneEmptySession(delProfile, delSID, "close")
 	}
 
 	if canonicalIDKey(msg.ID) == "" {

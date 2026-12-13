@@ -2478,6 +2478,21 @@ func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(realBrain, "note.txt"), []byte("keep"), 0644); err != nil {
 			t.Fatalf("write real note: %v", err)
 		}
+		for _, sub := range []struct{ dir, ext string }{
+			{"annotations", ".pbtxt"},
+			{"presence", ".lock"},
+		} {
+			subDir := filepath.Join(root, sub.dir)
+			if err := os.MkdirAll(subDir, 0755); err != nil {
+				t.Fatalf("mkdir %s: %v", sub.dir, err)
+			}
+			if err := os.WriteFile(filepath.Join(subDir, draftID+sub.ext), []byte("trash"), 0644); err != nil {
+				t.Fatalf("write draft %s: %v", sub.dir, err)
+			}
+			if err := os.WriteFile(filepath.Join(subDir, realID+sub.ext), []byte("keep"), 0644); err != nil {
+				t.Fatalf("write real %s: %v", sub.dir, err)
+			}
+		}
 	}
 
 	if err := profile.SaveSessionCache(profile.SessionCache{
@@ -2504,6 +2519,17 @@ func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, "brain", draftID)); !os.IsNotExist(err) {
 			t.Errorf("expected draft brain deleted under %s", root)
 		}
+		for _, sub := range []struct{ dir, ext string }{
+			{"annotations", ".pbtxt"},
+			{"presence", ".lock"},
+		} {
+			if _, err := os.Stat(filepath.Join(root, sub.dir, draftID+sub.ext)); !os.IsNotExist(err) {
+				t.Errorf("expected draft %s/%s deleted under %s", sub.dir, draftID+sub.ext, root)
+			}
+			if _, err := os.Stat(filepath.Join(root, sub.dir, realID+sub.ext)); err != nil {
+				t.Errorf("expected real %s/%s kept under %s: %v", sub.dir, realID+sub.ext, root, err)
+			}
+		}
 		if _, err := os.Stat(filepath.Join(root, "conversations", realID+".db")); err != nil {
 			t.Errorf("expected real db kept under %s: %v", root, err)
 		}
@@ -2529,9 +2555,249 @@ func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
 		{"work", ""},
 		{"work", "../escape"},
 		{"work", "a/b"},
+		{"work", "bad\x00id"},
 	} {
 		if err := cat.DeleteEmptySession(bad.prof, bad.sid); err == nil {
 			t.Errorf("expected validation error for (%q, %q)", bad.prof, bad.sid)
 		}
 	}
+}
+
+func TestProxy_LazySwitchFallbackAndSupersedePruneOrphanedEmptyDrafts(t *testing.T) {
+	t.Run("FallbackPrunesPreFallbackDraft", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+		}
+		var newSeq atomic.Int32
+		h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			switch method {
+			case "session/new":
+				id := fmt.Sprintf("backend-sess-%d", newSeq.Add(1))
+				raw, _ := json.Marshal(map[string]any{"sessionId": id, "configOptions": []ConfigOption{}})
+				return raw, nil, nil
+			case "session/resume":
+				return nil, &RPCError{Code: -32000, Message: "resume unsupported for empty draft"}, nil
+			default:
+				return b.defaultHandle(method, params)
+			}
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "session/set_config_option",
+			"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+		})
+		h.waitForID(t, "3")
+
+		// Wait for lazy switch completion notification (non-switching personal).
+		h.waitFor(t, "lazy switch fallback completion", func(msg *RPCMessage) bool {
+			if msg.Method != "session/update" {
+				return false
+			}
+			var p struct {
+				Update struct {
+					SessionUpdate string          `json:"sessionUpdate"`
+					ConfigOptions json.RawMessage `json:"configOptions"`
+				} `json:"update"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil || p.Update.SessionUpdate != "config_option_update" {
+				return false
+			}
+			opt := findConfigOption(t, p.Update.ConfigOptions, ProfileConfigOptionID)
+			return opt.CurrentValue == "personal" && !strings.Contains(opt.Name, "⏳")
+		})
+
+		deleted := cat.getDeletedCalls()
+		if len(deleted) != 1 || deleted[0] != (deleteCall{profileName: "personal", sessionID: "backend-sess-1"}) {
+			t.Fatalf("expected migrated pre-fallback draft personal/backend-sess-1 pruned, got %+v", deleted)
+		}
+	})
+
+	t.Run("SupersedePrunesAbandonedNewDraft", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "khoi", "david"},
+			autoTarget: "work",
+		}
+		khoiNewEntered := make(chan struct{})
+		releaseKhoiNew := make(chan struct{})
+		var khoiCloseDone atomic.Bool
+
+		h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			switch method {
+			case "session/new":
+				switch b.profileName {
+				case "work":
+					raw, _ := json.Marshal(map[string]any{"sessionId": "work-sess-1", "configOptions": []ConfigOption{}})
+					return raw, nil, nil
+				case "khoi":
+					close(khoiNewEntered)
+					<-releaseKhoiNew
+					raw, _ := json.Marshal(map[string]any{"sessionId": "khoi-abandoned-sess", "configOptions": []ConfigOption{}})
+					return raw, nil, nil
+				case "david":
+					raw, _ := json.Marshal(map[string]any{"sessionId": "david-winner-sess", "configOptions": []ConfigOption{}})
+					return raw, nil, nil
+				}
+			case "session/resume":
+				if b.profileName == "khoi" {
+					return nil, &RPCError{Code: -32000, Message: "resume disabled"}, nil
+				}
+				raw, _ := json.Marshal(map[string]any{"sessionId": extractSessionID(params), "configOptions": []ConfigOption{}})
+				return raw, nil, nil
+			case "session/close":
+				if b.profileName == "khoi" {
+					khoiCloseDone.Store(true)
+				}
+			}
+			return b.defaultHandle(method, params)
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		// First lazy switch -> khoi, wait until khoi session/new is in flight.
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "session/set_config_option",
+			"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "khoi"},
+		})
+		h.waitForID(t, "3")
+		<-khoiNewEntered
+
+		// Supersede with david BEFORE khoi finishes.
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      4,
+			"method":  "session/set_config_option",
+			"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "david"},
+		})
+		h.waitForID(t, "4")
+
+		// Release khoi's in-flight session/new so it completes after switchGen incremented.
+		close(releaseKhoiNew)
+
+		// Wait until david completes and khoi's abandoned draft has been pruned.
+		h.waitFor(t, "david switch completion", func(msg *RPCMessage) bool {
+			if msg.Method != "session/update" {
+				return false
+			}
+			var p struct {
+				Update struct {
+					SessionUpdate string          `json:"sessionUpdate"`
+					ConfigOptions json.RawMessage `json:"configOptions"`
+				} `json:"update"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil || p.Update.SessionUpdate != "config_option_update" {
+				return false
+			}
+			opt := findConfigOption(t, p.Update.ConfigOptions, ProfileConfigOptionID)
+			return opt.CurrentValue == "david" && !strings.Contains(opt.Name, "⏳")
+		})
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			deleted := cat.getDeletedCalls()
+			found := false
+			for _, d := range deleted {
+				if d == (deleteCall{profileName: "khoi", sessionID: "khoi-abandoned-sess"}) {
+					found = true
+				}
+				if d.profileName == "david" {
+					t.Fatalf("winning david session must not be deleted while active: %+v", deleted)
+				}
+			}
+			if found && khoiCloseDone.Load() {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		deleted := cat.getDeletedCalls()
+		var prunedKhoi bool
+		for _, d := range deleted {
+			if d == (deleteCall{profileName: "khoi", sessionID: "khoi-abandoned-sess"}) {
+				prunedKhoi = true
+			}
+		}
+		if !prunedKhoi {
+			t.Fatalf("expected superseded khoi/khoi-abandoned-sess pruned, got %+v", deleted)
+		}
+	})
+
+	t.Run("CloseDuringMigratedLazySwitchPrunesTargetProfile", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+		}
+		resumeEntered := make(chan struct{})
+		releaseResume := make(chan struct{})
+
+		h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			switch method {
+			case "session/new":
+				raw, _ := json.Marshal(map[string]any{"sessionId": "draft-1", "configOptions": []ConfigOption{}})
+				return raw, nil, nil
+			case "session/resume":
+				close(resumeEntered)
+				<-releaseResume
+				return nil, &RPCError{Code: -32000, Message: "cancelled"}, nil
+			default:
+				return b.defaultHandle(method, params)
+			}
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		h.send(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "session/set_config_option",
+			"params":  map[string]any{"sessionId": s2.SessionID, "configId": ProfileConfigOptionID, "value": "personal"},
+		})
+		h.waitForID(t, "3")
+		<-resumeEntered
+
+		// Unblock resume shortly after session/close sends cancel so <-ps.done finishes promptly.
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			close(releaseResume)
+		}()
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": s2.SessionID}})
+		if r4 := h.waitForID(t, "4"); r4.Error != nil {
+			t.Fatalf("session/close failed: %+v", r4.Error)
+		}
+
+		deleted := cat.getDeletedCalls()
+		if len(deleted) != 1 || deleted[0] != (deleteCall{profileName: "personal", sessionID: "draft-1"}) {
+			t.Fatalf("expected migrated draft pruned on personal/draft-1, got %+v", deleted)
+		}
+	})
 }

@@ -234,7 +234,7 @@ func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) e
 		return err
 	}
 	if sessionID == "" || sessionID == "." || sessionID == ".." ||
-		filepath.Base(sessionID) != sessionID || strings.ContainsAny(sessionID, `/\`) {
+		filepath.Base(sessionID) != sessionID || strings.ContainsAny(sessionID, "/\\\x00") {
 		return fmt.Errorf("invalid session ID %q", sessionID)
 	}
 
@@ -259,6 +259,14 @@ func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) e
 		brainPath := filepath.Join(base, "brain", sessionID)
 		if err := os.RemoveAll(brainPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = err
+		}
+		for _, metaPath := range []string{
+			filepath.Join(base, "annotations", sessionID+".pbtxt"),
+			filepath.Join(base, "presence", sessionID+".lock"),
+		} {
+			if err := os.Remove(metaPath); err != nil && !os.IsNotExist(err) && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 
