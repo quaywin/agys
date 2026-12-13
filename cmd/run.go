@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 	"github.com/spf13/cobra"
 )
 
@@ -195,51 +196,26 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		return resumeErr
 	}
 
-	var targetProfile string
-	if profile.IsAuto(profileName) {
-		best, err := profile.SelectBestProfileDetailed(cmd.Context())
-		if err != nil {
-			return fmt.Errorf("auto profile selection failed: %w", err)
-		}
-		targetProfile = best.ProfileName
-		scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-		if best.Score < 0 {
-			scoreStr = "N/A"
-		}
-		var weeklyStr string
-		if best.WeeklyScore >= 0 {
-			weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-		}
-		fmt.Fprintf(os.Stderr, "[agys] Auto-selected profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
-	} else {
-		if profile.IsDisabled(profileName) {
-			return profile.DisabledProfileError(profileName)
-		}
-		targetProfile = profileName
-	}
-
-	_ = os.Setenv("AGYS_PROFILE", targetProfile)
-
-	profileDir, err := profile.GetProfileDir(targetProfile)
+	targetProfile, err := resolveTargetProfile(cmd.Context(), profileName, resolveProfileOpts{
+		autoLabel: "profile",
+	})
 	if err != nil {
 		return err
 	}
 
-	// Synchronize tokens across all candidate locations and ensure onboarding state
-	_ = profile.SyncAllTokenLocations(profileDir)
-	_ = profile.EnsureOnboardingCompleted(profileDir)
+	_ = os.Setenv("AGYS_PROFILE", targetProfile)
 
-	var expectedRefreshToken string
-	if initTok, readErr := profile.ReadToken(targetProfile); readErr == nil && initTok != nil {
-		expectedRefreshToken = initTok.Token.RefreshToken
+	profileDir, expectedRefreshToken, err := prepareProfileLaunch(targetProfile, launchPrepOpts{
+		syncTokens:        true,
+		ensureOnboarding:  true,
+		syncTrust:         true,
+		mergeSharedMcp:    true,
+		armKeepAlive:      true,
+		readExpectedToken: true,
+	})
+	if err != nil {
+		return err
 	}
-
-	// Keep the OAuth token refreshed in the background so future launches reuse the
-	// existing authorization instead of re-authorizing inside agy at startup.
-	profile.ArmTokenKeepAlive(targetProfile)
-
-	// Merge trusted workspaces across all profiles prior to execution
-	_ = profile.SyncTrustedWorkspaces()
 
 	// Keep copy of original user args before model/effort injection for flag preservation and session detection
 	originalUserArgs := append([]string(nil), agyArgs...)
@@ -297,20 +273,20 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 	profile.SyncKeychainTokenToDisk(profileDir, expectedRefreshToken)
 
 	// Capture latest conversation info after execution
-	idAfter, _, _ := profile.GetLatestConversationFileInfo(targetProfile)
+	idAfter, _, _ := session.GetLatestConversationFileInfo(targetProfile)
 
 	isInteractive := isInteractiveSession(originalUserArgs)
 
 	if idAfter != "" && isInteractive {
 		// Save to cache for O(1) next-time startup
-		_ = profile.SaveLastConversation(idAfter)
+		_ = session.SaveLastConversation(idAfter)
 
 		// Filter out conversation-triggering arguments from original args to preserve other flags
 		preservedFlags := filterPreservedSessionFlags(originalUserArgs)
 
 		var extraFlags string
 		if len(preservedFlags) > 0 {
-			_ = profile.SaveSessionFlags(idAfter, preservedFlags)
+			_ = session.SaveSessionFlags(idAfter, preservedFlags)
 			var quotedFlags []string
 			for _, f := range preservedFlags {
 				quotedFlags = append(quotedFlags, shellQuote(f))
@@ -585,7 +561,7 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 	if isResume {
 		if explicitConvID != "" {
 			detectedConvID = explicitConvID
-			detectedProfile, detectErr = profile.FindProfileByConversation(detectedConvID)
+			detectedProfile, detectErr = session.FindProfileByConversation(detectedConvID)
 		} else {
 			targetDir := ""
 			if len(workingDir) > 0 && workingDir[0] != "" {
@@ -593,7 +569,7 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 			} else {
 				targetDir, _ = os.Getwd()
 			}
-			detectedProfile, detectedConvID, detectErr = profile.FindProfileAndConvByLatestConversationInWorkspace(targetDir)
+			detectedProfile, detectedConvID, detectErr = session.FindProfileAndConvByLatestConversationInWorkspace(targetDir)
 		}
 	}
 
@@ -617,7 +593,7 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 		// Explicit profile specified, different from detected owner:
 		// Migrate the conversation brain to the specified profile so the user can continue with the new profile.
 		fmt.Fprintf(os.Stderr, "[agys] Resuming conversation %s on specified profile %q (migrating brain from %q)...\n", detectedConvID, profileName, detectedProfile)
-		if err := profile.MigrateConversation(detectedConvID, detectedProfile, profileName); err != nil {
+		if err := session.MigrateConversation(detectedConvID, detectedProfile, profileName); err != nil {
 			return profileName, agyArgs, fmt.Errorf("failed to migrate conversation %s from %s to %s: %w", detectedConvID, detectedProfile, profileName, err)
 		}
 	}

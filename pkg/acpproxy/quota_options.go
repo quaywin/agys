@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 )
 
 const (
@@ -27,8 +28,8 @@ const (
 	ProfileConfigName = "Profile"
 
 	// AutoApproveConfigOptionID controls whether session/request_permission prompts are auto-approved.
-	AutoApproveConfigOptionID   = "agys_auto_approve"
-	AutoApproveConfigCategory   = "_agys_auto_approve"
+	AutoApproveConfigOptionID = "agys_auto_approve"
+	AutoApproveConfigCategory = "_agys_auto_approve"
 	// QuotaFallbackConfigOptionID controls automatic cross-profile migration on quota/rate-limit errors.
 	QuotaFallbackConfigOptionID = "agys_quota_fallback"
 	QuotaFallbackConfigCategory = "_agys_quota_fallback"
@@ -60,6 +61,7 @@ type QuotaSnapshot struct {
 	CompactResetWeekly string
 	Tier               string
 	Email              string
+	UpdatedAt          time.Time
 }
 
 // SessionListItem represents an ACP session/list entry with owning agys profile metadata.
@@ -84,7 +86,13 @@ type ProfileCatalog interface {
 	DeleteEmptySession(profileName, sessionID string) error
 }
 
-// DefaultProfileCatalog implements ProfileCatalog using pkg/profile.
+// FreshQuotaCatalog is an optional extension of ProfileCatalog that supports bypassing
+// local short-TTL quota caches (e.g. for the active profile right after a prompt turn).
+type FreshQuotaCatalog interface {
+	RefreshQuotaFresh(ctx context.Context, profileName, modelName string) *QuotaSnapshot
+}
+
+// DefaultProfileCatalog implements ProfileCatalog and FreshQuotaCatalog using pkg/profile.
 type DefaultProfileCatalog struct{}
 
 // ListEnabledProfiles returns enabled profiles sorted by priority descending, then alphabetically.
@@ -118,16 +126,13 @@ func (DefaultProfileCatalog) ResolveAutoProfile(ctx context.Context) (string, er
 	return best.ProfileName, nil
 }
 
-// GetFastQuota reads locally cached quota, tier, and email immediately without network I/O.
-func (DefaultProfileCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot {
-	if profileName == "" || profile.IsAuto(profileName) {
-		return nil
+func snapshotFromQuotaDetails(profileName string, details *profile.ModelQuotaDetails, updatedAt time.Time) *QuotaSnapshot {
+	snap := QuotaSnapshot{
+		Fraction5H:     -1,
+		FractionWeekly: -1,
+		UpdatedAt:      updatedAt,
 	}
-	var snap QuotaSnapshot
-	snap.Fraction5H = -1
-	snap.FractionWeekly = -1
-
-	if details, ok := profile.GetProfileFullQuotaDetailsFast(profileName, modelName); ok && details != nil {
+	if details != nil {
 		snap.Fraction5H = details.Fraction5H
 		snap.CompactReset5H = details.CompactReset5H
 		snap.FractionWeekly = details.FractionWeekly
@@ -142,35 +147,49 @@ func (DefaultProfileCatalog) GetFastQuota(profileName, modelName string) *QuotaS
 	return &snap
 }
 
-// RefreshQuota fetches live quota details for a profile and combines them with cached tier/email.
-func (DefaultProfileCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+// GetFastQuota reads locally cached quota, tier, and email immediately without network I/O.
+func (DefaultProfileCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot {
 	if profileName == "" || profile.IsAuto(profileName) {
 		return nil
 	}
-	snap := QuotaSnapshot{
-		Fraction5H:     -1,
-		FractionWeekly: -1,
+	details, updatedAt, ok := profile.GetProfileFullQuotaDetailsFastWithTime(profileName, modelName)
+	if !ok {
+		details = nil
+		updatedAt = time.Time{}
 	}
+	return snapshotFromQuotaDetails(profileName, details, updatedAt)
+}
 
-	if details, err := profile.GetProfileFullQuotaDetailsForModel(ctx, profileName, modelName); err == nil && details != nil {
-		snap.Fraction5H = details.Fraction5H
-		snap.CompactReset5H = details.CompactReset5H
-		snap.FractionWeekly = details.FractionWeekly
-		snap.CompactResetWeekly = details.CompactResetWeekly
-	} else if fast, ok := profile.GetProfileFullQuotaDetailsFast(profileName, modelName); ok && fast != nil {
-		snap.Fraction5H = fast.Fraction5H
-		snap.CompactReset5H = fast.CompactReset5H
-		snap.FractionWeekly = fast.FractionWeekly
-		snap.CompactResetWeekly = fast.CompactResetWeekly
+func refreshQuotaInternal(ctx context.Context, profileName, modelName string, bypassFreshCache bool) *QuotaSnapshot {
+	if profileName == "" || profile.IsAuto(profileName) {
+		return nil
 	}
+	var (
+		details *profile.ModelQuotaDetails
+		err     error
+	)
+	if bypassFreshCache {
+		details, err = profile.GetProfileFullQuotaDetailsForModelFresh(ctx, profileName, modelName)
+	} else {
+		details, err = profile.GetProfileFullQuotaDetailsForModel(ctx, profileName, modelName)
+	}
+	if err == nil && details != nil {
+		return snapshotFromQuotaDetails(profileName, details, time.Now())
+	}
+	if fast, updatedAt, ok := profile.GetProfileFullQuotaDetailsFastWithTime(profileName, modelName); ok && fast != nil {
+		return snapshotFromQuotaDetails(profileName, fast, updatedAt)
+	}
+	return snapshotFromQuotaDetails(profileName, nil, time.Time{})
+}
 
-	if tier, ok := profile.GetCachedTier(profileName, profile.TierCacheTTL); ok {
-		snap.Tier = tier
-	}
-	if email, err := profile.GetCachedEmail(profileName); err == nil {
-		snap.Email = email
-	}
-	return &snap
+// RefreshQuota fetches live quota details for a profile and combines them with cached tier/email.
+func (DefaultProfileCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	return refreshQuotaInternal(ctx, profileName, modelName, false)
+}
+
+// RefreshQuotaFresh bypasses the 45s disk cache to fetch live quota details for a profile.
+func (DefaultProfileCatalog) RefreshQuotaFresh(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	return refreshQuotaInternal(ctx, profileName, modelName, true)
 }
 
 // ExistsAndEnabled validates that profileName exists and is not disabled.
@@ -227,7 +246,7 @@ func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
 
 // MigrateConversation moves a conversation's brain, DB, annotations, summaries, and history between profiles.
 func (DefaultProfileCatalog) MigrateConversation(convID, srcProfile, destProfile string) error {
-	return profile.MigrateConversation(convID, srcProfile, destProfile)
+	return session.MigrateConversation(convID, srcProfile, destProfile)
 }
 
 var errSessionCacheNoChange = errors.New("session cache entry not present")
@@ -278,7 +297,7 @@ func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) e
 	}
 
 	cacheKey := profileName + ":" + sessionID
-	if err := profile.UpdateSessionCache(func(diskCache profile.SessionCache) error {
+	if err := session.UpdateSessionCache(func(diskCache session.SessionCache) error {
 		if _, ok := diskCache[cacheKey]; !ok {
 			return errSessionCacheNoChange
 		}
@@ -294,7 +313,7 @@ func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) e
 // ListAllSessions scans all enabled profiles on disk and returns ACP session/list items matching cwd.
 func (DefaultProfileCatalog) ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error) {
 	disabled, _ := profile.GetAllDisabled()
-	sessions, err := profile.ListSessions(ctx, profile.SessionFilter{
+	sessions, err := session.ListSessions(ctx, session.SessionFilter{
 		Project: cwd,
 		All:     cwd == "",
 		Limit:   limit,

@@ -512,7 +512,8 @@ func GetOrRefreshModels() *DiscoveredModels {
 	}
 }
 
-func containsModelCaseInsensitive(models []string, target string) bool {
+// ContainsModelCaseInsensitive reports whether models contains target ignoring ASCII case.
+func ContainsModelCaseInsensitive(models []string, target string) bool {
 	for _, m := range models {
 		if strings.EqualFold(m, target) {
 			return true
@@ -521,12 +522,20 @@ func containsModelCaseInsensitive(models []string, target string) bool {
 	return false
 }
 
+// ResetDiscoveredModelsCacheForTest clears the in-memory model cache for unit tests.
+func ResetDiscoveredModelsCacheForTest() {
+	modelCacheLock.Lock()
+	cachedModels = nil
+	cachedModelsPath = ""
+	modelCacheLock.Unlock()
+}
+
 // GetLatestGeminiModel returns the highest discovered Gemini Flash model,
 // falling back to discovered Hydrogen/Pro models if no Flash model is available in `agy`.
 func GetLatestGeminiModel() string {
 	dm := GetOrRefreshModels()
 	if dm != nil {
-		if dm.LatestFlash != "" && (len(dm.AllModels) == 0 || containsModelCaseInsensitive(dm.AllModels, dm.LatestFlash)) {
+		if dm.LatestFlash != "" && (len(dm.AllModels) == 0 || ContainsModelCaseInsensitive(dm.AllModels, dm.LatestFlash)) {
 			return dm.LatestFlash
 		}
 		if dm.LatestHydrogen != "" {
@@ -657,7 +666,7 @@ func ModelSupportsEffort(model string) bool {
 		if len(dm.ModelEfforts[m]) > 0 {
 			return true
 		}
-		if dm.SchemaVersion >= ModelCacheSchemaVersion && len(dm.ModelEfforts) > 0 && containsModelCaseInsensitive(dm.AllModels, m) {
+		if dm.SchemaVersion >= ModelCacheSchemaVersion && len(dm.ModelEfforts) > 0 && ContainsModelCaseInsensitive(dm.AllModels, m) {
 			return false
 		}
 	}

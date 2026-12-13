@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 )
 
 func TestTruncatePrompt(t *testing.T) {
@@ -45,7 +45,7 @@ func TestTruncatePrompt(t *testing.T) {
 }
 
 func TestFormatSessionLine(t *testing.T) {
-	sess := profile.ConversationSession{
+	sess := session.ConversationSession{
 		Profile:     "davidnguyen",
 		ConvID:      "conv-12345",
 		ModTime:     time.Now(),
@@ -83,7 +83,7 @@ func TestGetTerminalWidth(t *testing.T) {
 }
 
 func TestFilterSessions(t *testing.T) {
-	sessions := []profile.ConversationSession{
+	sessions := []session.ConversationSession{
 		{Profile: "work", ProjectName: "agys", UserPrompt: "fix login bug", ConvID: "conv-111"},
 		{Profile: "personal", ProjectName: "website", UserPrompt: "add dark mode styling", ConvID: "conv-222"},
 		{Profile: "work", ProjectName: "backend", UserPrompt: "implement payment api", ConvID: "conv-333"},
@@ -119,7 +119,7 @@ func TestFilterSessions(t *testing.T) {
 }
 
 func TestGroupSessions(t *testing.T) {
-	sessions := []profile.ConversationSession{
+	sessions := []session.ConversationSession{
 		{ProjectName: "agys", ProjectPath: "/path/agys", UserPrompt: "task 1"},
 		{ProjectName: "website", ProjectPath: "/path/web", UserPrompt: "task 2"},
 		{ProjectName: "agys", ProjectPath: "/path/agys", UserPrompt: "task 3"},

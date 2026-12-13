@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 )
 
 type migrateCall struct {
@@ -29,15 +30,15 @@ type deleteCall struct {
 }
 
 type fakeCatalog struct {
-	mu           sync.Mutex
-	profiles     []string
-	autoTarget   string
-	fastQuotas   map[string]map[string]*QuotaSnapshot // model -> profile -> snap
-	freshQuotas  map[string]map[string]*QuotaSnapshot // model -> profile -> snap
-	sessionHome  map[string]string
-	diskSessions []SessionListItem
-	migrateCalls []migrateCall
-	deletedCalls []deleteCall
+	mu              sync.Mutex
+	profiles        []string
+	autoTarget      string
+	fastQuotas      map[string]map[string]*QuotaSnapshot // model -> profile -> snap
+	freshQuotas     map[string]map[string]*QuotaSnapshot // model -> profile -> snap
+	sessionHome     map[string]string
+	diskSessions    []SessionListItem
+	migrateCalls    []migrateCall
+	deletedCalls    []deleteCall
 	migrateErr      error
 	onMigrate       func(convID, src, dest string)
 	onRefresh       func(ctx context.Context, profileName, modelName string) *QuotaSnapshot
@@ -1868,7 +1869,6 @@ func TestProxy_SessionLoadStreamsHistoricalUpdatesBeforeResponse(t *testing.T) {
 	}
 }
 
-
 func setupTestAgyBinary(t *testing.T) {
 	t.Helper()
 	binDir := t.TempDir()
@@ -2103,7 +2103,6 @@ func TestProxy_LazySwitchCanonicalUUIDSurvivesReopen(t *testing.T) {
 	}
 }
 
-
 func TestProxy_BackgroundQuotaRefreshAppliesPartialResultsOnTimeout(t *testing.T) {
 	cat := &fakeCatalog{
 		profiles:   []string{"work", "personal"},
@@ -2157,7 +2156,6 @@ func (c *timeoutPersonalCatalog) RefreshQuota(ctx context.Context, profileName, 
 	return c.fakeCatalog.RefreshQuota(ctx, profileName, modelName)
 }
 
-
 func TestFormatCompactQuotaBadge_IncludesResetTimes(t *testing.T) {
 	cases := []struct {
 		name string
@@ -2199,7 +2197,6 @@ func TestFormatCompactQuotaBadge_IncludesResetTimes(t *testing.T) {
 		})
 	}
 }
-
 
 func TestInjectProfileOption_PromotesProfileAndDemotesThoughtLevel(t *testing.T) {
 	cat := &fakeCatalog{
@@ -2506,7 +2503,7 @@ func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
 		}
 	}
 
-	if err := profile.SaveSessionCache(profile.SessionCache{
+	if err := session.SaveSessionCache(session.SessionCache{
 		"work:" + draftID: {Profile: "work", ConvID: draftID, UserPrompt: "(No prompt summary)"},
 		"work:" + realID:  {Profile: "work", ConvID: realID, UserPrompt: "Keep this thread"},
 	}); err != nil {
@@ -2549,7 +2546,7 @@ func TestDefaultProfileCatalog_DeleteEmptySession(t *testing.T) {
 		}
 	}
 
-	cache, err := profile.LoadSessionCache()
+	cache, err := session.LoadSessionCache()
 	if err != nil {
 		t.Fatalf("LoadSessionCache: %v", err)
 	}
@@ -3663,5 +3660,268 @@ func TestProxy_AutoRecoversCrashedBackendOnNextPrompt(t *testing.T) {
 	h.backendsMu.Unlock()
 	if backendCount != 2 {
 		t.Errorf("expected 2 work backend instances (crashed + recovered), got %d", backendCount)
+	}
+}
+
+type freshCatalogWrapper struct {
+	*fakeCatalog
+	onRefreshFresh func(ctx context.Context, profileName, modelName string) *QuotaSnapshot
+	freshCnt       atomic.Int32
+}
+
+func (c *freshCatalogWrapper) RefreshQuotaFresh(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	c.freshCnt.Add(1)
+	if c.onRefreshFresh != nil {
+		return c.onRefreshFresh(ctx, profileName, modelName)
+	}
+	return c.fakeCatalog.RefreshQuota(ctx, profileName, modelName)
+}
+
+func TestProxy_PostPromptUsesFreshQuotaAndPicksUpExternalDiskUpdatesForOtherProfiles(t *testing.T) {
+	baseCat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.90, UpdatedAt: time.Now().Add(-time.Minute)},
+				"personal": {Fraction5H: 0.95, UpdatedAt: time.Now().Add(-time.Minute)},
+			},
+		},
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.85, UpdatedAt: time.Now()},
+				"personal": {Fraction5H: 0.95, UpdatedAt: time.Now()},
+			},
+		},
+	}
+
+	var freshCalls []string
+	var callsMu sync.Mutex
+	cat := &freshCatalogWrapper{
+		fakeCatalog: baseCat,
+		onRefreshFresh: func(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+			callsMu.Lock()
+			freshCalls = append(freshCalls, profileName)
+			callsMu.Unlock()
+			return &QuotaSnapshot{Fraction5H: 0.72, CompactReset5H: "3h", UpdatedAt: time.Now()}
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.waitFor(t, "initial quota refresh", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 85%")
+	})
+	h.proxy.bgWg.Wait()
+
+	// Simulate CLI/Herdr writing a newer disk quota cache for "personal" while within cooldown.
+	baseCat.mu.Lock()
+	baseCat.fastQuotas["gemini-4-neon"]["personal"] = &QuotaSnapshot{
+		Fraction5H:     0.88,
+		CompactReset5H: "4h",
+		UpdatedAt:      time.Now().Add(time.Second),
+	}
+	refreshBeforePrompt := baseCat.refreshCnt.Load()
+	baseCat.mu.Unlock()
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	if r3 := h.waitForID(t, "3"); r3.Error != nil {
+		t.Fatalf("prompt failed: %+v", r3.Error)
+	}
+
+	upd := h.waitFor(t, "post-prompt fresh active + external disk update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 72%(3h)")
+	})
+	h.proxy.bgWg.Wait()
+
+	if !strings.Contains(string(upd.Params), "personal · 88%(4h)") {
+		t.Errorf("expected personal quota updated from newer disk cache without network call, got: %s", string(upd.Params))
+	}
+	if got := baseCat.refreshCnt.Load(); got != refreshBeforePrompt {
+		t.Errorf("expected personal RefreshQuota not called during cooldown, before=%d after=%d", refreshBeforePrompt, got)
+	}
+	callsMu.Lock()
+	defer callsMu.Unlock()
+	if len(freshCalls) != 1 || freshCalls[0] != "work" {
+		t.Errorf("expected RefreshQuotaFresh called once for active profile 'work', got %v", freshCalls)
+	}
+}
+
+func TestProxy_QuotaRefreshBroadcastsToAllOpenSessionsAndShortRetriesOnError(t *testing.T) {
+	var workAttempt atomic.Int32
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.90, UpdatedAt: time.Now().Add(-time.Minute)},
+				"personal": {Fraction5H: 0.95, UpdatedAt: time.Now().Add(-time.Minute)},
+			},
+			"claude-sonnet-4-6": {
+				"work":     {Fraction5H: 0.50, UpdatedAt: time.Now().Add(-time.Minute)},
+				"personal": {Fraction5H: 0.90, UpdatedAt: time.Now().Add(-time.Minute)},
+			},
+		},
+		onRefresh: func(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+			if profileName == "work" {
+				if workAttempt.Add(1) == 1 {
+					// Simulate transient failure on first attempt
+					return &QuotaSnapshot{Fraction5H: -1, FractionWeekly: -1}
+				}
+				if modelName == "claude-sonnet-4-6" {
+					return &QuotaSnapshot{Fraction5H: 0.41, UpdatedAt: time.Now()}
+				}
+				return &QuotaSnapshot{Fraction5H: 0.77, UpdatedAt: time.Now()}
+			}
+			return &QuotaSnapshot{Fraction5H: 0.94, UpdatedAt: time.Now()}
+		},
+	}
+
+	var sessionSeq atomic.Int32
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/new" {
+			n := sessionSeq.Add(1)
+			model := "gemini-4-neon"
+			if n == 2 {
+				model = "claude-sonnet-4-6"
+			}
+			sid := fmt.Sprintf("sess-%d", n)
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: model},
+				},
+			})
+			return raw, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s1 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s1)
+
+	h.waitFor(t, "initial s1 update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), `"sessionId":"`+s1.SessionID+`"`) && strings.Contains(string(m.Params), "personal · 94%")
+	})
+	h.proxy.bgWg.Wait()
+
+	// Failed "work" attempt must use short retry cooldown (not full 45s lockout).
+	h.proxy.mu.Lock()
+	workLast := h.proxy.lastRefreshAt["work"]
+	h.proxy.mu.Unlock()
+	if age := time.Since(workLast); age < quotaRefreshCooldown-quotaErrorRetryCooldown-2*time.Second {
+		t.Errorf("expected failed profile to get short retry backdated timestamp, got age=%v", age)
+	}
+
+	// Simulate short retry window elapsed and unified disk cache updated for gemini-4-neon too,
+	// then open s2 on claude-sonnet-4-6. Its refresh must broadcast updates to both s2 and s1.
+	cat.mu.Lock()
+	cat.fastQuotas["gemini-4-neon"]["work"] = &QuotaSnapshot{Fraction5H: 0.77, UpdatedAt: time.Now().Add(time.Second)}
+	cat.mu.Unlock()
+	h.proxy.mu.Lock()
+	h.proxy.lastRefreshAt["work"] = time.Now().Add(-quotaRefreshCooldown - time.Second)
+	h.proxy.mu.Unlock()
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r3 := h.waitForID(t, "3")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r3.Result, &s2)
+
+	// Both s1 (gemini-4-neon: 77%) and s2 (claude-sonnet-4-6: 41%) must receive config_option_update.
+	var sawS1, sawS2 bool
+	deadline := time.After(3 * time.Second)
+	for !(sawS1 && sawS2) {
+		select {
+		case m, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("stream closed waiting for broadcast updates")
+			}
+			if m.Method == "session/update" {
+				ps := string(m.Params)
+				if strings.Contains(ps, `"sessionId":"`+s1.SessionID+`"`) && strings.Contains(ps, "work · 77%") {
+					sawS1 = true
+				}
+				if strings.Contains(ps, `"sessionId":"`+s2.SessionID+`"`) && strings.Contains(ps, "work · 41%") {
+					sawS2 = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for broadcast updates (sawS1=%v, sawS2=%v)", sawS1, sawS2)
+		}
+	}
+	h.proxy.bgWg.Wait()
+}
+
+func TestProxy_ModelChangeWithinCooldownUpdatesQuotaFromFastCache(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.85},
+				"personal": {Fraction5H: 0.90},
+			},
+			"claude-sonnet-4-6": {
+				"work":     {Fraction5H: 0.42},
+				"personal": {Fraction5H: 0.61},
+			},
+		},
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.85},
+				"personal": {Fraction5H: 0.90},
+			},
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.waitFor(t, "initial refresh", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 85%")
+	})
+	h.proxy.bgWg.Wait()
+
+	refreshBefore := cat.refreshCnt.Load()
+
+	// Switch session model to claude-sonnet-4-6 directly in state and run refreshSessionQuotas within cooldown.
+	h.proxy.mu.Lock()
+	h.proxy.sessions[s2.SessionID].activeModel = "claude-sonnet-4-6"
+	h.proxy.mu.Unlock()
+
+	h.proxy.refreshSessionQuotas(context.Background(), s2.SessionID, false)
+
+	upd := h.waitFor(t, "model change fast-cache update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 42%") && strings.Contains(string(m.Params), "personal · 61%")
+	})
+	if upd == nil {
+		t.Fatalf("expected config_option_update with claude-sonnet-4-6 fast cache")
+	}
+	if got := cat.refreshCnt.Load(); got != refreshBefore {
+		t.Errorf("expected no network RefreshQuota during cooldown, before=%d after=%d", refreshBefore, got)
 	}
 }

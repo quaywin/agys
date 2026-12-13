@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 	"github.com/spf13/cobra"
 )
 
@@ -71,7 +71,7 @@ var resumeCmd = &cobra.Command{
 		} else if !resumeAll {
 			// Auto-detect project root of current directory
 			if cwd != "" {
-				root := profile.FindProjectRoot(cwd)
+				root := session.FindProjectRoot(cwd)
 				if root != "" {
 					activeProjectFilter = root
 				} else {
@@ -80,20 +80,20 @@ var resumeCmd = &cobra.Command{
 			}
 		}
 
-		filter := profile.SessionFilter{
+		filter := session.SessionFilter{
 			Project: activeProjectFilter,
 			Profile: resumeProfile,
 			All:     resumeAll,
 			Limit:   resumeLimit,
 		}
 
-		sessions, err := profile.ListSessions(cmd.Context(), filter)
+		sessions, err := session.ListSessions(cmd.Context(), filter)
 		if err != nil {
 			return fmt.Errorf("failed to list sessions: %w", err)
 		}
 
 		if resumeJSON {
-			jsonOut, err := profile.RenderSessionsJSON(sessions)
+			jsonOut, err := session.RenderSessionsJSON(sessions)
 			if err != nil {
 				return err
 			}
@@ -111,7 +111,7 @@ var resumeCmd = &cobra.Command{
 		}
 
 		// Helper to resume selected session
-		resumeSession := func(chosen profile.ConversationSession) error {
+		resumeSession := func(chosen session.ConversationSession) error {
 			fmt.Fprintf(os.Stderr, "[agys] Resuming session %s (Project: %s, Profile: %s)\n", chosen.ConvID, chosen.ProjectName, chosen.Profile)
 			agyArgs := buildResumeAgyArgs(chosen.ConvID, extraAgyArgs)
 			return runWithProfileAndDir(cmd, chosen.Profile, agyArgs, chosen.ProjectPath)
@@ -184,7 +184,7 @@ var resumeCmd = &cobra.Command{
 }
 
 func buildResumeAgyArgs(convID string, extraAgyArgs []string) []string {
-	savedFlags, _ := profile.GetSessionFlags(convID)
+	savedFlags, _ := session.GetSessionFlags(convID)
 
 	args := []string{"--conversation=" + convID}
 

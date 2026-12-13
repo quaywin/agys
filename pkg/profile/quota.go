@@ -861,21 +861,33 @@ func formatHTTPError(statusCode int, body []byte) error {
 // FetchQuota retrieves the quota summary for a specific profile.
 // It returns fresh cached quota (< 45 seconds old) immediately, or fetches from API and caches the result.
 func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) {
+	return fetchQuota(ctx, profileName, false)
+}
+
+// FetchQuotaFresh bypasses the short-TTL (45s) disk cache to retrieve up-to-date quota
+// directly from the upstream API / CLI telemetry, falling back to stale cache only if fetch fails.
+func FetchQuotaFresh(ctx context.Context, profileName string) (*QuotaSummary, error) {
+	return fetchQuota(ctx, profileName, true)
+}
+
+func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) (*QuotaSummary, error) {
 	// 0. Fast-path: Check fresh cache (TTL 45s) for instant 0ms latency,
-	// unless a cached bucket's reset boundary has already passed.
-	if cached, fresh := getCachedQuotaRaw(profileName, 45*time.Second); fresh && cached != nil && !hasExpiredResetWindow(cached) {
-		if hasGeminiQuotaGroup(cached) {
+	// unless bypassed or a cached bucket's reset boundary has already passed.
+	if !bypassFreshCache {
+		if cached, fresh := getCachedQuotaRaw(profileName, 45*time.Second); fresh && cached != nil && !hasExpiredResetWindow(cached) {
+			if hasGeminiQuotaGroup(cached) {
+				NormalizeQuotaSummary(cached)
+				return cached, nil
+			}
+			if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
+				merged := mergeQuotaSummaries(cached, cliSummary)
+				_ = SaveCachedQuota(profileName, merged)
+				NormalizeQuotaSummary(merged)
+				return merged, nil
+			}
 			NormalizeQuotaSummary(cached)
 			return cached, nil
 		}
-		if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
-			merged := mergeQuotaSummaries(cached, cliSummary)
-			_ = SaveCachedQuota(profileName, merged)
-			NormalizeQuotaSummary(merged)
-			return merged, nil
-		}
-		NormalizeQuotaSummary(cached)
-		return cached, nil
 	}
 
 	// 1. Read token
@@ -956,7 +968,7 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 				}
 			}
 
-			if hasPrevGemini && !hasExpiredResetWindow(prevEntry.Summary) && !prevGeminiAt.IsZero() && time.Since(prevGeminiAt) < cliUsageReuseTTL {
+			if !bypassFreshCache && hasPrevGemini && !hasExpiredResetWindow(prevEntry.Summary) && !prevGeminiAt.IsZero() && time.Since(prevGeminiAt) < cliUsageReuseTTL {
 				merged := mergeQuotaSummaries(summary, prevEntry.Summary)
 				_ = saveCachedQuotaWithGeminiTime(profileName, merged, prevGeminiAt)
 				NormalizeQuotaSummary(merged)
@@ -1236,7 +1248,17 @@ func ExtractModelQuotaDetails(summary *QuotaSummary, modelName string) *ModelQuo
 
 // GetProfileFullQuotaDetailsForModel returns both 5H and Weekly quota details matching the specified model name.
 func GetProfileFullQuotaDetailsForModel(ctx context.Context, profileName, modelName string) (*ModelQuotaDetails, error) {
-	summary, err := FetchQuota(ctx, profileName)
+	return getProfileFullQuotaDetailsForModel(ctx, profileName, modelName, false)
+}
+
+// GetProfileFullQuotaDetailsForModelFresh bypasses the 45s disk cache and returns live quota details
+// matching the specified model name.
+func GetProfileFullQuotaDetailsForModelFresh(ctx context.Context, profileName, modelName string) (*ModelQuotaDetails, error) {
+	return getProfileFullQuotaDetailsForModel(ctx, profileName, modelName, true)
+}
+
+func getProfileFullQuotaDetailsForModel(ctx context.Context, profileName, modelName string, bypassFreshCache bool) (*ModelQuotaDetails, error) {
+	summary, err := fetchQuota(ctx, profileName, bypassFreshCache)
 	if err != nil {
 		return nil, err
 	}
@@ -1253,29 +1275,30 @@ func GetProfileFullQuotaDetailsForModel(ctx context.Context, profileName, modelN
 }
 
 // GetProfileFullQuotaDetailsFast returns quota details from local cache immediately (0ms).
-// If fresh cache (< 45s) is available, it returns it directly.
-// If stale cache (< 4 hours) is available, it returns it as a fallback without any network calls.
+// If fresh cache (< 45s) or stale cache (< 4 hours) is available, it returns it without any network calls.
 // If no cache exists, it returns (nil, false).
 func GetProfileFullQuotaDetailsFast(profileName, modelName string) (*ModelQuotaDetails, bool) {
+	details, _, ok := GetProfileFullQuotaDetailsFastWithTime(profileName, modelName)
+	return details, ok
+}
+
+// GetProfileFullQuotaDetailsFastWithTime reads local cached quota (< 4 hours) in a single disk read
+// and returns the extracted model quota details along with the cache entry's UpdatedAt timestamp.
+func GetProfileFullQuotaDetailsFastWithTime(profileName, modelName string) (*ModelQuotaDetails, time.Time, bool) {
 	if profileName == "" {
-		return nil, false
+		return nil, time.Time{}, false
 	}
 
-	// 1. Fresh cache check (< 45s) -> instant 0ms
-	if cached, fresh := GetCachedQuota(profileName, 45*time.Second); fresh && cached != nil {
-		if details := ExtractModelQuotaDetails(cached, modelName); details != nil && (details.Fraction5H >= 0 || details.FractionWeekly >= 0) {
-			return details, true
-		}
+	entry, ok := getCachedQuotaEntryRaw(profileName, 4*time.Hour)
+	if !ok || entry == nil || entry.Summary == nil {
+		return nil, time.Time{}, false
+	}
+	NormalizeQuotaSummary(entry.Summary)
+	if details := ExtractModelQuotaDetails(entry.Summary, modelName); details != nil && (details.Fraction5H >= 0 || details.FractionWeekly >= 0) {
+		return details, entry.UpdatedAt, true
 	}
 
-	// 2. Stale cache check (< 4 hours) -> instant 0ms fallback
-	if stale, ok := GetCachedQuota(profileName, 4*time.Hour); ok && stale != nil {
-		if details := ExtractModelQuotaDetails(stale, modelName); details != nil && (details.Fraction5H >= 0 || details.FractionWeekly >= 0) {
-			return details, true
-		}
-	}
-
-	return nil, false
+	return nil, time.Time{}, false
 }
 
 func loadCodeAssistWithTier(ctx context.Context, accessToken string) (string, *ProfileTierInfo, error) {

@@ -1710,7 +1710,7 @@ func TestCleanPromptSummary_InternalPromptsAndSlashCommands(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got := cleanPromptSummary(tc.input)
+		got := CleanPromptSummary(tc.input)
 		if got != tc.expected {
 			t.Errorf("cleanPromptSummary(%q) = %q, expected %q", tc.input, got, tc.expected)
 		}

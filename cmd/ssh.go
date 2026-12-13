@@ -210,15 +210,6 @@ Examples:
 			}
 		}
 
-		if profileName == "" {
-			current, _ := profile.GetCurrent()
-			if current != "" {
-				profileName = current
-			} else {
-				profileName = profile.AutoProfileKeyword
-			}
-		}
-
 		// 1. Start local HTTP proxy and tunnel API requests back to local Mac (bypasses remote IP geo-blocking)
 		proxyPort, cleanupProxy, err := startLocalHTTPProxy()
 		if err != nil {
@@ -227,32 +218,13 @@ Examples:
 		defer cleanupProxy()
 
 		// 2. Resolve profile locally and sync profile credentials to remote
-		var targetProfile string
-		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileDetailed(cmd.Context())
-			if err != nil {
-				return fmt.Errorf("auto profile selection failed on local machine: %w", err)
-			}
-			targetProfile = best.ProfileName
-			scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-			if best.Score < 0 {
-				scoreStr = "N/A"
-			}
-			var weeklyStr string
-			if best.WeeklyScore >= 0 {
-				weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-			}
-			fmt.Fprintf(os.Stderr, "[agys] Auto-selected local profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
-		} else {
-			targetProfile = profileName
-		}
-
-		exists, _, err := profile.Exists(targetProfile)
-		if err != nil || !exists {
-			return fmt.Errorf("local profile %q does not exist. Use `agys add %s` to create it first", targetProfile, targetProfile)
-		}
-		if profile.IsDisabled(targetProfile) {
-			return profile.DisabledProfileError(targetProfile)
+		targetProfile, err := resolveTargetProfile(cmd.Context(), profileName, resolveProfileOpts{
+			defaultToAuto: true,
+			autoLabel:     "local profile",
+			notFoundFmt:   "local profile %q does not exist. Use `agys add %s` to create it first",
+		})
+		if err != nil {
+			return err
 		}
 		agyArgs = EnsureDefaultModelAndEffort(agyArgs)
 		fmt.Fprintf(os.Stderr, "[agys] Syncing local profile %q to %s...\n", targetProfile, server)

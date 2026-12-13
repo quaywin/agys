@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"unicode/utf8"
 
-	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 	"golang.org/x/term"
 )
 
@@ -47,8 +47,8 @@ func truncatePrompt(prompt string, maxRunes int) string {
 }
 
 // formatSessionLine formats a single session in compact 1-line style with ANSI colors.
-func formatSessionLine(num int, s profile.ConversationSession, selected bool, termWidth int) string {
-	relTime := profile.FormatRelativeTime(s.ModTime)
+func formatSessionLine(num int, s session.ConversationSession, selected bool, termWidth int) string {
+	relTime := session.FormatRelativeTime(s.ModTime)
 
 	// Fixed width calculation:
 	// prefix: 4 ("  ❯ " or "    ")
@@ -81,7 +81,7 @@ func formatSessionLine(num int, s profile.ConversationSession, selected bool, te
 
 type groupedSessionItem struct {
 	Index   int
-	Session profile.ConversationSession
+	Session session.ConversationSession
 }
 
 type sessionGroup struct {
@@ -91,7 +91,7 @@ type sessionGroup struct {
 }
 
 // groupSessions organizes sessions by their project for grouped display view.
-func groupSessions(sessions []profile.ConversationSession) []sessionGroup {
+func groupSessions(sessions []session.ConversationSession) []sessionGroup {
 	var groups []sessionGroup
 	groupMap := make(map[string]int)
 
@@ -122,13 +122,13 @@ func groupSessions(sessions []profile.ConversationSession) []sessionGroup {
 }
 
 // filterSessions returns sessions matching query in prompt, profile, project, or conversation ID.
-func filterSessions(sessions []profile.ConversationSession, query string) []profile.ConversationSession {
+func filterSessions(sessions []session.ConversationSession, query string) []session.ConversationSession {
 	trimmed := strings.TrimSpace(strings.ToLower(query))
 	if trimmed == "" {
 		return sessions
 	}
 
-	var matched []profile.ConversationSession
+	var matched []session.ConversationSession
 	for _, s := range sessions {
 		promptLower := strings.ToLower(s.UserPrompt)
 		profileLower := strings.ToLower(s.Profile)
@@ -146,7 +146,7 @@ func filterSessions(sessions []profile.ConversationSession, query string) []prof
 }
 
 // selectSessionInteractive launches an interactive arrow-key selector in the terminal.
-func selectSessionInteractive(sessions []profile.ConversationSession) (*profile.ConversationSession, error) {
+func selectSessionInteractive(sessions []session.ConversationSession) (*session.ConversationSession, error) {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
 		return nil, errors.New("stdin is not a terminal")

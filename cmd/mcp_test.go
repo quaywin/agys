@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
 )
@@ -120,14 +121,14 @@ func TestMcpAddStdioCmd(t *testing.T) {
 	if err := executeMcpCmd(freshMcpAddCmd(t), []string{"github", "--", "npx", "-y", "@modelcontextprotocol/server-github"}); err != nil {
 		t.Fatalf("mcp add stdio failed: %v", err)
 	}
-	shared, err := profile.ReadSharedMcpServers()
+	shared, err := mcp.ReadSharedMcpServers()
 	if err != nil || len(shared) != 1 {
 		t.Fatalf("expected 1 shared server, got %d (err: %v)", len(shared), err)
 	}
 	if shared[0].Name != "github" || shared[0].Command != "npx" || len(shared[0].Args) != 2 {
 		t.Errorf("unexpected shared entry: %+v", shared[0])
 	}
-	localServers, err := profile.ReadMcpServers("work")
+	localServers, err := mcp.ReadMcpServers("work")
 	if err != nil || len(localServers) != 0 {
 		t.Fatalf("default add must not touch the profile, got %v (err: %v)", localServers, err)
 	}
@@ -141,7 +142,7 @@ func TestMcpAddStdioCmd(t *testing.T) {
 	if err := executeMcpCmd(freshMcpAddCmd(t), []string{"github", "-f", "--", "npx", "-y", "other"}); err != nil {
 		t.Fatalf("forced overwrite failed: %v", err)
 	}
-	shared, _ = profile.ReadSharedMcpServers()
+	shared, _ = mcp.ReadSharedMcpServers()
 	if len(shared) != 1 || shared[0].Args[1] != "other" {
 		t.Errorf("expected overwritten shared args, got %+v", shared)
 	}
@@ -150,11 +151,11 @@ func TestMcpAddStdioCmd(t *testing.T) {
 	if err := executeMcpCmd(freshMcpAddCmd(t), []string{"sqlite", "-p", "work", "--", "uvx", "mcp-server-sqlite"}); err != nil {
 		t.Fatalf("mcp add -p failed: %v", err)
 	}
-	localServers, err = profile.ReadMcpServers("work")
+	localServers, err = mcp.ReadMcpServers("work")
 	if err != nil || len(localServers) != 1 || localServers[0].Name != "sqlite" {
 		t.Fatalf("expected sqlite in profile work, got %v (err: %v)", localServers, err)
 	}
-	shared, _ = profile.ReadSharedMcpServers()
+	shared, _ = mcp.ReadSharedMcpServers()
 	if len(shared) != 1 {
 		t.Errorf("-p add must not touch the shared registry, got %+v", shared)
 	}
@@ -226,7 +227,7 @@ func TestMcpAddRemoteCmd(t *testing.T) {
 		t.Fatalf("mcp add remote failed: %v", err)
 	}
 
-	servers, err := profile.ReadMcpServers("work")
+	servers, err := mcp.ReadMcpServers("work")
 	if err != nil || len(servers) != 1 {
 		t.Fatalf("expected 1 server, got %d (err: %v)", len(servers), err)
 	}
@@ -269,7 +270,7 @@ func TestMcpRemoveCmd(t *testing.T) {
 		t.Fatalf("mcp remove failed: %v", err)
 	}
 
-	servers, err := profile.ReadMcpServers("work")
+	servers, err := mcp.ReadMcpServers("work")
 	if err != nil || len(servers) != 1 || servers[0].Name != "sqlite" {
 		t.Fatalf("expected only sqlite left, got %v (err: %v)", servers, err)
 	}
@@ -280,17 +281,17 @@ func TestMcpRemoveCmd(t *testing.T) {
 	}
 
 	// Default (no -p/-a): removes from the shared registry only.
-	if err := profile.AddSharedMcpServer(profile.McpServerEntry{Name: "shared-one", Command: "npx"}, false); err != nil {
+	if err := mcp.AddSharedMcpServer(mcp.McpServerEntry{Name: "shared-one", Command: "npx"}, false); err != nil {
 		t.Fatalf("AddSharedMcpServer failed: %v", err)
 	}
 	if err := executeMcpCmd(freshMcpRemoveCmd(t), []string{"shared-one"}); err != nil {
 		t.Fatalf("shared remove failed: %v", err)
 	}
-	shared, err := profile.ReadSharedMcpServers()
+	shared, err := mcp.ReadSharedMcpServers()
 	if err != nil || len(shared) != 0 {
 		t.Errorf("expected empty shared registry, got %v (err: %v)", shared, err)
 	}
-	servers, _ = profile.ReadMcpServers("work")
+	servers, _ = mcp.ReadMcpServers("work")
 	if len(servers) != 1 {
 		t.Errorf("shared remove must not touch profile servers, got %v", servers)
 	}
@@ -315,7 +316,7 @@ func TestMcpListDefaultShowsSharedAndEffective(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(cfgDir, "mcp_config.json"), []byte(
 		`{"mcpServers": {"local-one": {"command": "uvx"}}}`), 0600)
 
-	if err := profile.AddSharedMcpServer(profile.McpServerEntry{
+	if err := mcp.AddSharedMcpServer(mcp.McpServerEntry{
 		Name:    "shared-one",
 		URL:     "https://shared.example.com/sse",
 		Headers: map[string]string{"Authorization": "Bearer t"},
@@ -409,7 +410,7 @@ func TestMcpDoctorCmd(t *testing.T) {
 
 func TestMcpPrintProfileServersRemote(t *testing.T) {
 	// Smoke-test the list printer against stdio and remote entries.
-	servers := []profile.McpServerEntry{
+	servers := []mcp.McpServerEntry{
 		{Name: "local", Command: "npx", Args: []string{"-y", "x"}},
 		{Name: "remote", URL: "https://mcp.example.com/sse", Headers: map[string]string{"Authorization": "Bearer tok"}},
 	}

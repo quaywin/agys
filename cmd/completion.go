@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
 )
@@ -96,19 +97,19 @@ func CompleteMcpServerNames(cmd *cobra.Command, args []string, toComplete string
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 
-	var servers []profile.McpServerEntry
+	var servers []mcp.McpServerEntry
 	if flag := cmd.Flags().Lookup("profile"); flag != nil && flag.Changed {
 		targetProfile := flag.Value.String()
 		if targetProfile == "" || profile.IsAuto(targetProfile) {
 			return nil, cobra.ShellCompDirectiveNoFileComp
 		}
 		var err error
-		if servers, err = profile.ReadMcpServers(targetProfile); err != nil {
+		if servers, err = mcp.ReadMcpServers(targetProfile); err != nil {
 			return nil, cobra.ShellCompDirectiveError
 		}
 	} else {
 		var err error
-		if servers, err = profile.ReadSharedMcpServers(); err != nil {
+		if servers, err = mcp.ReadSharedMcpServers(); err != nil {
 			return nil, cobra.ShellCompDirectiveError
 		}
 	}

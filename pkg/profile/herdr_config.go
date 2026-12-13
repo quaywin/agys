@@ -57,59 +57,6 @@ rows = [
 ] # herdr-agys-managed
 `
 
-// LegacyAgysAgentDetectionTOML is the deprecated manifest that previously contained the flawed prompt_box_idle rule.
-// Retained only for test assertions and reference.
-const LegacyAgysAgentDetectionTOML = `id = "agy"
-version = "2026.09.25.4"
-min_engine_version = 1
-updated_at = "2026-09-25T00:00:00Z"
-aliases = ["antigravity", "antigravity-cli"]
-
-[[rules]]
-id = "permission_prompt"
-state = "blocked"
-priority = 1000
-region = "whole_recent"
-visible_blocker = true
-contains = ["requesting permission for:"]
-any = [
-  { contains = ["do you want to proceed?"] },
-  { contains = ["tab amend", "edit command"] },
-]
-
-[[rules]]
-id = "spinner_working"
-state = "working"
-priority = 950
-region = "bottom_non_empty_lines(6)"
-visible_working = true
-line_regex = ['^\s*[\u2800-\u28FF]+\s+\p{Alphabetic}+\w*ing\b']
-
-[[rules]]
-id = "prompt_box_idle"
-state = "idle"
-priority = 900
-region = "prompt_box_body"
-visible_idle = true
-line_regex = ['^\s*>\s*']
-
-[[rules]]
-id = "background_tasks_working"
-state = "working"
-priority = 850
-region = "bottom_non_empty_lines(5)"
-visible_working = true
-line_regex = ['(?i)·\s*[1-9][0-9]*\s+task']
-
-[[rules]]
-id = "prompt_idle_fallback"
-state = "idle"
-priority = 700
-region = "bottom_non_empty_lines(3)"
-visible_idle = true
-line_regex = ['^\s*>\s*']
-`
-
 // CleanStaleHerdrAgentDetectionManifest removes legacy local override manifests for agy
 // that contain the flawed prompt_box_idle rule (which caused premature "finished" notifications
 // between tool invocations and during response streaming), allowing Herdr to use its native,

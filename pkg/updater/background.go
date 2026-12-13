@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gofrs/flock"
+	"github.com/quaywin/agys/pkg/fsutil"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/quaywin/agys/pkg/version"
 )
@@ -171,7 +172,7 @@ func WriteUpdateStatus(dir string, status *UpdateStatus) error {
 	if err != nil {
 		return err
 	}
-	return profile.WriteFileAtomic(statusFile, data, 0600)
+	return fsutil.WriteFileAtomic(statusFile, data, 0600)
 }
 
 // RunBackgroundWorker is executed by `agys __bg-updater` in the detached background process.

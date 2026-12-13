@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
 )
@@ -94,7 +95,7 @@ var mcpListCmd = &cobra.Command{
 				return nil
 			}
 			for _, p := range profiles {
-				servers, err := profile.ReadMcpServers(p)
+				servers, err := mcp.ReadMcpServers(p)
 				if err != nil {
 					fmt.Printf("● Profile %q: Error reading MCP servers: %v\n", p, err)
 					continue
@@ -116,12 +117,12 @@ var mcpListCmd = &cobra.Command{
 		}
 
 		// Read the registry once and hand both printers their data.
-		shared, err := profile.ReadSharedMcpServers()
+		shared, err := mcp.ReadSharedMcpServers()
 		if err != nil {
 			return err
 		}
 		printSharedServers(shared)
-		effective, sharedOwned, err := profile.EffectiveMcpServers(resolved)
+		effective, sharedOwned, err := mcp.EffectiveMcpServers(resolved)
 		if err != nil {
 			return err
 		}
@@ -144,7 +145,7 @@ var mcpSyncCmd = &cobra.Command{
 		srcProfile = resolved
 
 		if mcpSyncAll || len(args) == 1 {
-			synced, err := profile.SyncMcpConfigToAll(srcProfile)
+			synced, err := mcp.SyncMcpConfigToAll(srcProfile)
 			if err != nil {
 				return fmt.Errorf("failed to sync MCP config to all profiles: %w", err)
 			}
@@ -158,7 +159,7 @@ var mcpSyncCmd = &cobra.Command{
 		}
 
 		targetProfile := args[1]
-		if err := profile.SyncMcpConfig(srcProfile, targetProfile); err != nil {
+		if err := mcp.SyncMcpConfig(srcProfile, targetProfile); err != nil {
 			return fmt.Errorf("failed to sync MCP config from %q to %q: %w", srcProfile, targetProfile, err)
 		}
 
@@ -214,7 +215,7 @@ Examples:
 			return err
 		}
 
-		entry := profile.McpServerEntry{
+		entry := mcp.McpServerEntry{
 			Name:    name,
 			Env:     env,
 			Headers: headers,
@@ -230,14 +231,14 @@ Examples:
 
 		// Default: the shared registry, merged into every profile at launch.
 		if mcpAddProfile == "" && !mcpAddAll {
-			if err := profile.AddSharedMcpServer(entry, mcpAddForce); err != nil {
+			if err := mcp.AddSharedMcpServer(entry, mcpAddForce); err != nil {
 				return err
 			}
 			fmt.Printf("\033[1;32m✓\033[0m Added MCP server \033[1;37m%q\033[0m (%s) to the shared registry\n",
 				entry.Name, entry.Transport())
 			fmt.Printf("  \033[90m➜ %s\033[0m\n", entry.Summary())
 			fmt.Printf("  \033[90mMerged into every profile automatically at launch (agys run/auto/gui).\033[0m\n")
-			if collisions, collisionErr := profile.LocallyOwnedMcpServerProfiles(entry.Name); collisionErr == nil && len(collisions) > 0 {
+			if collisions, collisionErr := mcp.LocallyOwnedMcpServerProfiles(entry.Name); collisionErr == nil && len(collisions) > 0 {
 				fmt.Printf("  \033[1;33m!\033[0m %d profile(s) own a local %q server which is never overwritten: %s\n",
 					len(collisions), entry.Name, strings.Join(collisions, ", "))
 				fmt.Printf("     \033[90mRemove them with: agys mcp remove %s -a\033[0m\n", entry.Name)
@@ -253,7 +254,7 @@ Examples:
 		succeeded := 0
 		var lastErr error
 		for _, target := range targets {
-			updated, err := profile.AddMcpServer(target, entry, mcpAddForce)
+			updated, err := mcp.AddMcpServer(target, entry, mcpAddForce)
 			if err != nil {
 				fmt.Printf("\033[1;31m✗\033[0m Profile %q: %v\n", target, err)
 				lastErr = err
@@ -286,7 +287,7 @@ var mcpRemoveCmd = &cobra.Command{
 
 		// Default: remove from the shared registry; profiles clean up at next launch.
 		if mcpRemoveProfile == "" && !mcpRemoveAll {
-			if err := profile.RemoveSharedMcpServer(name); err != nil {
+			if err := mcp.RemoveSharedMcpServer(name); err != nil {
 				return err
 			}
 			fmt.Printf("\033[1;32m✓\033[0m Removed MCP server \033[1;37m%q\033[0m from the shared registry\n", name)
@@ -301,7 +302,7 @@ var mcpRemoveCmd = &cobra.Command{
 
 		removed := 0
 		for _, target := range targets {
-			if err := profile.RemoveMcpServer(target, name); err != nil {
+			if err := mcp.RemoveMcpServer(target, name); err != nil {
 				if mcpRemoveAll {
 					fmt.Printf("\033[1;33m!\033[0m Profile %q: %v\n", target, err)
 					continue
@@ -334,7 +335,7 @@ name, version, tool count and round-trip latency.`,
 		}
 
 		if mcpDoctorShared {
-			shared, readErr := profile.ReadSharedMcpServers()
+			shared, readErr := mcp.ReadSharedMcpServers()
 			if readErr != nil {
 				return readErr
 			}
@@ -375,7 +376,7 @@ name, version, tool count and round-trip latency.`,
 
 		healthy, failed := 0, 0
 		for _, p := range targetProfiles {
-			servers, _, readErr := profile.EffectiveMcpServers(p)
+			servers, _, readErr := mcp.EffectiveMcpServers(p)
 			if readErr != nil {
 				fmt.Printf("\n\033[1;34m● Profile %q\033[0m\n  \033[1;31m✗\033[0m Error reading MCP servers: %v\n", p, readErr)
 				failed++
@@ -397,9 +398,9 @@ name, version, tool count and round-trip latency.`,
 
 // probeAndReport probes the servers and prints one report section. Returns
 // the healthy/failed counts.
-func probeAndReport(ctx context.Context, label string, servers []profile.McpServerEntry, timeout time.Duration) (healthy, failed int) {
+func probeAndReport(ctx context.Context, label string, servers []mcp.McpServerEntry, timeout time.Duration) (healthy, failed int) {
 	fmt.Printf("\n\033[1;34m● %s\033[0m (%d MCP server(s))\n", label, len(servers))
-	results := profile.CheckMcpServers(ctx, servers, timeout, 4)
+	results := mcp.CheckMcpServers(ctx, servers, timeout, 4)
 	for _, r := range results {
 		printMcpHealthResult(r)
 		if r.OK {
@@ -421,7 +422,7 @@ func printHealthSummary(label string, healthy, failed int) {
 	}
 }
 
-func printMcpHealthResult(r profile.McpHealthResult) {
+func printMcpHealthResult(r mcp.McpHealthResult) {
 	transport := r.Entry.Transport()
 	status := ""
 	if r.OK {
@@ -484,7 +485,7 @@ func resolveMcpTargets(cmd *cobra.Command, profileFlag string, allProfiles bool)
 }
 
 func sharedRegistryPathHint() string {
-	path, err := profile.GetSharedMcpConfigPath()
+	path, err := mcp.GetSharedMcpConfigPath()
 	if err != nil {
 		return "~/.agys/mcp_shared.json"
 	}
@@ -493,13 +494,13 @@ func sharedRegistryPathHint() string {
 
 // printMcpServerRow renders one server row; tail is appended inside the dim
 // span (e.g. " · shared").
-func printMcpServerRow(s profile.McpServerEntry, tail string) {
+func printMcpServerRow(s mcp.McpServerEntry, tail string) {
 	fmt.Printf("  \033[1;32m✓\033[0m \033[1;37m%-20s\033[0m \033[90m➜ %-5s %s%s%s\033[0m\n",
 		s.Name, s.Transport(), s.Summary(), serverExtraSuffix(s), tail)
 }
 
 // printSharedServers renders the shared registry section.
-func printSharedServers(servers []profile.McpServerEntry) {
+func printSharedServers(servers []mcp.McpServerEntry) {
 	fmt.Printf("\n\033[1;34m● Shared registry\033[0m \033[90m(%d MCP server(s) — merged into every profile at launch · %s)\033[0m\n",
 		len(servers), sharedRegistryPathHint())
 	if len(servers) == 0 {
@@ -513,7 +514,7 @@ func printSharedServers(servers []profile.McpServerEntry) {
 
 // printSharedSection renders the shared block for the list views.
 func printSharedSection() error {
-	shared, err := profile.ReadSharedMcpServers()
+	shared, err := mcp.ReadSharedMcpServers()
 	if err != nil {
 		return err
 	}
@@ -523,10 +524,10 @@ func printSharedSection() error {
 
 // printEffectiveServers renders what a profile will run with after launch
 // merge. sharedOwned (from EffectiveMcpServers) tags registry-owned entries.
-func printEffectiveServers(profileName string, servers []profile.McpServerEntry, sharedOwned map[string]bool) {
+func printEffectiveServers(profileName string, servers []mcp.McpServerEntry, sharedOwned map[string]bool) {
 	fmt.Printf("\n\033[1;34m● Profile %q\033[0m \033[90m(effective set — %d MCP server(s))\033[0m\n", profileName, len(servers))
 	if len(servers) == 0 {
-		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", profile.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
+		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", mcp.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
 		return
 	}
 	for _, s := range servers {
@@ -539,7 +540,7 @@ func printEffectiveServers(profileName string, servers []profile.McpServerEntry,
 }
 
 // serverExtraSuffix describes env/header counts for a server entry.
-func serverExtraSuffix(s profile.McpServerEntry) string {
+func serverExtraSuffix(s mcp.McpServerEntry) string {
 	extra := ""
 	if len(s.Env) > 0 {
 		extra += fmt.Sprintf(" · %d env", len(s.Env))
@@ -551,10 +552,10 @@ func serverExtraSuffix(s profile.McpServerEntry) string {
 }
 
 // printProfileServers renders a profile's raw local config (list -a view).
-func printProfileServers(profileName string, servers []profile.McpServerEntry) {
+func printProfileServers(profileName string, servers []mcp.McpServerEntry) {
 	fmt.Printf("\n\033[1;34m● Profile %q\033[0m (%d MCP server(s))\n", profileName, len(servers))
 	if len(servers) == 0 {
-		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", profile.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
+		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", mcp.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
 		return
 	}
 	for _, s := range servers {

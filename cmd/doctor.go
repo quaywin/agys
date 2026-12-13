@@ -269,4 +269,3 @@ func formatRemainingTime(d time.Duration) string {
 	}
 	return fmt.Sprintf("%dm", m)
 }
-

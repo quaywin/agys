@@ -77,7 +77,7 @@ func ArmTokenKeepAlive(profileName string) {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
-	setupDetachedProcess(cmd)
+	SetupDetachedProcess(cmd)
 
 	if err := cmd.Start(); err != nil {
 		return
@@ -164,7 +164,7 @@ func isKeepAliveRunning(agysDir, profileName string) bool {
 	if err != nil {
 		return false
 	}
-	return isProcessAlive(pid)
+	return IsProcessAlive(pid)
 }
 
 func writeKeepAlivePIDFile(agysDir, profileName string, pid int) {

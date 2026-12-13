@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 )
 
 func TestBuildResumeAgyArgs(t *testing.T) {
@@ -13,7 +13,7 @@ func TestBuildResumeAgyArgs(t *testing.T) {
 
 	convID := "test-conv-999"
 	savedFlags := []string{"--dangerously-skip-permissions", "--model=flash"}
-	_ = profile.SaveSessionFlags(convID, savedFlags)
+	_ = session.SaveSessionFlags(convID, savedFlags)
 
 	// Case 1: No extra args passed -> should restore saved flags
 	args1 := buildResumeAgyArgs(convID, nil)

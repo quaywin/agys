@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/session"
 )
 
 func TestRunCommandFlags(t *testing.T) {
@@ -373,7 +374,7 @@ func TestResolveResumeProfile(t *testing.T) {
 	logsDir := filepath.Join(brainDir, ".system_generated", "logs")
 	_ = os.MkdirAll(logsDir, 0700)
 	_ = os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(`{"step_index":0}`+"\n"), 0600)
-	_ = profile.SaveLastConversation(convID)
+	_ = session.SaveLastConversation(convID)
 
 	t.Run("Auto mode auto-switches to owning profile", func(t *testing.T) {
 		resProf, resArgs, err := resolveResumeProfile("auto", []string{"--conversation=" + convID})
@@ -416,7 +417,7 @@ func TestResolveResumeProfile(t *testing.T) {
 		}
 
 		// Conversation should now belong to p2
-		owner, err := profile.FindProfileByConversation(convID)
+		owner, err := session.FindProfileByConversation(convID)
 		if err != nil || owner != p2 {
 			t.Errorf("expected conversation owner after migration to be %q, got %q (err: %v)", p2, owner, err)
 		}

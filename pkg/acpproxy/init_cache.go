@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/quaywin/agys/pkg/fsutil"
 	"github.com/quaywin/agys/pkg/profile"
 )
 
@@ -152,28 +153,7 @@ func (c *DiskInitResultCache) Save(key string, result json.RawMessage) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return
 	}
-	tmp, err := os.CreateTemp(dir, ".acp_init_cache_*.tmp")
-	if err != nil {
-		return
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(encoded); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Chmod(0600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return
-	}
-	if err := os.Rename(tmpPath, c.filePath); err != nil {
-		_ = os.Remove(tmpPath)
-	}
+	_ = fsutil.WriteFileAtomic(c.filePath, encoded, 0600)
 }
 
 func buildInitCacheKey(passThroughArgs []string, initParams json.RawMessage) string {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/remote"
 	"github.com/spf13/cobra"
 )
 
@@ -71,23 +72,16 @@ func runRemoteStart(cmd *cobra.Command, profileName string) error {
 
 	targetProfile := profileName
 	if !profile.IsAuto(profileName) {
-		exists, _, err := profile.Exists(profileName)
-		if err != nil {
+		if err := validateEnabledProfile(profileName, ""); err != nil {
 			return err
-		}
-		if !exists {
-			return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
-		}
-		if profile.IsDisabled(profileName) {
-			return profile.DisabledProfileError(profileName)
 		}
 	}
 
 	if remoteForce && !profile.IsAuto(targetProfile) {
-		_, _ = profile.StopRemoteDaemon(targetProfile)
+		_, _ = remote.StopRemoteDaemon(targetProfile)
 	}
 
-	info, err := profile.StartRemoteDaemon(cmd.Context(), targetProfile, remoteName, remoteSkipPermissions, remoteForeground, nil)
+	info, err := remote.StartRemoteDaemon(cmd.Context(), targetProfile, remoteName, remoteSkipPermissions, remoteForeground, nil)
 	if err != nil {
 		return err
 	}
@@ -118,7 +112,7 @@ var remoteStopCmd = &cobra.Command{
 	Args:              cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if remoteStopAll {
-			daemons, err := profile.ListRunningRemoteDaemons()
+			daemons, err := remote.ListRunningRemoteDaemons()
 			if err != nil {
 				return err
 			}
@@ -127,7 +121,7 @@ var remoteStopCmd = &cobra.Command{
 				return nil
 			}
 			for _, d := range daemons {
-				_, stopErr := profile.StopRemoteDaemon(d.Profile)
+				_, stopErr := remote.StopRemoteDaemon(d.Profile)
 				if stopErr != nil {
 					fmt.Fprintf(os.Stderr, "Failed to stop daemon for %q: %v\n", d.Profile, stopErr)
 				} else if d.Port > 0 {
@@ -154,7 +148,7 @@ var remoteStopCmd = &cobra.Command{
 			}
 		}
 
-		info, err := profile.StopRemoteDaemon(profileName)
+		info, err := remote.StopRemoteDaemon(profileName)
 		if err != nil {
 			return err
 		}
@@ -174,7 +168,7 @@ var remoteStatusCmd = &cobra.Command{
 	Short:   "List active Remote Control daemons",
 	Args:    cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		daemons, err := profile.ListRunningRemoteDaemons()
+		daemons, err := remote.ListRunningRemoteDaemons()
 		if err != nil {
 			return err
 		}
@@ -236,7 +230,7 @@ var remoteLogsCmd = &cobra.Command{
 			return fmt.Errorf("profile %q does not exist", profileName)
 		}
 
-		logPath := profile.GetDaemonLogPath(profileDir)
+		logPath := remote.GetDaemonLogPath(profileDir)
 		if _, err := os.Stat(logPath); os.IsNotExist(err) {
 			return fmt.Errorf("no log file found for profile %q at %s", profileName, logPath)
 		}
@@ -299,7 +293,7 @@ var remoteRestartCmd = &cobra.Command{
 			}
 		}
 
-		_, _ = profile.StopRemoteDaemon(profileName)
+		_, _ = remote.StopRemoteDaemon(profileName)
 		return runRemoteStart(cmd, profileName)
 	},
 }

@@ -25,13 +25,15 @@ func killProcessGroup(cmd *exec.Cmd) {
 	}
 }
 
-func setupDetachedProcess(cmd *exec.Cmd) {
+// SetupDetachedProcess configures cmd to run in a new detached process group.
+func SetupDetachedProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
 	}
 }
 
-func isProcessAlive(pid int) bool {
+// IsProcessAlive reports whether pid corresponds to a live OS process.
+func IsProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}

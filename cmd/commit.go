@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/quaywin/agys/pkg/profile"
+	"github.com/quaywin/agys/pkg/commit"
 	"github.com/spf13/cobra"
 )
 
@@ -33,23 +33,23 @@ var commitCmd = &cobra.Command{
 	Args:              cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// 1. Check if inside a git repository
-		if !profile.IsGitRepository("") {
+		if !commit.IsGitRepository("") {
 			return fmt.Errorf("not a git repository (or any of the parent directories)")
 		}
 
 		// 2. Stage files if -a / --all or -A / --stage-all is set
 		if commitStageAll {
-			if err := profile.StageAllFiles(""); err != nil {
+			if err := commit.StageAllFiles(""); err != nil {
 				return err
 			}
 		} else if commitAll {
-			if err := profile.StageTrackedFiles(""); err != nil {
+			if err := commit.StageTrackedFiles(""); err != nil {
 				return err
 			}
 		}
 
 		// 3. Get staged files
-		stagedFiles, err := profile.GetStagedFiles("")
+		stagedFiles, err := commit.GetStagedFiles("")
 		if err != nil {
 			return err
 		}
@@ -59,67 +59,35 @@ var commitCmd = &cobra.Command{
 		}
 
 		// 4. Determine target profile
-		var profileName string
+		var requestedProfile string
 		if len(args) > 0 {
-			profileName = args[0]
-		} else {
-			current, err := profile.GetCurrent()
-			if err != nil {
-				return err
-			}
-			if current != "" {
-				profileName = current
-			} else {
-				profileName = profile.AutoProfileKeyword
-			}
+			requestedProfile = args[0]
 		}
-
-		var targetProfile string
-		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileDetailed(cmd.Context())
-			if err != nil {
-				return fmt.Errorf("auto profile selection failed: %w", err)
-			}
-			targetProfile = best.ProfileName
-			scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-			if best.Score < 0 {
-				scoreStr = "N/A"
-			}
-			var weeklyStr string
-			if best.WeeklyScore >= 0 {
-				weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-			}
-			fmt.Fprintf(os.Stderr, "[agys] Auto-selected profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
-		} else {
-			exists, _, err := profile.Exists(profileName)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
-			}
-			if profile.IsDisabled(profileName) {
-				return profile.DisabledProfileError(profileName)
-			}
-			targetProfile = profileName
-		}
-
-		profileDir, err := profile.GetProfileDir(targetProfile)
+		targetProfile, err := resolveTargetProfile(cmd.Context(), requestedProfile, resolveProfileOpts{
+			defaultToAuto: true,
+			autoLabel:     "profile",
+		})
 		if err != nil {
 			return err
 		}
-		_ = profile.EnsureGitConfig(profileDir)
-		_ = profile.EnsureGlobalSkills(profileDir)
+
+		profileDir, _, err := prepareProfileLaunch(targetProfile, launchPrepOpts{
+			ensureGitConfig:    true,
+			ensureGlobalSkills: true,
+		})
+		if err != nil {
+			return err
+		}
 
 		// 5. Get compact staged diff & stat
-		stagedDiff, err := profile.GetCompactStagedDiff("")
+		stagedDiff, err := commit.GetCompactStagedDiff("")
 		if err != nil {
-			stagedDiff, err = profile.GetStagedDiff("")
+			stagedDiff, err = commit.GetStagedDiff("")
 			if err != nil {
 				return err
 			}
 		}
-		stagedDiffStat, _ := profile.GetStagedDiffStat("")
+		stagedDiffStat, _ := commit.GetStagedDiffStat("")
 
 		fmt.Fprintf(os.Stderr, "[agys] Inspecting %d staged file(s) under profile %q...\n", len(stagedFiles), targetProfile)
 
@@ -133,7 +101,7 @@ var commitCmd = &cobra.Command{
 			checkSummary = "Skipped (--no-check specified)."
 		} else {
 			checkCtx, cancelCheck := context.WithTimeout(cmd.Context(), 120*time.Second)
-			result, err := profile.RunAgyCommitCheck(checkCtx, profileDir, stagedFiles, stagedDiff, stagedDiffStat, commitMsg, commitNoCheck, commitModel, commitEffort, commitPrompt)
+			result, err := commit.RunAgyCommitCheck(checkCtx, profileDir, stagedFiles, stagedDiff, stagedDiffStat, commitMsg, commitNoCheck, commitModel, commitEffort, commitPrompt)
 			cancelCheck()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "[agys] Warning: AI commit check failed (%v).\n", err)
@@ -163,7 +131,7 @@ var commitCmd = &cobra.Command{
 		}
 
 		useColor := os.Getenv("NO_COLOR") == ""
-		hasSecurityRisk := profile.ContainsSecurityRisk(checkSummary)
+		hasSecurityRisk := commit.ContainsSecurityRisk(checkSummary)
 
 		// Display Code Review Summary
 		if checkSummary != "" {
@@ -230,14 +198,14 @@ var commitCmd = &cobra.Command{
 
 		// Execute Git Commit
 		fmt.Printf("[agys] Executing git commit...\n")
-		if err := profile.ExecuteGitCommit("", finalMessage); err != nil {
+		if err := commit.ExecuteGitCommit("", finalMessage); err != nil {
 			return err
 		}
 
 		// Execute Git Push if -p / --push flag is set
 		if commitPush {
 			fmt.Printf("[agys] Executing git push...\n")
-			return profile.ExecuteGitPush("")
+			return commit.ExecuteGitPush("")
 		}
 
 		return nil

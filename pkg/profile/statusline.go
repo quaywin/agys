@@ -333,7 +333,7 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 		convTitle = ResolveConversationTitle(profileDir, convID)
 	}
 	if convTitle != "" {
-		convTitle = cleanPromptSummary(convTitle)
+		convTitle = CleanPromptSummary(convTitle)
 		if convTitle == "(No prompt summary)" {
 			convTitle = ""
 		}
@@ -919,7 +919,7 @@ func ResolveConversationTitle(profileDir, convID string) string {
 			if err := json.Unmarshal(line, &item); err == nil && item.ConversationID == convID && item.Display != "" {
 				disp := strings.TrimSpace(item.Display)
 				if !strings.HasPrefix(disp, "/") && !strings.HasPrefix(disp, "[AGYS_INTERNAL_") {
-					cleaned := cleanPromptSummary(disp)
+					cleaned := CleanPromptSummary(disp)
 					if cleaned != "" && cleaned != "(No prompt summary)" && !strings.HasPrefix(cleaned, "/") {
 						matchingTitles = append(matchingTitles, cleaned)
 					}
@@ -965,13 +965,13 @@ func ResolveConversationTitleFromTranscript(transcriptPath string) string {
 					continue
 				}
 				prompt := data.Content
-				match := userRequestRegex.FindStringSubmatch(data.Content)
+				match := UserRequestRegex.FindStringSubmatch(data.Content)
 				if len(match) > 1 {
 					prompt = match[1]
 				}
 				prompt = strings.TrimSpace(prompt)
 				if prompt != "" && !strings.HasPrefix(prompt, "[AGYS_INTERNAL_") {
-					cleaned := cleanPromptSummary(prompt)
+					cleaned := CleanPromptSummary(prompt)
 					if cleaned != "" && cleaned != "(No prompt summary)" && !strings.HasPrefix(cleaned, "/") {
 						return cleaned
 					}

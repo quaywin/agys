@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
 )
@@ -49,6 +50,7 @@ var addCmd = &cobra.Command{
 
 		_ = profile.SyncStatusLineSettings(createdDir)
 		_ = profile.SyncTrustedWorkspaces()
+		mcp.MergeSharedMcpForLaunch(createdDir)
 
 		if profile.IsInHerdrEnvironment() {
 			_ = profile.SyncHerdrIntegration(createdDir)

@@ -25,4 +25,3 @@ var herdrHookCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(herdrHookCmd)
 }
-

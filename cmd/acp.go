@@ -93,15 +93,7 @@ var acpCmd = &cobra.Command{
 				targetProfile = best.ProfileName
 			}
 			if directMode && best != nil && targetProfile != "" {
-				scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-				if best.Score < 0 {
-					scoreStr = "N/A"
-				}
-				var weeklyStr string
-				if best.WeeklyScore >= 0 {
-					weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-				}
-				fmt.Fprintf(os.Stderr, "[agys] Auto-selected ACP profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
+				logAutoSelectedProfile("ACP profile", best)
 			}
 		} else {
 			if profile.IsDisabled(profileName) {
@@ -129,20 +121,16 @@ var acpCmd = &cobra.Command{
 			return proxy.Run(sigCtx)
 		}
 
-		profileDir, err := profile.GetProfileDir(targetProfile)
+		profileDir, expectedRefreshToken, err := prepareProfileLaunch(targetProfile, launchPrepOpts{
+			syncTokens:        true,
+			ensureOnboarding:  true,
+			syncTrust:         true,
+			mergeSharedMcp:    true,
+			armKeepAlive:      true,
+			readExpectedToken: true,
+		})
 		if err != nil {
 			return err
-		}
-
-		// Synchronize tokens across all candidate locations and ensure onboarding state
-		_ = profile.SyncAllTokenLocations(profileDir)
-		_ = profile.EnsureOnboardingCompleted(profileDir)
-		_ = profile.SyncTrustedWorkspaces()
-		profile.ArmTokenKeepAlive(targetProfile)
-
-		var expectedRefreshToken string
-		if initTok, readErr := profile.ReadToken(targetProfile); readErr == nil && initTok != nil {
-			expectedRefreshToken = initTok.Token.RefreshToken
 		}
 
 		agyArgs := append([]string{"acp"}, filteredArgs...)

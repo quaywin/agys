@@ -7,7 +7,7 @@
 
 > **Zero-Collision Multi-Account Orchestration for Antigravity & Herdr — Powered by Dynamic `$HOME` Sandboxing.**
 
-`agys` (Antigravity Switcher) is a pure Go CLI utility that isolates and orchestrates multi-account profiles across the entire Google Antigravity ecosystem — supporting **Herdr Multi-Agent Workspaces**, **Antigravity CLI (`agy`)**, **Antigravity IDE**, **Antigravity 2.0 Desktop App (GUI)**, and **Antigravity Remote Control**.
+`agys` (Antigravity Switcher) is a pure Go CLI utility that isolates and orchestrates multi-account profiles across the entire Google Antigravity ecosystem — supporting **Herdr Multi-Agent Workspaces**, **Antigravity CLI (`agy`)**, **Antigravity IDE**, **ACP Editors (Zed, JetBrains, Neovim)**, **Antigravity 2.0 Desktop App (GUI)**, and **Antigravity Remote Control**.
 
 > [!NOTE]
 > Each profile is strictly sandboxed under `~/.agys/profiles/<profile_name>/`. Dynamic `$HOME` routing guarantees zero auth token bleed, separate configs, isolated quota tracking, and conflict-free multi-pane agent swarms.
@@ -62,6 +62,7 @@ herdr plugin install quaywin/agys
 | **Herdr Multi-Agent** | `agys run <profile>` | Socket RPC & Lifecycle Hooks | 3-row sidebar telemetry, rich title countdowns, 0ms context tracking, per-pane isolation |
 | **Antigravity CLI (`agy`)** | `agys run <profile>` | `$HOME` Override | Isolated terminal sessions, real-time 5h/weekly quota tracking, auto-failover, session resume |
 | **Antigravity IDE** | `agys ide <profile>` | `--user-data-dir` | Parallel multi-window IDE sessions, independent logged-in accounts, smart auto-selection |
+| **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | JSON-RPC 2.0 Multiplexing Proxy | Inline Profile/Quota dropdown, cross-profile thread history, Auto-Approve, Quota Fallback, crash auto-recovery |
 | **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain Sync | macOS Keychain OAuth sync, process cleanup, confirmation prompts, auto-seeding |
 | **Antigravity Remote** | `agys remote <profile>` | Detached Daemon / Cloud Relay | Headless daemon, auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
 | **Remote Server (SSH)** | `agys ssh <host>` | SSH API Reverse Tunnel | 0.1s token sync, remote agent auto-bootstrap, datacenter IP geo-block bypass |
@@ -82,6 +83,7 @@ herdr plugin install quaywin/agys
 - **Herdr Multi-Agent Integration**: Native 3-row sidebar telemetry, rich terminal tab titles, and live reset countdowns.
 - **Fast Plugin Management (`agys plugin`)**: Install, list, and uninstall plugins across single or all profiles (`--all`) without session overhead.
 - **Parallel Antigravity IDE (`agys ide`)**: Launch multiple independent IDE windows simultaneously logged into different Google accounts.
+- **Multiplexing ACP Proxy (`agys acp`)**: Native JSON-RPC 2.0 proxy for Zed, JetBrains, and Neovim with an inline Profile + Quota/Reset dropdown, thread-level Auto-Approve & Quota Fallback, cross-profile `session/list`/`session/load`/`session/fork`, lazy async switching, crash recovery, and instant cached `initialize` startup.
 - **Desktop App GUI Switcher (`agys gui`)**: Seamless macOS Keychain OAuth synchronization and profile switching for the Antigravity 2.0 GUI.
 - **Remote SSH Execution (`agys ssh`)**: Run `agy` on any remote Linux server with instant 0.1s credential sync and reverse-tunneled API calls to bypass datacenter geo-blocking.
 - **Headless Remote Control Daemon (`agys remote`)**: Background daemon management with dynamic port allocation and Google Cloud Relay access.
@@ -268,9 +270,17 @@ agys ide auto /path/to/my-project
 > **First-Time Setup**: When launching `agys ide <profile>` for the first time, log in once via the IDE prompt. The IDE permanently saves that profile's session in `~/.agys/profiles/<profile>/ide-data/`, enabling instant multi-window launches.
 
 ### 8. Agent Client Protocol Server (`agys acp`)
-Start the **Agent Client Protocol (ACP)** stdio JSON-RPC server to integrate Antigravity directly into modern code editors and IDEs (such as **Zed**, **JetBrains AI Assistant**, **Neovim** via `avante.nvim` / `CodeCompanion.nvim`, etc.).
+Start the **Agent Client Protocol (ACP)** stdio JSON-RPC multiplexing proxy to integrate Antigravity directly into modern code editors and IDEs (such as **Zed**, **JetBrains AI Assistant**, **Neovim** via `avante.nvim` / `CodeCompanion.nvim`, etc.).
 
-Supports multi-profile isolation, **dynamic quota auto-selection (`auto`)**, a native **Profile + Quota dropdown** injected into ACP `configOptions`, and **cross-profile Thread History (`session/list` + `session/load`)** uniting Zed and CLI/Herdr conversations across all enabled profiles (mid-conversation switches automatically migrate and resume the conversation on the destination profile, and `--direct` / `--no-proxy` bypasses the proxy):
+#### Key ACP Proxy Capabilities
+* **Inline Profile & Live Quota Selector (`agys_profile`)**: Promotes the active profile selector directly to an inline composer slot (demoting backend `thought_level` to `_thought_level` in Agent Options) with live **5H & Weekly quota percentages and compact reset countdowns** (including `agy usage` fallback for Pro accounts).
+* **Dynamic Auto Selection & Fast Startup**: `agys acp auto` resolves the best-quota profile via fresh local cache (`SelectBestProfileFast`) with a 30s auto-resolve cache and persists static `initialize` responses in `~/.agys/acp_init_cache.json` for instant editor startup.
+* **Thread-Level Agent Options**:
+  * **Auto-Approve (`agys_auto_approve`)**: Toggle automatic approval of `session/request_permission` tool prompts per thread (`on`/`off`).
+  * **Quota Fallback (`agys_quota_fallback`)**: Automatically migrate the conversation to the highest-quota profile and retry once when a turn hits a quota or rate-limit error.
+* **Lazy Async Switching & Crash Recovery**: Profile switches return immediately (`⏳` / `⚠️` indicators) while the target backend initializes and migrates history in the background; crashed backend processes auto-recover and resume the active session.
+* **Cross-Profile Thread History & Cleanup**: Aggregates `session/list` across all enabled profiles, supports `session/load`, `session/resume`, and `session/fork` (automatically migrating conversations on mid-thread profile switches), and prunes empty draft threads.
+* **Direct Bypass**: Pass `--direct`, `--no-proxy`, or `--login` to bypass the proxy and talk directly to `agy acp`.
 
 ```bash
 # Start ACP stdio server with auto quota profile selection + Profile/Quota dropdown (recommended for IDEs)
@@ -522,8 +532,10 @@ agys models --refresh # or -r
 
 ```text
 ~/.agys/
+├── acp_init_cache.json      # Cached static ACP initialize responses across proxy startups
 ├── current                  # Active default profile setting (created by `agys use`)
 ├── disabled.json            # Disabled profile states (managed by `agys disable` / `agys enable`)
+├── mcp_shared.json          # Shared MCP server registry synced across profiles
 ├── models_cache.json        # Cached discovered AI models and supported efforts
 ├── priorities.json          # Configured profile priorities (created by `agys priority set`)
 └── profiles/                # Base directory storing isolated sandboxes
@@ -599,6 +611,7 @@ graph TD
 
     subgraph Ecosystem ["Antigravity Ecosystem Surfaces"]
         AGYS -->|Launch CLI| AGYCLI["agy CLI Process"]
+        AGYS -->|JSON-RPC Proxy| AGYACP["ACP Editors (Zed / JetBrains / Neovim)"]
         AGYS -->|--user-data-dir| AGYIDE["Antigravity IDE"]
         AGYS -->|Keychain Sync| AGYGUI["Antigravity 2.0 GUI"]
         AGYS -->|Daemon Manager| AGYRemote["Remote Control Daemon"]

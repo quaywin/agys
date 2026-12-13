@@ -147,7 +147,21 @@ func TestEnsureHerdrAgentDetectionManifest(t *testing.T) {
 	manifestPath := filepath.Join(targetDir, "agy.toml")
 
 	// 1. Populate with legacy buggy manifest containing prompt_box_idle
-	if err := os.WriteFile(manifestPath, []byte(LegacyAgysAgentDetectionTOML), 0644); err != nil {
+	const legacyManifest = `id = "agy"
+version = "2026.09.25.4"
+min_engine_version = 1
+updated_at = "2026-09-25T00:00:00Z"
+aliases = ["antigravity", "antigravity-cli"]
+
+[[rules]]
+id = "prompt_box_idle"
+state = "idle"
+priority = 900
+region = "prompt_box_body"
+visible_idle = true
+line_regex = ['^\s*>\s*']
+`
+	if err := os.WriteFile(manifestPath, []byte(legacyManifest), 0644); err != nil {
 		t.Fatalf("failed to seed legacy manifest: %v", err)
 	}
 

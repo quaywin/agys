@@ -1,8 +1,0 @@
-- [x] Task 1: Sửa cơ chế Timeout của WithFileLock (pkg/profile/lock.go)
-- [x] Task 2: Enforce nghiêm ngặt Quota Cache TTL 4 giờ (pkg/profile/quota.go)
-- [x] Task 3: Loại bỏ Durable Write dư thừa khi đồng bộ Token (pkg/profile/profile.go)
-- [x] Task 4: Tối ưu Hot Path Statusline & Chained Command (pkg/profile/statusline.go)
-- [x] Task 5: Tối ưu hóa toàn diện agys resume & Session Cache (pkg/profile/session.go, session_cache.go)
-- [x] Task 6: Ổn định hóa Model Refresh trong Hook Process (pkg/profile/models.go)
-- [x] Task 7: Giới hạn Concurrency & Lọc Profile Chưa Cấu Hình (pkg/profile/auto.go, cmd/quota.go, cmd/list.go)
-- [x] Task 8: Kiểm tra toàn diện (go test ./..., go vet ./...) & đo lường hiệu năng

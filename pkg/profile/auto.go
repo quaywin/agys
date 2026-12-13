@@ -445,3 +445,22 @@ func selectWinningProfileScore(validScores []ProfileScore, currentDefault string
 	winner := validScores[0]
 	return &winner
 }
+
+// FormatAutoSelectedMessage formats the stderr status notice when auto-selecting a profile.
+func FormatAutoSelectedMessage(label string, best *ProfileScore) string {
+	if best == nil {
+		return ""
+	}
+	if label == "" {
+		label = "profile"
+	}
+	scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
+	if best.Score < 0 {
+		scoreStr = "N/A"
+	}
+	var weeklyStr string
+	if best.WeeklyScore >= 0 {
+		weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
+	}
+	return fmt.Sprintf("[agys] Auto-selected %s %q (5h Gemini quota: %s%s)", label, best.ProfileName, scoreStr, weeklyStr)
+}

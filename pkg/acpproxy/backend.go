@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 )
 
@@ -73,7 +74,7 @@ func newProcessBackendWithStderr(ctx context.Context, profileName string, passTh
 
 	_ = profile.SyncAllTokenLocations(profileDir)
 	_ = profile.EnsureOnboardingCompleted(profileDir)
-	profile.MergeSharedMcpForLaunch(profileDir)
+	mcp.MergeSharedMcpForLaunch(profileDir)
 
 	var expectedRefreshToken string
 	if initTok, readErr := profile.ReadToken(profileName); readErr == nil && initTok != nil {

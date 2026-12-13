@@ -88,4 +88,3 @@ func TestSSHCommandModelDefaults(t *testing.T) {
 		}
 	})
 }
-

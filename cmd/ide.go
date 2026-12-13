@@ -52,40 +52,10 @@ var ideCmd = &cobra.Command{
 			profileName = current
 		}
 
-		var targetProfile string
-		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileFilteredDetailed(cmd.Context(), func(p string) bool {
-				// Prioritize candidate profiles that have already been initialized / logged in for IDE
-				return profile.IsIDEConfigured(p)
-			})
-			if err != nil {
-				return fmt.Errorf("auto profile selection failed: %w", err)
-			}
-			targetProfile = best.ProfileName
-			scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-			if best.Score < 0 {
-				scoreStr = "N/A"
-			}
-			var weeklyStr string
-			if best.WeeklyScore >= 0 {
-				weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-			}
-			fmt.Fprintf(os.Stderr, "[agys] Auto-selected IDE profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
-		} else {
-			exists, _, err := profile.Exists(profileName)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
-			}
-			if profile.IsDisabled(profileName) {
-				return profile.DisabledProfileError(profileName)
-			}
-			targetProfile = profileName
-		}
-
-		profileDir, err := profile.GetProfileDir(targetProfile)
+		targetProfile, err := resolveTargetProfile(cmd.Context(), profileName, resolveProfileOpts{
+			autoLabel: "IDE profile",
+			filterFn:  profile.IsIDEConfigured,
+		})
 		if err != nil {
 			return err
 		}
@@ -94,10 +64,15 @@ var ideCmd = &cobra.Command{
 		_ = profile.SetCurrent(targetProfile)
 
 		// Automatically sync OAuth token to all locations and ensure onboarding state
-		_ = profile.SyncAllTokenLocations(profileDir)
-		_ = profile.EnsureOnboardingCompleted(profileDir)
-		_ = profile.EnsureGitConfig(profileDir)
-		_ = profile.EnsureGlobalSkills(profileDir)
+		profileDir, _, err := prepareProfileLaunch(targetProfile, launchPrepOpts{
+			syncTokens:         true,
+			ensureOnboarding:   true,
+			ensureGitConfig:    true,
+			ensureGlobalSkills: true,
+		})
+		if err != nil {
+			return err
+		}
 
 		ideDataDir := filepath.Join(profileDir, "ide-data")
 		_ = os.MkdirAll(ideDataDir, 0755)

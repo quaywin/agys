@@ -26,49 +26,16 @@ var guiCmd = &cobra.Command{
 			return fmt.Errorf("antigravity 2.0 GUI desktop application is currently only supported on macOS. On Linux, use 'agys run' for CLI or 'agys ide' for IDE")
 		}
 
-		var profileName string
-
+		var requested string
 		if len(args) > 0 {
-			profileName = args[0]
-		} else {
-			current, err := profile.GetCurrent()
-			if err != nil {
-				return err
-			}
-			if current == "" {
-				return fmt.Errorf("no profile specified and no default profile set. Specify a profile or set one with `agys use <profile_name>`")
-			}
-			profileName = current
+			requested = args[0]
 		}
 
-		var targetProfile string
-		if profile.IsAuto(profileName) {
-			best, err := profile.SelectBestProfileDetailed(cmd.Context())
-			if err != nil {
-				return fmt.Errorf("auto profile selection failed: %w", err)
-			}
-			targetProfile = best.ProfileName
-			scoreStr := fmt.Sprintf("%.1f%%", best.Score*100)
-			if best.Score < 0 {
-				scoreStr = "N/A"
-			}
-			var weeklyStr string
-			if best.WeeklyScore >= 0 {
-				weeklyStr = fmt.Sprintf(", weekly: %.1f%%", best.WeeklyScore*100)
-			}
-			fmt.Fprintf(os.Stderr, "[agys] Auto-selected profile %q (5h Gemini quota: %s%s)\n", targetProfile, scoreStr, weeklyStr)
-		} else {
-			exists, _, err := profile.Exists(profileName)
-			if err != nil {
-				return err
-			}
-			if !exists {
-				return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", profileName, profileName)
-			}
-			if profile.IsDisabled(profileName) {
-				return profile.DisabledProfileError(profileName)
-			}
-			targetProfile = profileName
+		targetProfile, err := resolveTargetProfile(cmd.Context(), requested, resolveProfileOpts{
+			autoLabel: "profile",
+		})
+		if err != nil {
+			return err
 		}
 
 		profileDir, err := profile.GetProfileDir(targetProfile)
@@ -94,9 +61,12 @@ var guiCmd = &cobra.Command{
 		// Set as current profile
 		_ = profile.SetCurrent(targetProfile)
 
-		// Automatically sync OAuth token to all locations and ensure onboarding state
-		_ = profile.SyncAllTokenLocations(profileDir)
-		_ = profile.EnsureOnboardingCompleted(profileDir)
+		// Automatically sync OAuth token to all locations, ensure onboarding state, and merge shared MCP
+		_, _, _ = prepareProfileLaunch(targetProfile, launchPrepOpts{
+			syncTokens:       true,
+			ensureOnboarding: true,
+			mergeSharedMcp:   true,
+		})
 
 		// Sync profile's OAuth token directly into macOS Keychain
 		_ = profile.EnsureKeychain(profileDir)
@@ -106,9 +76,6 @@ var guiCmd = &cobra.Command{
 		terminateAndWaitAntigravity()
 
 		fmt.Printf("Launching Antigravity 2.0 GUI (%s)...\n", targetProfile)
-
-		// Merge shared MCP registry into the profile before the GUI reads it.
-		profile.MergeSharedMcpForLaunch(profileDir)
 
 		// Launch Antigravity GUI with isolated HOME environment
 		openCmd := exec.Command("open", "-a", "/Applications/Antigravity.app", "--env", "HOME="+profileDir)

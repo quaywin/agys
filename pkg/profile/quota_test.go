@@ -1021,3 +1021,112 @@ func TestFetchQuota_BypassesFreshCacheOnExpiredResetWindow(t *testing.T) {
 		t.Errorf("expected fresh 1.0 quota from API, got %+v", summary)
 	}
 }
+
+func TestFetchQuotaFresh_Bypasses45sCache(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("fresh-bypass")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-fresh","refresh_token":"ref-fresh","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	if err := SaveCachedProjectID("fresh-bypass", "proj-fresh"); err != nil {
+		t.Fatalf("SaveCachedProjectID failed: %v", err)
+	}
+
+	// Seed valid cache < 45s old (0.80)
+	seedCache := CachedProfileQuota{
+		UpdatedAt: time.Now().Add(-5 * time.Second),
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{
+							BucketID:          "gemini-5h",
+							Window:            "5h",
+							RemainingFraction: 0.80,
+							ResetTime:         time.Now().Add(3 * time.Hour),
+						},
+					},
+				},
+			},
+		},
+	}
+	rawCache, _ := json.Marshal(seedCache)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawCache, 0600); err != nil {
+		t.Fatalf("failed to write seed quota cache: %v", err)
+	}
+
+	apiCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.65, "resetTime": "2099-01-01T00:00:00Z"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	origQuotaURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origQuotaURL })
+
+	// Normal FetchQuota uses 45s cache without API call
+	cachedSummary, err := FetchQuota(context.Background(), "fresh-bypass")
+	if err != nil {
+		t.Fatalf("FetchQuota failed: %v", err)
+	}
+	if apiCalls != 0 {
+		t.Errorf("expected FetchQuota to hit 45s cache with 0 API calls, got %d", apiCalls)
+	}
+	if cachedSummary.Groups[0].Buckets[0].RemainingFraction != 0.80 {
+		t.Errorf("expected cached 0.80, got %v", cachedSummary.Groups[0].Buckets[0].RemainingFraction)
+	}
+
+	// FetchQuotaFresh bypasses 45s cache and calls API
+	freshDetails, err := GetProfileFullQuotaDetailsForModelFresh(context.Background(), "fresh-bypass", "gemini-4-neon")
+	if err != nil {
+		t.Fatalf("GetProfileFullQuotaDetailsForModelFresh failed: %v", err)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected FetchQuotaFresh to call API once, got %d", apiCalls)
+	}
+	if freshDetails.Fraction5H != 0.65 {
+		t.Errorf("expected fresh 0.65 quota from API, got %v", freshDetails.Fraction5H)
+	}
+
+	// FastWithTime reflects updated cache and non-zero UpdatedAt
+	fastDetails, updatedAt, ok := GetProfileFullQuotaDetailsFastWithTime("fresh-bypass", "gemini-4-neon")
+	if !ok || fastDetails == nil || fastDetails.Fraction5H != 0.65 || updatedAt.IsZero() {
+		t.Errorf("expected updated fast details 0.65 with non-zero UpdatedAt, got ok=%v details=%+v updatedAt=%v", ok, fastDetails, updatedAt)
+	}
+}
+
+// BenchmarkNormalizeQuotaSummary measures the quota staleness pass on a
+// two-bucket summary (the shape every cached profile carries).
+func BenchmarkNormalizeQuotaSummary(b *testing.B) {
+	summary := &QuotaSummary{Groups: []QuotaGroup{{
+		Buckets: []QuotaBucket{
+			{RemainingFraction: 0.5, ResetTime: time.Now().Add(time.Hour)},
+			{RemainingFraction: 0.3, ResetTime: time.Now().Add(-time.Hour)},
+		},
+	}}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		NormalizeQuotaSummary(summary)
+	}
+}

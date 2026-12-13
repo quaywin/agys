@@ -966,6 +966,23 @@ func IsIDEConfigured(name string) bool {
 	return err == nil && len(entries) > 0
 }
 
+// GetProfileBrainDirs returns all valid brain directories for a profile (.gemini/antigravity-cli/brain, .gemini/antigravity/brain).
+func GetProfileBrainDirs(profileDir string) []string {
+	var dirs []string
+	cliBrain := filepath.Join(profileDir, ".gemini", "antigravity-cli", "brain")
+	if info, err := os.Stat(cliBrain); err == nil && info.IsDir() {
+		dirs = append(dirs, cliBrain)
+	}
+	appBrain := filepath.Join(profileDir, ".gemini", "antigravity", "brain")
+	if info, err := os.Stat(appBrain); err == nil && info.IsDir() {
+		dirs = append(dirs, appBrain)
+	}
+	if len(dirs) == 0 {
+		dirs = append(dirs, cliBrain)
+	}
+	return dirs
+}
+
 // GetConfigSummary returns a formatted summary of configured tools for a profile ("CLI, IDE", "CLI", "IDE", or "-").
 func GetConfigSummary(name string) string {
 	cli := IsCLIConfigured(name)
