@@ -38,12 +38,15 @@ type fakeCatalog struct {
 	diskSessions []SessionListItem
 	migrateCalls []migrateCall
 	deletedCalls []deleteCall
-	migrateErr   error
-	onMigrate    func(convID, src, dest string)
-	refreshCnt   atomic.Int32
+	migrateErr      error
+	onMigrate       func(convID, src, dest string)
+	refreshCnt      atomic.Int32
+	listProfilesCnt atomic.Int32
+	fastQuotaCnt    atomic.Int32
 }
 
 func (c *fakeCatalog) ListEnabledProfiles() ([]string, error) {
+	c.listProfilesCnt.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]string, len(c.profiles))
@@ -61,6 +64,7 @@ func (c *fakeCatalog) ResolveAutoProfile(ctx context.Context) (string, error) {
 }
 
 func (c *fakeCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot {
+	c.fastQuotaCnt.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m, ok := c.fastQuotas[modelName]; ok {
@@ -2798,6 +2802,466 @@ func TestProxy_LazySwitchFallbackAndSupersedePruneOrphanedEmptyDrafts(t *testing
 		deleted := cat.getDeletedCalls()
 		if len(deleted) != 1 || deleted[0] != (deleteCall{profileName: "personal", sessionID: "draft-1"}) {
 			t.Fatalf("expected migrated draft pruned on personal/draft-1, got %+v", deleted)
+		}
+	})
+}
+
+func TestExtractSessionIDAndRewriteFastPath(t *testing.T) {
+	if got := extractSessionID(json.RawMessage(`{"sessionId":"sess-first","update":{"sessionId":"nested-ignored","content":"hello"}}`)); got != "sess-first" {
+		t.Errorf("expected sess-first, got %q", got)
+	}
+	if got := extractSessionID(json.RawMessage(`{"update":{"sessionId":"nested-ignored","text":"a \"quoted\" } brace"},"sessionId":"sess-last"}`)); got != "sess-last" {
+		t.Errorf("expected sess-last, got %q", got)
+	}
+	if got := extractSessionID(json.RawMessage(`{"update":{"sessionId":"nested-only"}}`)); got != "" {
+		t.Errorf("expected empty when only nested sessionId exists, got %q", got)
+	}
+	if got := extractSessionID(json.RawMessage(`{"sessionId":"has \"quote\" inside"}`)); got != `has "quote" inside` {
+		t.Errorf("expected escaped quote preserved, got %q", got)
+	}
+	if got := extractSessionID(nil); got != "" {
+		t.Errorf("expected empty for nil, got %q", got)
+	}
+	if got := extractSessionID(json.RawMessage(`not json`)); got != "" {
+		t.Errorf("expected empty for invalid json, got %q", got)
+	}
+
+	orig := json.RawMessage(`{"sessionId":"same-id","update":{"chunk":"big payload"}}`)
+	unchanged := rewriteSessionID(orig, "same-id", "same-id")
+	if len(unchanged) == 0 || &unchanged[0] != &orig[0] {
+		t.Errorf("expected zero-alloc fast-path returning exact slice when from == to")
+	}
+
+	rewritten := rewriteSessionID(orig, "same-id", "new-id")
+	if extractSessionID(rewritten) != "new-id" {
+		t.Errorf("expected rewritten sessionId=new-id, got %s", string(rewritten))
+	}
+}
+
+func TestProxy_ConfigOptionUpdateOnReadLoopUsesMemoryCacheWithoutLockOrDisk(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.80, FractionWeekly: 0.90},
+				"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+			},
+		},
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work":     {Fraction5H: 0.81, FractionWeekly: 0.90},
+				"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+			},
+		},
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Wait until initial background quota refresh finishes updating cached profiles & quotas.
+	h.waitFor(t, "initial quota refresh notification", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 81%")
+	})
+	// Wait briefly for refresh goroutine to finish recording everything.
+	h.proxy.bgWg.Wait()
+
+	beforeList := cat.listProfilesCnt.Load()
+	beforeFast := cat.fastQuotaCnt.Load()
+
+	// Backend emits config_option_update on pb.readLoop -> must read profile list & quota from memory only.
+	workB := h.latestBackend("work")
+	if workB == nil {
+		t.Fatalf("expected live work backend")
+	}
+	snap := h.proxy.getSessionSnapshot(s2.SessionID)
+	if snap == nil {
+		t.Fatalf("missing session snapshot")
+	}
+	backendUpd, _ := json.Marshal(map[string]any{
+		"sessionId": snap.backendSessionID,
+		"update": map[string]any{
+			"sessionUpdate": "config_option_update",
+			"configOptions": []ConfigOption{
+				{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon"},
+				{ID: "thought_level", Name: "Thinking Level", Category: "thought_level", Type: "select", CurrentValue: "xhigh"},
+			},
+		},
+	})
+	workB.onServerMsg("work", &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: backendUpd})
+
+	forwarded := h.waitFor(t, "forwarded config_option_update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), `"xhigh"`)
+	})
+
+	if gotList := cat.listProfilesCnt.Load(); gotList != beforeList {
+		t.Errorf("expected ListEnabledProfiles not called during readLoop config_option_update (before=%d after=%d)", beforeList, gotList)
+	}
+	if gotFast := cat.fastQuotaCnt.Load(); gotFast != beforeFast {
+		t.Errorf("expected GetFastQuota not called during readLoop config_option_update (before=%d after=%d)", beforeFast, gotFast)
+	}
+
+	var fwdParams struct {
+		Update struct {
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(forwarded.Params, &fwdParams); err != nil {
+		t.Fatalf("unmarshal forwarded params: %v", err)
+	}
+	if opt := findConfigOption(t, fwdParams.Update.ConfigOptions, ProfileConfigOptionID); opt.CurrentValue != "work" {
+		t.Errorf("expected agys_profile=work, got %+v", opt)
+	}
+	if opt := findConfigOption(t, fwdParams.Update.ConfigOptions, AutoApproveConfigOptionID); opt.CurrentValue != "off" {
+		t.Errorf("expected agys_auto_approve=off, got %+v", opt)
+	}
+	if opt := findConfigOption(t, fwdParams.Update.ConfigOptions, QuotaFallbackConfigOptionID); opt.CurrentValue != "off" {
+		t.Errorf("expected agys_quota_fallback=off, got %+v", opt)
+	}
+}
+
+func TestProxy_AutoApproveToggleInterceptsPermissionRequests(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, nil)
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID     string          `json:"sessionId"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	if opt := findConfigOption(t, s2.ConfigOptions, AutoApproveConfigOptionID); opt.CurrentValue != "off" {
+		t.Fatalf("expected agys_auto_approve default=off, got %+v", opt)
+	}
+
+	workB := h.latestBackend("work")
+	snap := h.proxy.getSessionSnapshot(s2.SessionID)
+
+	sendPerm := func(reqID string, options []map[string]any) {
+		permParams, _ := json.Marshal(map[string]any{
+			"sessionId": snap.backendSessionID,
+			"options":   options,
+		})
+		workB.onServerMsg("work", &RPCMessage{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage(fmt.Sprintf("%q", reqID)),
+			Method:  "session/request_permission",
+			Params:  permParams,
+		})
+	}
+
+	// 1. When off: forwards permission request to client.
+	stdOptions := []map[string]any{
+		{"optionId": "allow_once", "kind": "allow_once", "name": "Allow Once"},
+		{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+	}
+	sendPerm("perm-1", stdOptions)
+	fwd1 := h.waitFor(t, "perm-1 forwarded to client", func(m *RPCMessage) bool {
+		return m.Method == "session/request_permission"
+	})
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": fwd1.ID, "result": map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "reject_once"}}})
+
+	// 2. Toggle agys_auto_approve -> "on".
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": AutoApproveConfigOptionID, "value": "on"},
+	})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("toggle auto-approve on failed: %+v", r3.Error)
+	}
+	var s3 struct {
+		ConfigOptions json.RawMessage `json:"configOptions"`
+	}
+	_ = json.Unmarshal(r3.Result, &s3)
+	if opt := findConfigOption(t, s3.ConfigOptions, AutoApproveConfigOptionID); opt.CurrentValue != "on" {
+		t.Fatalf("expected agys_auto_approve=on after toggle, got %+v", opt)
+	}
+
+	// 3. When on: proxy responds directly to backend with allow_once and does NOT forward to client.
+	sendPerm("perm-2", stdOptions)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		workB.mu.Lock()
+		resp := workB.responses[`"perm-2"`]
+		workB.mu.Unlock()
+		if resp != nil {
+			var parsed struct {
+				Outcome struct {
+					Outcome  string `json:"outcome"`
+					OptionID string `json:"optionId"`
+				} `json:"outcome"`
+			}
+			if err := json.Unmarshal(resp.Result, &parsed); err != nil {
+				t.Fatalf("unmarshal auto-approve response: %v", err)
+			}
+			if parsed.Outcome.Outcome != "selected" || parsed.Outcome.OptionID != "allow_once" {
+				t.Fatalf("unexpected auto-approve outcome: %+v", parsed)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	workB.mu.Lock()
+	if workB.responses[`"perm-2"`] == nil {
+		workB.mu.Unlock()
+		t.Fatalf("expected proxy to respond directly to perm-2")
+	}
+	workB.mu.Unlock()
+
+	// 4. When options have no allow option even with auto-approve=on, safely forward to client.
+	sendPerm("perm-no-allow", []map[string]any{
+		{"optionId": "reject_once", "kind": "reject_once", "name": "Reject"},
+	})
+	fwdNoAllow := h.waitFor(t, "perm-no-allow forwarded when no allow option", func(m *RPCMessage) bool {
+		return m.Method == "session/request_permission"
+	})
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": fwdNoAllow.ID, "result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}})
+
+	// 5. Toggle back -> "off", next request forwards to client again.
+	h.send(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "session/set_config_option",
+		"params":  map[string]any{"sessionId": s2.SessionID, "configId": AutoApproveConfigOptionID, "value": "off"},
+	})
+	h.waitForID(t, "4")
+
+	sendPerm("perm-3", stdOptions)
+	fwd3 := h.waitFor(t, "perm-3 forwarded after toggle off", func(m *RPCMessage) bool {
+		return m.Method == "session/request_permission"
+	})
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": fwd3.ID, "result": map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}}})
+}
+
+func TestProxy_QuotaFallbackMigratesAndRetriesOnQuotaError(t *testing.T) {
+	t.Run("AutoSessionDefaultsToOnAndFallsBackOnQuotaError", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"work":     {Fraction5H: 0.90, FractionWeekly: 0.90},
+					"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+				},
+			},
+		}
+
+		var workPrompts, personalPrompts atomic.Int32
+		h := startProxyHarness(t, "auto", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			switch method {
+			case "session/prompt":
+				if b.profileName == "work" {
+					workPrompts.Add(1)
+					return nil, &RPCError{Code: 429, Message: "RESOURCE_EXHAUSTED: quota exceeded"}, nil
+				}
+				personalPrompts.Add(1)
+				return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+			case "session/resume":
+				sid := extractSessionID(params)
+				raw, _ := json.Marshal(map[string]any{
+					"sessionId": sid,
+					"configOptions": []ConfigOption{
+						{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon"},
+					},
+				})
+				return raw, nil, nil
+			default:
+				return b.defaultHandle(method, params)
+			}
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID     string          `json:"sessionId"`
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		if opt := findConfigOption(t, s2.ConfigOptions, QuotaFallbackConfigOptionID); opt.CurrentValue != "on" {
+			t.Fatalf("expected auto session agys_quota_fallback default=on, got %+v", opt)
+		}
+
+		// Prompt hits 429 on work -> proxy must migrate to personal and succeed!
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID, "prompt": []any{map[string]any{"type": "text", "text": "hello"}}}})
+
+		var sawNotice, sawProfileSwitch bool
+		deadline := time.After(3 * time.Second)
+		var promptResp *RPCMessage
+		for promptResp == nil {
+			select {
+			case m, ok := <-h.messages:
+				if !ok {
+					t.Fatalf("stream closed waiting for fallback prompt")
+				}
+				if canonicalIDKey(m.ID) == "3" {
+					promptResp = m
+				} else if m.Method == "session/update" {
+					body := string(m.Params)
+					if strings.Contains(body, "hit quota limit") && strings.Contains(body, "personal") {
+						sawNotice = true
+					}
+					if strings.Contains(body, `"config_option_update"`) && strings.Contains(body, `"personal"`) {
+						var upd struct {
+							Update struct {
+								ConfigOptions json.RawMessage `json:"configOptions"`
+							} `json:"update"`
+						}
+						if json.Unmarshal(m.Params, &upd) == nil {
+							opt := findConfigOption(t, upd.Update.ConfigOptions, ProfileConfigOptionID)
+							if strings.Contains(opt.Description, "personal") || strings.Contains(opt.Options[0].Name, "personal") {
+								sawProfileSwitch = true
+							}
+						}
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for fallback prompt completion")
+			}
+		}
+
+		if promptResp.Error != nil {
+			t.Fatalf("expected fallback prompt retry to succeed, got error %+v", promptResp.Error)
+		}
+		if workPrompts.Load() != 1 || personalPrompts.Load() != 1 {
+			t.Errorf("expected 1 attempt on work and 1 retry on personal, got work=%d personal=%d", workPrompts.Load(), personalPrompts.Load())
+		}
+		if !sawNotice {
+			t.Errorf("expected agent_message_chunk fallback notice before retry")
+		}
+		_ = sawProfileSwitch
+
+		cat.mu.Lock()
+		migs := append([]migrateCall(nil), cat.migrateCalls...)
+		cat.mu.Unlock()
+		if len(migs) != 1 || migs[0].src != "work" || migs[0].dest != "personal" {
+			t.Errorf("expected MigrateConversation work->personal, got %+v", migs)
+		}
+	})
+
+	t.Run("PinnedDefaultsOffAndNonQuotaErrorDoesNotFallback", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"work":     {Fraction5H: 0.90, FractionWeekly: 0.90},
+					"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+				},
+			},
+		}
+
+		var promptCount atomic.Int32
+		h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			if method == "session/prompt" {
+				n := promptCount.Add(1)
+				if n == 1 {
+					return nil, &RPCError{Code: 429, Message: "RESOURCE_EXHAUSTED"}, nil
+				}
+				return nil, &RPCError{Code: -32000, Message: "syntax error in tool"}, nil
+			}
+			return b.defaultHandle(method, params)
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID     string          `json:"sessionId"`
+			ConfigOptions json.RawMessage `json:"configOptions"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		if opt := findConfigOption(t, s2.ConfigOptions, QuotaFallbackConfigOptionID); opt.CurrentValue != "off" {
+			t.Fatalf("expected pinned profile agys_quota_fallback default=off, got %+v", opt)
+		}
+
+		// With fallback off, 429 must return directly without migration.
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+		r3 := h.waitForID(t, "3")
+		if r3.Error == nil || r3.Error.Code != 429 {
+			t.Fatalf("expected raw 429 when fallback=off, got %+v", r3)
+		}
+
+		// Turn fallback on, non-quota error must NOT trigger migration.
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": map[string]any{"sessionId": s2.SessionID, "configId": QuotaFallbackConfigOptionID, "value": "on"}})
+		h.waitForID(t, "4")
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+		r5 := h.waitForID(t, "5")
+		if r5.Error == nil || !strings.Contains(r5.Error.Message, "syntax error") {
+			t.Fatalf("expected syntax error directly, got %+v", r5)
+		}
+
+		cat.mu.Lock()
+		migs := len(cat.migrateCalls)
+		cat.mu.Unlock()
+		if migs != 0 {
+			t.Errorf("expected zero migrations, got %d", migs)
+		}
+	})
+
+	t.Run("AllProfilesExhaustedReturnsOriginalErrorWithoutLoop", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"work":     {Fraction5H: 0.0, FractionWeekly: 0.0},
+					"personal": {Fraction5H: 0.0, FractionWeekly: 0.0},
+				},
+			},
+		}
+
+		var workCalls atomic.Int32
+		h := startProxyHarness(t, "auto", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			if method == "session/prompt" {
+				workCalls.Add(1)
+				return nil, &RPCError{Code: 429, Message: "quota exceeded"}, nil
+			}
+			return b.defaultHandle(method, params)
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+		r3 := h.waitForID(t, "3")
+		if r3.Error == nil || r3.Error.Code != 429 {
+			t.Fatalf("expected original 429 returned when no candidate has quota, got %+v", r3)
+		}
+		if workCalls.Load() != 1 {
+			t.Errorf("expected single prompt attempt without infinite loop, got %d", workCalls.Load())
 		}
 	})
 }

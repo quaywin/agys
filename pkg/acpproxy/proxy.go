@@ -19,10 +19,13 @@ import (
 )
 
 const (
-	quotaRefreshCooldown = 20 * time.Second
-	quotaFetchTimeout    = 15 * time.Second
-	oldSessionCloseWait  = 1 * time.Second
-	autoResolveCacheTTL  = 30 * time.Second
+	quotaRefreshCooldown       = 20 * time.Second
+	quotaFetchTimeout          = 15 * time.Second
+	oldSessionCloseWait        = 1 * time.Second
+	autoResolveCacheTTL        = 30 * time.Second
+	profileListCacheTTL        = 30 * time.Second
+	fallbackQuotaLookupTimeout = 4 * time.Second
+	maxQuotaFallbackHops       = 2
 )
 
 // Config configures an ACP multiplexing proxy instance.
@@ -73,6 +76,8 @@ type sessionState struct {
 	activeModel              string
 	activeThoughtLevel       string
 	activeMode               string
+	autoApprove              bool
+	quotaFallback            bool
 	lastBackendConfigOptions json.RawMessage
 	inFlightPrompts          int
 	hasHistory               bool
@@ -102,10 +107,12 @@ type Proxy struct {
 	sessionOwners     map[string]string
 	pendingServerReqs map[string]serverReqRoute
 
-	lastRefreshAt   map[string]time.Time
-	quotaCache      map[string]map[string]*QuotaSnapshot // modelName -> profileName -> snapshot
-	lastAutoProfile string
-	lastAutoAt      time.Time
+	lastRefreshAt    map[string]time.Time
+	quotaCache       map[string]map[string]*QuotaSnapshot // modelName -> profileName -> snapshot
+	cachedProfiles   []string
+	cachedProfilesAt time.Time
+	lastAutoProfile  string
+	lastAutoAt       time.Time
 
 	nextProxySID atomic.Int64
 	nextSrvReqID atomic.Int64
@@ -703,6 +710,8 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 	rawCfgOpts := resMap["configOptions"]
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 
+	autoApprove := false
+	quotaFallback := profile.IsAuto(selection)
 	proxySID := p.registerSession(&sessionState{
 		selection:                selection,
 		profileName:              targetProfile,
@@ -711,6 +720,8 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 		activeModel:              model,
 		activeThoughtLevel:       thoughtLevel,
 		activeMode:               mode,
+		autoApprove:              autoApprove,
+		quotaFallback:            quotaFallback,
 		lastBackendConfigOptions: append(json.RawMessage(nil), rawCfgOpts...),
 	})
 
@@ -719,7 +730,7 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 	}
 
 	profOpt := p.buildProfileOptionFast(selection, targetProfile, model)
-	resMap["configOptions"] = injectProfileOption(rawCfgOpts, profOpt)
+	resMap["configOptions"] = p.mergeProxyConfigOptions(rawCfgOpts, profOpt, autoApprove, quotaFallback)
 
 	outResult, err := json.Marshal(resMap)
 	if err != nil {
@@ -1029,6 +1040,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 				diskProfile:      targetProfile,
 				diskSessionID:    reqSID,
 				newParams:        newParamsMap,
+				quotaFallback:    profile.IsAuto(selection),
 				hasHistory:       true,
 			}
 			p.backendToProxy[backendSessionKey{
@@ -1095,6 +1107,8 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 
 	var proxySID string
+	autoApprove := false
+	quotaFallback := profile.IsAuto(selection)
 	if existing != nil {
 		p.mu.Lock()
 		if cur, ok := p.sessions[existing.proxySessionID]; ok {
@@ -1114,6 +1128,8 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 			model = cur.activeModel
 			selection = cur.selection
 			targetProfile = cur.profileName
+			autoApprove = cur.autoApprove
+			quotaFallback = cur.quotaFallback
 		}
 		p.mu.Unlock()
 		proxySID = existing.proxySessionID
@@ -1139,6 +1155,8 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 				cur.diskSessionID = backendSID
 				p.sessionOwners[backendSID] = targetProfile
 			}
+			autoApprove = cur.autoApprove
+			quotaFallback = cur.quotaFallback
 		}
 		p.mu.Unlock()
 		proxySID = reqSID
@@ -1153,6 +1171,8 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 			activeModel:              model,
 			activeThoughtLevel:       thoughtLevel,
 			activeMode:               mode,
+			autoApprove:              autoApprove,
+			quotaFallback:            quotaFallback,
 			lastBackendConfigOptions: append(json.RawMessage(nil), rawCfgOpts...),
 			hasHistory:               true,
 		})
@@ -1163,7 +1183,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	}
 	if rawCfgOpts != nil {
 		profOpt := p.buildProfileOptionFast(selection, targetProfile, model)
-		resMap["configOptions"] = injectProfileOption(rawCfgOpts, profOpt)
+		resMap["configOptions"] = p.mergeProxyConfigOptions(rawCfgOpts, profOpt, autoApprove, quotaFallback)
 	}
 
 	if outResult, mErr := json.Marshal(resMap); mErr == nil {
@@ -1256,8 +1276,12 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 	rawCfgOpts := resMap["configOptions"]
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 	var newParams map[string]json.RawMessage
+	autoApprove := false
+	quotaFallback := profile.IsAuto(selection)
 	if existing != nil {
 		newParams = existing.newParams
+		autoApprove = existing.autoApprove
+		quotaFallback = existing.quotaFallback
 	}
 
 	proxySID := p.registerSession(&sessionState{
@@ -1268,6 +1292,8 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 		activeModel:              model,
 		activeThoughtLevel:       thoughtLevel,
 		activeMode:               mode,
+		autoApprove:              autoApprove,
+		quotaFallback:            quotaFallback,
 		lastBackendConfigOptions: append(json.RawMessage(nil), rawCfgOpts...),
 		hasHistory:               true,
 	})
@@ -1276,7 +1302,7 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 		resMap["sessionId"], _ = json.Marshal(proxySID)
 	}
 	profOpt := p.buildProfileOptionFast(selection, targetProfile, model)
-	resMap["configOptions"] = injectProfileOption(rawCfgOpts, profOpt)
+	resMap["configOptions"] = p.mergeProxyConfigOptions(rawCfgOpts, profOpt, autoApprove, quotaFallback)
 
 	if outResult, mErr := json.Marshal(resMap); mErr == nil {
 		p.sendResult(msg.ID, outResult)
@@ -1300,6 +1326,10 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 
 	if req.ConfigID == ProfileConfigOptionID {
 		p.handleSwitchProfile(ctx, msg.ID, req.SessionID, req.Value)
+		return
+	}
+	if req.ConfigID == AutoApproveConfigOptionID || req.ConfigID == QuotaFallbackConfigOptionID {
+		p.handleSetProxyToggleOption(msg.ID, req.SessionID, req.ConfigID, req.Value)
 		return
 	}
 
@@ -1345,6 +1375,7 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 
 	p.mu.Lock()
 	var oldModel, sel, prof string
+	var autoApprove, quotaFallback bool
 	if cur, ok := p.sessions[snap.proxySessionID]; ok {
 		oldModel = cur.activeModel
 		if len(rawCfgOpts) > 0 && string(rawCfgOpts) != "null" {
@@ -1362,11 +1393,13 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 		newModel = cur.activeModel
 		sel = cur.selection
 		prof = cur.profileName
+		autoApprove = cur.autoApprove
+		quotaFallback = cur.quotaFallback
 	}
 	p.mu.Unlock()
 
 	profOpt := p.buildProfileOptionFast(sel, prof, newModel)
-	resMap["configOptions"] = injectProfileOption(rawCfgOpts, profOpt)
+	resMap["configOptions"] = p.mergeProxyConfigOptions(rawCfgOpts, profOpt, autoApprove, quotaFallback)
 	if outResult, mErr := json.Marshal(resMap); mErr == nil {
 		p.sendResult(msg.ID, outResult)
 	} else {
@@ -1376,6 +1409,49 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 	if req.ConfigID == "model" && newModel != "" && newModel != oldModel {
 		p.spawnQuotaRefresh(snap.proxySessionID, false)
 	}
+}
+
+func (p *Proxy) handleSetProxyToggleOption(reqID json.RawMessage, proxySID, configID, value string) {
+	if value != "on" && value != "off" {
+		p.sendError(reqID, -32602, fmt.Sprintf("invalid value %q for %s (expected \"on\" or \"off\")", value, configID))
+		return
+	}
+	enabled := value == "on"
+
+	p.mu.Lock()
+	sess, ok := p.sessions[proxySID]
+	if !ok {
+		p.mu.Unlock()
+		p.sendError(reqID, -32602, fmt.Sprintf("unknown sessionId %q", proxySID))
+		return
+	}
+	switch configID {
+	case AutoApproveConfigOptionID:
+		sess.autoApprove = enabled
+	case QuotaFallbackConfigOptionID:
+		sess.quotaFallback = enabled
+	}
+	sel := sess.selection
+	prof := sess.profileName
+	model := sess.activeModel
+	isPending := sess.pending != nil
+	lastErr := sess.lastSwitchErr
+	hasActiveSID := sess.backendSessionID != ""
+	autoApprove := sess.autoApprove
+	quotaFallback := sess.quotaFallback
+	rawBackendOpts := append(json.RawMessage(nil), sess.lastBackendConfigOptions...)
+	p.mu.Unlock()
+
+	profOpt := p.buildProfileOptionFast(sel, prof, model)
+	baseOpts := rawBackendOpts
+	if isPending {
+		profOpt = markProfileOptionSwitching(profOpt, prof)
+		baseOpts = markModelOptionSwitching(baseOpts)
+	} else if lastErr != nil && !hasActiveSID {
+		profOpt = markProfileOptionFailed(profOpt, prof, lastErr)
+	}
+	merged := p.mergeProxyConfigOptions(baseOpts, profOpt, autoApprove, quotaFallback)
+	p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 }
 
 func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, proxySID, value string) {
@@ -1405,6 +1481,8 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	curModel := sess.activeModel
 	curThought := sess.activeThoughtLevel
 	curMode := sess.activeMode
+	curAutoApprove := sess.autoApprove
+	curQuotaFallback := sess.quotaFallback
 	newParamsCopy := make(map[string]json.RawMessage, len(sess.newParams))
 	for k, v := range sess.newParams {
 		newParamsCopy[k] = v
@@ -1447,12 +1525,14 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	// Same backend profile: just update selection label ("auto" <-> explicit name),
 	// unless a prior switch left this session with no active backend and no pending switch.
 	if targetProfile == curProfile && (curBackendSID != "" || curPending != nil) {
-		var isPending bool
+		var isPending, autoApprove, quotaFallback bool
 		p.mu.Lock()
 		if cur, exists := p.sessions[proxySID]; exists {
 			cur.selection = value
 			cur.switching = false
 			isPending = cur.pending != nil
+			autoApprove = cur.autoApprove
+			quotaFallback = cur.quotaFallback
 		}
 		p.mu.Unlock()
 
@@ -1462,7 +1542,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 			profOpt = markProfileOptionSwitching(profOpt, targetProfile)
 			baseOpts = markModelOptionSwitching(baseOpts)
 		}
-		merged := injectProfileOption(baseOpts, profOpt)
+		merged := p.mergeProxyConfigOptions(baseOpts, profOpt, autoApprove, quotaFallback)
 		p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 		return
 	}
@@ -1521,7 +1601,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 
 		profOpt := p.buildProfileOptionFast(value, targetProfile, curModel)
 		profOpt = markProfileOptionSwitching(profOpt, targetProfile)
-		merged := injectProfileOption(markModelOptionSwitching(curBackendCfgOpts), profOpt)
+		merged := p.mergeProxyConfigOptions(markModelOptionSwitching(curBackendCfgOpts), profOpt, curAutoApprove, curQuotaFallback)
 		p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 
 		p.bgWg.Add(1)
@@ -1646,6 +1726,8 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		cur.activeMode = finalMode
 	}
 	effectiveModel := cur.activeModel
+	autoApprove := cur.autoApprove
+	quotaFallback := cur.quotaFallback
 	p.mu.Unlock()
 
 	if !oldSessionClosed && oldBackend != nil && curBackendSID != "" {
@@ -1659,7 +1741,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	}
 
 	profOpt := p.buildProfileOptionFast(value, targetProfile, effectiveModel)
-	merged := injectProfileOption(newBackendCfgOpts, profOpt)
+	merged := p.mergeProxyConfigOptions(newBackendCfgOpts, profOpt, autoApprove, quotaFallback)
 	p.replyAndNotifyConfigOptions(reqID, proxySID, merged)
 
 	p.spawnQuotaRefresh(proxySID, false)
@@ -1892,6 +1974,8 @@ func (p *Proxy) runLazySwitch(
 	cur.pending = nil
 	sel := cur.selection
 	effectiveModel := cur.activeModel
+	autoApprove := cur.autoApprove
+	quotaFallback := cur.quotaFallback
 	p.mu.Unlock()
 
 	if !usedResume && prevDiskProfile != "" && prevDiskSID != "" && (prevDiskProfile != targetProfile || prevDiskSID != newBackendSID) {
@@ -1899,7 +1983,7 @@ func (p *Proxy) runLazySwitch(
 	}
 
 	profOpt := p.buildProfileOptionFast(sel, targetProfile, effectiveModel)
-	merged := injectProfileOption(newBackendCfgOpts, profOpt)
+	merged := p.mergeProxyConfigOptions(newBackendCfgOpts, profOpt, autoApprove, quotaFallback)
 	p.emitConfigOptionUpdate(proxySID, merged)
 	p.spawnQuotaRefresh(proxySID, false)
 }
@@ -1908,6 +1992,7 @@ func (p *Proxy) failPendingSwitch(swCtx context.Context, proxySID string, ps *pe
 	ps.err = err
 
 	var sel, model string
+	var autoApprove, quotaFallback bool
 	var rawBackendOpts json.RawMessage
 	var shouldNotify bool
 
@@ -1918,6 +2003,8 @@ func (p *Proxy) failPendingSwitch(swCtx context.Context, proxySID string, ps *pe
 			cur.lastSwitchErr = err
 			sel = cur.selection
 			model = cur.activeModel
+			autoApprove = cur.autoApprove
+			quotaFallback = cur.quotaFallback
 			rawBackendOpts = append(json.RawMessage(nil), cur.lastBackendConfigOptions...)
 			shouldNotify = true
 		}
@@ -1927,7 +2014,7 @@ func (p *Proxy) failPendingSwitch(swCtx context.Context, proxySID string, ps *pe
 	if shouldNotify {
 		profOpt := p.buildProfileOptionFast(sel, targetProfile, model)
 		profOpt = markProfileOptionFailed(profOpt, targetProfile, err)
-		merged := injectProfileOption(rawBackendOpts, profOpt)
+		merged := p.mergeProxyConfigOptions(rawBackendOpts, profOpt, autoApprove, quotaFallback)
 		p.emitConfigOptionUpdate(proxySID, merged)
 	}
 }
@@ -2065,8 +2152,68 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 		return
 	}
 
+	tried := map[string]bool{profileName: true}
 	params := rewriteSessionID(msg.Params, proxySID, backendSID)
-	result, rpcErr, callErr := backend.Call(ctx, "session/prompt", params)
+	var result json.RawMessage
+	var rpcErr *RPCError
+	var callErr error
+
+	for hop := 0; ; hop++ {
+		result, rpcErr, callErr = backend.Call(ctx, "session/prompt", params)
+		if callErr == nil && rpcErr == nil {
+			break
+		}
+		if ctx.Err() != nil || hop >= maxQuotaFallbackHops || !isQuotaLimitError(rpcErr, callErr) {
+			break
+		}
+
+		var canFallback bool
+		var activeModel string
+		p.mu.Lock()
+		if cur, ok := p.sessions[proxySID]; ok && cur.quotaFallback && cur.inFlightPrompts == 1 {
+			canFallback = true
+			activeModel = cur.activeModel
+		}
+		if canFallback {
+			if p.quotaCache[activeModel] == nil {
+				p.quotaCache[activeModel] = make(map[string]*QuotaSnapshot)
+			}
+			prev := p.quotaCache[activeModel][profileName]
+			if prev != nil {
+				cp := *prev
+				cp.Fraction5H = 0
+				p.quotaCache[activeModel][profileName] = &cp
+			} else {
+				p.quotaCache[activeModel][profileName] = &QuotaSnapshot{
+					Fraction5H:     0,
+					FractionWeekly: -1,
+				}
+			}
+		}
+		p.mu.Unlock()
+		if !canFallback {
+			break
+		}
+
+		nextProfile := p.selectFallbackProfile(ctx, activeModel, tried)
+		if nextProfile == "" {
+			break
+		}
+		tried[nextProfile] = true
+
+		p.emitAgentTextNotice(proxySID, fmt.Sprintf("\n> ⚡ Profile %q hit quota limit — switching to %q and retrying...\n\n", profileName, nextProfile))
+
+		newBackend, newBackendSID, migErr := p.fallbackMigrateSessionForPrompt(ctx, proxySID, profileName, backendSID, backend, nextProfile)
+		if migErr != nil {
+			p.logf("quota fallback %s -> %s failed: %v", profileName, nextProfile, migErr)
+			break
+		}
+		profileName = nextProfile
+		backendSID = newBackendSID
+		backend = newBackend
+		params = rewriteSessionID(msg.Params, proxySID, backendSID)
+	}
+
 	releasePrompt()
 	if callErr != nil {
 		p.sendError(msg.ID, -32000, callErr.Error())
@@ -2079,6 +2226,306 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 	}
 
 	p.spawnQuotaRefresh(proxySID, true)
+}
+
+func isQuotaLimitError(rpcErr *RPCError, callErr error) bool {
+	if rpcErr != nil && rpcErr.Code == 429 {
+		return true
+	}
+	var parts []string
+	if rpcErr != nil {
+		if rpcErr.Message != "" {
+			parts = append(parts, rpcErr.Message)
+		}
+		if len(rpcErr.Data) > 0 {
+			parts = append(parts, string(rpcErr.Data))
+		}
+	}
+	if callErr != nil {
+		parts = append(parts, callErr.Error())
+	}
+	if len(parts) == 0 {
+		return false
+	}
+	lower := strings.ToLower(strings.Join(parts, " "))
+	for _, kw := range []string{
+		"resource_exhausted",
+		"http 429",
+		"status 429",
+		"code 429",
+		"error 429",
+		"too many requests",
+		"quota exceeded",
+		"quota exhausted",
+		"out of quota",
+		"quota limit",
+		"insufficient quota",
+		"rate limit",
+		"rate_limit",
+		"usage limit",
+		"limit reached",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tried map[string]bool) string {
+	profiles, err := p.cfg.Catalog.ListEnabledProfiles()
+	if err != nil || len(profiles) == 0 {
+		return ""
+	}
+	var candidates []string
+	for _, name := range profiles {
+		if !tried[name] {
+			candidates = append(candidates, name)
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+
+	lookupCtx, cancel := context.WithTimeout(ctx, fallbackQuotaLookupTimeout)
+	defer cancel()
+
+	quotas := make(map[string]*QuotaSnapshot, len(candidates))
+	var qMu sync.Mutex
+	var wg sync.WaitGroup
+	for _, name := range candidates {
+		wg.Add(1)
+		go func(profName string) {
+			defer wg.Done()
+			q := p.cfg.Catalog.RefreshQuota(lookupCtx, profName, modelName)
+			if q == nil {
+				q = p.cfg.Catalog.GetFastQuota(profName, modelName)
+			}
+			if q != nil {
+				qMu.Lock()
+				quotas[profName] = q
+				qMu.Unlock()
+			}
+		}(name)
+	}
+	wg.Wait()
+
+	p.mu.Lock()
+	if len(quotas) > 0 {
+		if p.quotaCache[modelName] == nil {
+			p.quotaCache[modelName] = make(map[string]*QuotaSnapshot, len(quotas))
+		}
+		for k, v := range quotas {
+			p.quotaCache[modelName][k] = v
+		}
+	}
+	memCache := p.quotaCache[modelName]
+	for _, name := range candidates {
+		if quotas[name] == nil && memCache != nil && memCache[name] != nil {
+			quotas[name] = memCache[name]
+		}
+	}
+	p.mu.Unlock()
+
+	type rankedCandidate struct {
+		name     string
+		priority int
+		frac5h   float64
+		fracWk   float64
+	}
+	var viable []rankedCandidate
+	hasHigh5H := false
+	for idx, name := range candidates {
+		q := quotas[name]
+		if q == nil {
+			continue
+		}
+		f5, fw := q.Fraction5H, q.FractionWeekly
+		ok := false
+		if f5 >= 0 {
+			ok = f5 > 0.02
+		} else if fw >= 0 {
+			ok = fw > 0.02
+		}
+		if !ok {
+			continue
+		}
+		if f5 >= 0.90 {
+			hasHigh5H = true
+		}
+		viable = append(viable, rankedCandidate{
+			name:     name,
+			priority: idx,
+			frac5h:   f5,
+			fracWk:   fw,
+		})
+	}
+	if len(viable) == 0 {
+		return ""
+	}
+
+	sort.SliceStable(viable, func(i, j int) bool {
+		a, b := viable[i], viable[j]
+		if hasHigh5H {
+			if a.fracWk != b.fracWk {
+				return a.fracWk > b.fracWk
+			}
+			if a.frac5h != b.frac5h {
+				return a.frac5h > b.frac5h
+			}
+		} else {
+			if a.frac5h != b.frac5h {
+				return a.frac5h > b.frac5h
+			}
+			if a.fracWk != b.fracWk {
+				return a.fracWk > b.fracWk
+			}
+		}
+		return a.priority < b.priority
+	})
+	return viable[0].name
+}
+
+func (p *Proxy) fallbackMigrateSessionForPrompt(
+	ctx context.Context,
+	proxySID, oldProfile, oldBackendSID string,
+	oldBackend Backend,
+	nextProfile string,
+) (Backend, string, error) {
+	p.mu.Lock()
+	sess, ok := p.sessions[proxySID]
+	if !ok {
+		p.mu.Unlock()
+		return nil, "", fmt.Errorf("unknown sessionId %q", proxySID)
+	}
+	curModel := sess.activeModel
+	curThought := sess.activeThoughtLevel
+	curMode := sess.activeMode
+	newParamsCopy := make(map[string]json.RawMessage, len(sess.newParams))
+	for k, v := range sess.newParams {
+		newParamsCopy[k] = v
+	}
+	p.mu.Unlock()
+
+	if _, hasCwd := newParamsCopy["cwd"]; !hasCwd {
+		newParamsCopy["cwd"], _ = json.Marshal(".")
+	}
+	if _, hasMcp := newParamsCopy["mcpServers"]; !hasMcp {
+		newParamsCopy["mcpServers"] = json.RawMessage("[]")
+	}
+
+	newBackend, err := p.ensureBackend(ctx, nextProfile, true)
+	if err != nil {
+		return nil, "", err
+	}
+
+	if oldBackend != nil && oldBackendSID != "" {
+		closeParams, _ := json.Marshal(map[string]string{"sessionId": oldBackendSID})
+		closeCtx, cancelClose := context.WithTimeout(ctx, oldSessionCloseWait)
+		_, _, _ = oldBackend.Call(closeCtx, "session/close", closeParams)
+		cancelClose()
+	}
+	p.mu.Lock()
+	delete(p.backendToProxy, backendSessionKey{profileName: oldProfile, backendSessionID: oldBackendSID})
+	p.mu.Unlock()
+	p.releaseBackend(oldProfile)
+
+	newResRaw, usedResume, rpcErr, callErr := p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, nextProfile, oldProfile, oldBackendSID, newParamsCopy)
+	if !usedResume {
+		newParamsBytes, _ := json.Marshal(newParamsCopy)
+		newResRaw, rpcErr, callErr = newBackend.Call(ctx, "session/new", newParamsBytes)
+	}
+	if callErr != nil {
+		p.releaseBackend(nextProfile)
+		return nil, "", callErr
+	}
+	if rpcErr != nil {
+		p.releaseBackend(nextProfile)
+		return nil, "", fmt.Errorf("%s", rpcErr.Message)
+	}
+
+	newResMap, parseErr := decodeObjectMap(newResRaw)
+	if parseErr != nil {
+		p.releaseBackend(nextProfile)
+		return nil, "", parseErr
+	}
+	newBackendSID := decodeStringField(newResMap["sessionId"])
+	if newBackendSID == "" && usedResume {
+		newBackendSID = oldBackendSID
+	}
+	if newBackendSID == "" {
+		p.releaseBackend(nextProfile)
+		return nil, "", fmt.Errorf("profile %q session/new response missing sessionId", nextProfile)
+	}
+
+	p.mu.Lock()
+	p.backendToProxy[backendSessionKey{profileName: nextProfile, backendSessionID: newBackendSID}] = proxySID
+	p.mu.Unlock()
+
+	newBackendCfgOpts := newResMap["configOptions"]
+	newModel, newThought, newMode := extractModelAndSettings(newBackendCfgOpts)
+	newBackendCfgOpts = p.syncSettingIfDifferent(ctx, newBackend, newBackendSID, "model", curModel, newModel, newBackendCfgOpts)
+	newBackendCfgOpts = p.syncSettingIfDifferent(ctx, newBackend, newBackendSID, "thought_level", curThought, newThought, newBackendCfgOpts)
+	newBackendCfgOpts = p.syncSettingIfDifferent(ctx, newBackend, newBackendSID, "mode", curMode, newMode, newBackendCfgOpts)
+	finalModel, finalThought, finalMode := extractModelAndSettings(newBackendCfgOpts)
+
+	var newSel, effectiveModel string
+	var autoApprove, quotaFallback bool
+	p.mu.Lock()
+	if cur, exists := p.sessions[proxySID]; exists {
+		cur.profileName = nextProfile
+		if !profile.IsAuto(cur.selection) {
+			cur.selection = nextProfile
+		}
+		cur.backendSessionID = newBackendSID
+		cur.diskProfile = nextProfile
+		cur.diskSessionID = newBackendSID
+		p.sessionOwners[newBackendSID] = nextProfile
+		cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
+		if finalModel != "" {
+			cur.activeModel = finalModel
+		}
+		if finalThought != "" {
+			cur.activeThoughtLevel = finalThought
+		}
+		if finalMode != "" {
+			cur.activeMode = finalMode
+		}
+		newSel = cur.selection
+		effectiveModel = cur.activeModel
+		autoApprove = cur.autoApprove
+		quotaFallback = cur.quotaFallback
+	}
+	p.mu.Unlock()
+
+	profOpt := p.buildProfileOptionFast(newSel, nextProfile, effectiveModel)
+	merged := p.mergeProxyConfigOptions(newBackendCfgOpts, profOpt, autoApprove, quotaFallback)
+	p.emitConfigOptionUpdate(proxySID, merged)
+	return newBackend, newBackendSID, nil
+}
+
+func (p *Proxy) emitAgentTextNotice(proxySID, text string) {
+	if proxySID == "" || text == "" {
+		return
+	}
+	notifParams, err := json.Marshal(map[string]any{
+		"sessionId": proxySID,
+		"update": map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content": map[string]any{
+				"type": "text",
+				"text": text,
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	_ = p.out.WriteMessage(&RPCMessage{
+		JSONRPC: "2.0",
+		Method:  "session/update",
+		Params:  notifParams,
+	})
 }
 
 func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
@@ -2174,6 +2621,7 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 	var selection string
 	var profileName string
 	var model string
+	var autoApprove, quotaFallback bool
 
 	if proxySID != "" {
 		if msg.Method != "session/cancel" || canonicalIDKey(msg.ID) != "" {
@@ -2187,6 +2635,8 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 			selection = snap.selection
 			profileName = snap.profileName
 			model = snap.activeModel
+			autoApprove = snap.autoApprove
+			quotaFallback = snap.quotaFallback
 			if backendSID != "" {
 				backend = p.getLiveBackend(profileName)
 			}
@@ -2262,7 +2712,7 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 		if resMap, mErr := decodeObjectMap(result); mErr == nil {
 			if rawOpts, hasOpts := resMap["configOptions"]; hasOpts {
 				profOpt := p.buildProfileOptionFast(selection, profileName, model)
-				resMap["configOptions"] = injectProfileOption(rawOpts, profOpt)
+				resMap["configOptions"] = p.mergeProxyConfigOptions(rawOpts, profOpt, autoApprove, quotaFallback)
 				if updated, uErr := json.Marshal(resMap); uErr == nil {
 					result = updated
 				}
@@ -2282,12 +2732,18 @@ func (p *Proxy) onBackendMessage(profileName string, msg *RPCMessage) {
 
 	var proxySID string
 	var hasSession bool
+	var autoApprove bool
 	if backendSID != "" {
 		p.mu.Lock()
 		proxySID, hasSession = p.backendToProxy[backendSessionKey{
 			profileName:      profileName,
 			backendSessionID: backendSID,
 		}]
+		if hasSession {
+			if s := p.sessions[proxySID]; s != nil {
+				autoApprove = s.autoApprove
+			}
+		}
 		p.mu.Unlock()
 
 		if !hasSession {
@@ -2298,6 +2754,23 @@ func (p *Proxy) onBackendMessage(profileName string, msg *RPCMessage) {
 				}
 			}
 			return
+		}
+	}
+
+	if isReq && hasSession && autoApprove && msg.Method == "session/request_permission" {
+		if optionID, ok := selectAutoApproveOptionID(msg.Params); ok {
+			if b := p.getLiveBackend(profileName); b != nil {
+				resRaw, err := json.Marshal(map[string]any{
+					"outcome": map[string]string{
+						"outcome":  "selected",
+						"optionId": optionID,
+					},
+				})
+				if err == nil {
+					_ = b.Respond(msg.ID, resRaw, nil)
+					return
+				}
+			}
 		}
 	}
 
@@ -2339,7 +2812,60 @@ func (p *Proxy) onBackendMessage(profileName string, msg *RPCMessage) {
 	})
 }
 
+func selectAutoApproveOptionID(params json.RawMessage) (string, bool) {
+	var req struct {
+		Options []struct {
+			OptionID string `json:"optionId"`
+			Kind     string `json:"kind"`
+			Name     string `json:"name"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil || len(req.Options) == 0 {
+		return "", false
+	}
+	var allowAlways, allowOther, fallbackID string
+	for _, opt := range req.Options {
+		if opt.OptionID == "" {
+			continue
+		}
+		lowerKind := strings.ToLower(strings.TrimSpace(opt.Kind))
+		switch lowerKind {
+		case "allow_once":
+			return opt.OptionID, true
+		case "allow_always":
+			if allowAlways == "" {
+				allowAlways = opt.OptionID
+			}
+		default:
+			if strings.HasPrefix(lowerKind, "allow") && allowOther == "" {
+				allowOther = opt.OptionID
+			}
+		}
+		lowerID := strings.ToLower(opt.OptionID)
+		if fallbackID == "" &&
+			(strings.Contains(lowerID, "allow") || strings.Contains(lowerID, "proceed")) &&
+			!strings.Contains(lowerID, "reject") &&
+			!strings.Contains(lowerID, "deny") &&
+			!strings.Contains(lowerID, "cancel") {
+			fallbackID = opt.OptionID
+		}
+	}
+	if allowAlways != "" {
+		return allowAlways, true
+	}
+	if allowOther != "" {
+		return allowOther, true
+	}
+	if fallbackID != "" {
+		return fallbackID, true
+	}
+	return "", false
+}
+
 func (p *Proxy) maybeInjectConfigOptionUpdate(proxySID string, params json.RawMessage) json.RawMessage {
+	if !bytes.Contains(params, []byte(`"config_option_update"`)) {
+		return params
+	}
 	paramsMap, err := decodeObjectMap(params)
 	if err != nil {
 		return params
@@ -2365,7 +2891,7 @@ func (p *Proxy) maybeInjectConfigOptionUpdate(proxySID string, params json.RawMe
 
 	p.mu.Lock()
 	var sel, prof, effectiveModel string
-	var isPending bool
+	var isPending, autoApprove, quotaFallback bool
 	if sess, exists := p.sessions[proxySID]; exists {
 		sess.lastBackendConfigOptions = append(json.RawMessage(nil), rawCfgOpts...)
 		if newModel != "" {
@@ -2381,16 +2907,21 @@ func (p *Proxy) maybeInjectConfigOptionUpdate(proxySID string, params json.RawMe
 		prof = sess.profileName
 		effectiveModel = sess.activeModel
 		isPending = sess.pending != nil
+		autoApprove = sess.autoApprove
+		quotaFallback = sess.quotaFallback
 	}
 	p.mu.Unlock()
 
-	profOpt := p.buildProfileOptionFast(sel, prof, effectiveModel)
+	profOpt, stale := p.buildProfileOption(sel, prof, effectiveModel, true)
+	if stale {
+		p.spawnQuotaRefresh(proxySID, false)
+	}
 	baseOpts := rawCfgOpts
 	if isPending {
 		profOpt = markProfileOptionSwitching(profOpt, prof)
 		baseOpts = markModelOptionSwitching(baseOpts)
 	}
-	updateMap["configOptions"] = injectProfileOption(baseOpts, profOpt)
+	updateMap["configOptions"] = p.mergeProxyConfigOptions(baseOpts, profOpt, autoApprove, quotaFallback)
 	encodedUpdate, err := json.Marshal(updateMap)
 	if err != nil {
 		return params
@@ -2403,8 +2934,42 @@ func (p *Proxy) maybeInjectConfigOptionUpdate(proxySID string, params json.RawMe
 	return encodedParams
 }
 
+func (p *Proxy) getEnabledProfilesCached(memOnly bool) ([]string, bool) {
+	p.mu.Lock()
+	cached := p.cachedProfiles
+	fresh := len(cached) > 0 && time.Since(p.cachedProfilesAt) < profileListCacheTTL
+	if fresh || (memOnly && len(cached) > 0) {
+		out := make([]string, len(cached))
+		copy(out, cached)
+		p.mu.Unlock()
+		return out, !fresh
+	}
+	p.mu.Unlock()
+
+	list, err := p.cfg.Catalog.ListEnabledProfiles()
+	if err != nil {
+		if len(cached) > 0 {
+			out := make([]string, len(cached))
+			copy(out, cached)
+			return out, true
+		}
+		return nil, false
+	}
+
+	p.mu.Lock()
+	p.cachedProfiles = append([]string(nil), list...)
+	p.cachedProfilesAt = time.Now()
+	p.mu.Unlock()
+	return list, false
+}
+
 func (p *Proxy) buildProfileOptionFast(selection, resolvedProfile, modelName string) ConfigOption {
-	profiles, _ := p.cfg.Catalog.ListEnabledProfiles()
+	opt, _ := p.buildProfileOption(selection, resolvedProfile, modelName, false)
+	return opt
+}
+
+func (p *Proxy) buildProfileOption(selection, resolvedProfile, modelName string, memOnly bool) (ConfigOption, bool) {
+	profiles, stale := p.getEnabledProfilesCached(memOnly)
 	quotas := make(map[string]*QuotaSnapshot, len(profiles))
 
 	var memCache map[string]*QuotaSnapshot
@@ -2417,28 +2982,69 @@ func (p *Proxy) buildProfileOptionFast(selection, resolvedProfile, modelName str
 	}
 	p.mu.Unlock()
 
-	for _, name := range profiles {
+	var loadedFromDisk map[string]*QuotaSnapshot
+	lookupQuota := func(name string) *QuotaSnapshot {
 		if memCache != nil && memCache[name] != nil && (memCache[name].Fraction5H >= 0 || memCache[name].FractionWeekly >= 0) {
-			quotas[name] = memCache[name]
-		} else if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil && (snap.Fraction5H >= 0 || snap.FractionWeekly >= 0) {
-			quotas[name] = snap
-		} else if memCache != nil && memCache[name] != nil {
-			quotas[name] = memCache[name]
-		} else if snap != nil {
-			quotas[name] = snap
+			return memCache[name]
+		}
+		if !memOnly {
+			if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil && (snap.Fraction5H >= 0 || snap.FractionWeekly >= 0) {
+				if loadedFromDisk == nil {
+					loadedFromDisk = make(map[string]*QuotaSnapshot)
+				}
+				loadedFromDisk[name] = snap
+				return snap
+			}
+		}
+		if memCache != nil && memCache[name] != nil {
+			return memCache[name]
+		}
+		if !memOnly {
+			if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil {
+				if loadedFromDisk == nil {
+					loadedFromDisk = make(map[string]*QuotaSnapshot)
+				}
+				loadedFromDisk[name] = snap
+				return snap
+			}
+		}
+		return nil
+	}
+
+	for _, name := range profiles {
+		if q := lookupQuota(name); q != nil {
+			quotas[name] = q
 		}
 	}
 	if resolvedProfile != "" && quotas[resolvedProfile] == nil {
-		if memCache != nil && memCache[resolvedProfile] != nil && (memCache[resolvedProfile].Fraction5H >= 0 || memCache[resolvedProfile].FractionWeekly >= 0) {
-			quotas[resolvedProfile] = memCache[resolvedProfile]
-		} else if snap := p.cfg.Catalog.GetFastQuota(resolvedProfile, modelName); snap != nil {
-			quotas[resolvedProfile] = snap
-		} else if memCache != nil && memCache[resolvedProfile] != nil {
-			quotas[resolvedProfile] = memCache[resolvedProfile]
+		if q := lookupQuota(resolvedProfile); q != nil {
+			quotas[resolvedProfile] = q
 		}
 	}
 
-	return BuildProfileConfigOption(selection, resolvedProfile, modelName, profiles, quotas)
+	if len(loadedFromDisk) > 0 {
+		p.mu.Lock()
+		if p.quotaCache[modelName] == nil {
+			p.quotaCache[modelName] = make(map[string]*QuotaSnapshot, len(loadedFromDisk))
+		}
+		for k, v := range loadedFromDisk {
+			if existing := p.quotaCache[modelName][k]; existing == nil || (existing.Fraction5H < 0 && existing.FractionWeekly < 0) {
+				p.quotaCache[modelName][k] = v
+			}
+		}
+		p.mu.Unlock()
+	}
+
+	return BuildProfileConfigOption(selection, resolvedProfile, modelName, profiles, quotas), stale
+}
+
+func (p *Proxy) mergeProxyConfigOptions(rawBackendOpts json.RawMessage, profOpt ConfigOption, autoApprove, quotaFallback bool) json.RawMessage {
+	return injectProxyConfigOptions(
+		rawBackendOpts,
+		profOpt,
+		BuildAutoApproveConfigOption(autoApprove),
+		BuildQuotaFallbackConfigOption(quotaFallback),
+	)
 }
 
 func (p *Proxy) getRunCtx() context.Context {
@@ -2477,6 +3083,8 @@ func (p *Proxy) refreshSessionQuotas(ctx context.Context, proxySID string, force
 	var toFetch []string
 
 	p.mu.Lock()
+	p.cachedProfiles = append([]string(nil), profiles...)
+	p.cachedProfilesAt = time.Now()
 	for _, name := range profiles {
 		force := forceActive && name == snap.profileName
 		last, ok := p.lastRefreshAt[name]
@@ -2532,6 +3140,8 @@ func (p *Proxy) refreshSessionQuotas(ctx context.Context, proxySID string, force
 	isPending := cur.pending != nil
 	lastErr := cur.lastSwitchErr
 	hasActiveSID := cur.backendSessionID != ""
+	autoApprove := cur.autoApprove
+	quotaFallback := cur.quotaFallback
 	rawBackendOpts := append(json.RawMessage(nil), cur.lastBackendConfigOptions...)
 	p.mu.Unlock()
 
@@ -2562,7 +3172,7 @@ func (p *Proxy) refreshSessionQuotas(ctx context.Context, proxySID string, force
 	} else if lastErr != nil && !hasActiveSID {
 		profOpt = markProfileOptionFailed(profOpt, prof, lastErr)
 	}
-	merged := injectProfileOption(baseOpts, profOpt)
+	merged := p.mergeProxyConfigOptions(baseOpts, profOpt, autoApprove, quotaFallback)
 	p.emitConfigOptionUpdate(proxySID, merged)
 }
 

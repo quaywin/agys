@@ -81,24 +81,49 @@ func canonicalIDKey(raw json.RawMessage) string {
 	return trimmed
 }
 
-// extractSessionID extracts the top-level "sessionId" string from a JSON object payload.
+// extractSessionID extracts the top-level "sessionId" string from a JSON object payload,
+// streaming top-level keys so it returns immediately once "sessionId" is seen.
 func extractSessionID(raw json.RawMessage) string {
-	if len(bytes.TrimSpace(raw)) == 0 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return ""
 	}
-	var obj struct {
-		SessionID string `json:"sessionId"`
-	}
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return ""
 	}
-	return obj.SessionID
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return ""
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key == "sessionId" {
+			var sid string
+			if err := dec.Decode(&sid); err != nil {
+				return ""
+			}
+			return sid
+		}
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
+		}
+	}
+	return ""
 }
 
 // rewriteSessionID replaces top-level "sessionId" when it matches `from` (or unconditionally if `from` is empty)
 // while preserving all other fields verbatim.
 func rewriteSessionID(raw json.RawMessage, from, to string) json.RawMessage {
-	if len(bytes.TrimSpace(raw)) == 0 || to == "" {
+	if len(bytes.TrimSpace(raw)) == 0 || to == "" || (from != "" && from == to) {
 		return raw
 	}
 	var m map[string]json.RawMessage

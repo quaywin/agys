@@ -25,6 +25,13 @@ const (
 	demotedThoughtLevelCategory = "_thought_level"
 	// ProfileConfigName is the display label of the profile selector.
 	ProfileConfigName = "Profile"
+
+	// AutoApproveConfigOptionID controls whether session/request_permission prompts are auto-approved.
+	AutoApproveConfigOptionID   = "agys_auto_approve"
+	AutoApproveConfigCategory   = "_agys_auto_approve"
+	// QuotaFallbackConfigOptionID controls automatic cross-profile migration on quota/rate-limit errors.
+	QuotaFallbackConfigOptionID = "agys_quota_fallback"
+	QuotaFallbackConfigCategory = "_agys_quota_fallback"
 )
 
 // ConfigSelectOption represents an individual item in an ACP select configOption.
@@ -590,22 +597,95 @@ func markModelOptionSwitching(rawConfigOptions json.RawMessage) json.RawMessage 
 	return out
 }
 
+// BuildAutoApproveConfigOption builds the Agent Options select control for thread-level auto-approval.
+func BuildAutoApproveConfigOption(enabled bool) ConfigOption {
+	val := "off"
+	if enabled {
+		val = "on"
+	}
+	return ConfigOption{
+		ID:           AutoApproveConfigOptionID,
+		Name:         "Auto-Approve",
+		Description:  "Auto-approve tool permission prompts in this thread",
+		Category:     AutoApproveConfigCategory,
+		Type:         "select",
+		CurrentValue: val,
+		Options: []ConfigSelectOption{
+			{
+				Value:       "off",
+				Name:        "Off (Follow Mode)",
+				Description: "Use active Mode and Zed permission prompts",
+			},
+			{
+				Value:       "on",
+				Name:        "On (Approve All)",
+				Description: "Automatically approve all tool permission requests in this thread",
+			},
+		},
+	}
+}
+
+// BuildQuotaFallbackConfigOption builds the Agent Options select control for automatic quota fallback.
+func BuildQuotaFallbackConfigOption(enabled bool) ConfigOption {
+	val := "off"
+	if enabled {
+		val = "on"
+	}
+	return ConfigOption{
+		ID:           QuotaFallbackConfigOptionID,
+		Name:         "Quota Fallback",
+		Description:  "Automatically switch to another profile with remaining quota if a turn hits a quota/rate limit",
+		Category:     QuotaFallbackConfigCategory,
+		Type:         "select",
+		CurrentValue: val,
+		Options: []ConfigSelectOption{
+			{
+				Value:       "off",
+				Name:        "Off",
+				Description: "Stay on the selected profile if quota is exhausted",
+			},
+			{
+				Value:       "on",
+				Name:        "Auto Switch",
+				Description: "Migrate conversation to the highest-quota profile and retry once",
+			},
+		},
+	}
+}
+
 // injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array,
 // demoting any backend thought_level option to `_thought_level` so Profile owns the visible slot.
 func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
+	return injectProxyConfigOptions(rawConfigOptions, profOpt)
+}
+
+// injectProxyConfigOptions appends or replaces proxy-managed config options (Profile + extraOpts)
+// inside rawConfigOptions while demoting any backend thought_level option to `_thought_level`.
+func injectProxyConfigOptions(rawConfigOptions json.RawMessage, profOpt ConfigOption, extraOpts ...ConfigOption) json.RawMessage {
 	var items []json.RawMessage
 	if len(rawConfigOptions) > 0 && string(rawConfigOptions) != "null" {
 		_ = json.Unmarshal(rawConfigOptions, &items)
 	}
 
+	stripIDs := map[string]bool{
+		ProfileConfigOptionID:       true,
+		AutoApproveConfigOptionID:   true,
+		QuotaFallbackConfigOptionID: true,
+	}
+	for _, opt := range extraOpts {
+		if opt.ID != "" {
+			stripIDs[opt.ID] = true
+		}
+	}
+
 	demotedCatJSON, _ := json.Marshal(demotedThoughtLevelCategory)
-	filtered := make([]json.RawMessage, 0, len(items)+1)
+	filtered := make([]json.RawMessage, 0, len(items)+1+len(extraOpts))
 	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal(item, &obj) == nil && obj != nil {
 			id := decodeStringField(obj["id"])
 			cat := decodeStringField(obj["category"])
-			if id == ProfileConfigOptionID {
+			if stripIDs[id] {
 				continue
 			}
 			if id == "thought_level" || cat == ProfileConfigCategory {
@@ -624,6 +704,14 @@ func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption)
 		return rawConfigOptions
 	}
 	filtered = append(filtered, encoded)
+
+	for _, opt := range extraOpts {
+		extraEncoded, mErr := json.Marshal(opt)
+		if mErr != nil {
+			return rawConfigOptions
+		}
+		filtered = append(filtered, extraEncoded)
+	}
 
 	out, err := json.Marshal(filtered)
 	if err != nil {
@@ -646,7 +734,7 @@ func extractModelAndSettings(rawConfigOptions json.RawMessage) (model, thoughtLe
 		return "", "", ""
 	}
 	for _, opt := range opts {
-		if opt.ID == ProfileConfigOptionID {
+		if opt.ID == ProfileConfigOptionID || opt.ID == AutoApproveConfigOptionID || opt.ID == QuotaFallbackConfigOptionID {
 			continue
 		}
 		switch {
