@@ -16,13 +16,14 @@ import (
 
 func parseAcpFlags(args []string) (directMode bool, filteredArgs []string) {
 	filteredArgs = make([]string, 0, len(args))
-	for _, a := range args {
+	for i, a := range args {
+		if a == "--" {
+			filteredArgs = append(filteredArgs, args[i:]...)
+			break
+		}
 		switch a {
 		case "--direct", "--no-proxy":
 			directMode = true
-		case "--login":
-			directMode = true
-			filteredArgs = append(filteredArgs, a)
 		default:
 			filteredArgs = append(filteredArgs, a)
 		}
@@ -30,45 +31,61 @@ func parseAcpFlags(args []string) (directMode bool, filteredArgs []string) {
 	return directMode, filteredArgs
 }
 
+func resolveAcpInvocation(args []string) (profileName string, directMode bool, filteredArgs []string, err error) {
+	directMode, remaining := parseAcpFlags(args)
+	if len(remaining) > 0 {
+		first := remaining[0]
+		if !strings.HasPrefix(first, "-") {
+			if profile.IsAuto(first) {
+				profileName = profile.AutoProfileKeyword
+				filteredArgs = remaining[1:]
+			} else {
+				exists, _, existsErr := profile.Exists(first)
+				if existsErr != nil {
+					return "", false, nil, existsErr
+				}
+				if !exists {
+					return "", false, nil, fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", first, first)
+				}
+				profileName = first
+				filteredArgs = remaining[1:]
+			}
+		} else {
+			filteredArgs = remaining
+		}
+	}
+
+	if profileName == "" {
+		defaultProf, defErr := resolveDefaultProfile()
+		if defErr != nil {
+			return "", false, nil, defErr
+		}
+		if defaultProf == "" {
+			profileName = profile.AutoProfileKeyword
+		} else {
+			profileName = defaultProf
+		}
+	}
+
+	// Explicit profiles run directly without the multiplexing proxy so client
+	// configOptions persistence cannot override or switch the requested profile.
+	if !profile.IsAuto(profileName) {
+		directMode = true
+	}
+
+	return profileName, directMode, filteredArgs, nil
+}
+
 var acpCmd = &cobra.Command{
 	Use:                "acp [profile_name] [flags]",
 	Short:              "Start the Agent Client Protocol (ACP) server with profile isolation",
-	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Injects a native Profile + Quota selector into ACP configOptions by default (use --direct to bypass the proxy). Supports profile auto-selection (agys acp auto) to dynamically pick the profile with the highest remaining quota.`,
+	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Explicit profile invocations (agys acp <profile>) run directly locked to that profile. Auto mode (agys acp auto) uses the multiplexing proxy with dynamic quota selection and an inline Profile + Quota selector (use --direct to bypass the proxy).`,
 	DisableFlagParsing: true,
 	ValidArgsFunction:  CompleteProfileNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		var profileName string
-		var passThroughArgs []string
-
-		if len(args) > 0 {
-			first := args[0]
-			if first == "-h" || first == "--help" {
-				return cmd.Help()
-			}
-			if !strings.HasPrefix(first, "-") {
-				exists, _, _ := profile.Exists(first)
-				if !exists && !profile.IsAuto(first) {
-					return fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", first, first)
-				}
-				profileName = first
-				passThroughArgs = args[1:]
-			} else {
-				passThroughArgs = args
-			}
-		}
-
-		directMode, filteredArgs := parseAcpFlags(passThroughArgs)
-
-		if profileName == "" {
-			defaultProf, err := resolveDefaultProfile()
-			if err != nil {
-				return err
-			}
-			if defaultProf == "" {
-				profileName = profile.AutoProfileKeyword
-			} else {
-				profileName = defaultProf
-			}
+		profileName, directMode, filteredArgs, err := resolveAcpInvocation(args)
+		if err != nil {
+			return err
 		}
 
 		baseCtx := cmd.Context()

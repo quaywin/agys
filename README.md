@@ -62,7 +62,7 @@ herdr plugin install quaywin/agys
 | **Herdr Multi-Agent** | `agys run <profile>` | Socket RPC & Lifecycle Hooks | 3-row sidebar telemetry, rich title countdowns, 0ms context tracking, per-pane isolation |
 | **Antigravity CLI (`agy`)** | `agys run <profile>` | `$HOME` Override | Isolated terminal sessions, real-time 5h/weekly quota tracking, auto-failover, session resume |
 | **Antigravity IDE** | `agys ide <profile>` | `--user-data-dir` | Parallel multi-window IDE sessions, independent logged-in accounts, smart auto-selection |
-| **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | JSON-RPC 2.0 Multiplexing Proxy | Inline Profile/Quota dropdown, cross-profile thread history, Auto-Approve, Quota Fallback, crash auto-recovery |
+| **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | Direct Lock (`<profile>`) / Proxy (`auto`) | Explicit profile runs directly locked to that account; `auto` uses JSON-RPC 2.0 Proxy with Profile/Quota dropdown, Auto-Approve, Quota Fallback |
 | **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain Sync | macOS Keychain OAuth sync, process cleanup, confirmation prompts, auto-seeding |
 | **Antigravity Remote** | `agys remote <profile>` | Detached Daemon / Cloud Relay | Headless daemon, auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
 | **Remote Server (SSH)** | `agys ssh <host>` | SSH API Reverse Tunnel | 0.1s token sync, remote agent auto-bootstrap, datacenter IP geo-block bypass |
@@ -280,20 +280,20 @@ Start the **Agent Client Protocol (ACP)** stdio JSON-RPC multiplexing proxy to i
   * **Quota Fallback (`agys_quota_fallback`)**: Automatically migrate the conversation to the highest-quota profile and retry once when a turn hits a quota or rate-limit error.
 * **Lazy Async Switching & Crash Recovery**: Profile switches return immediately (`⏳` / `⚠️` indicators) while the target backend initializes and migrates history in the background; crashed backend processes auto-recover and resume the active session.
 * **Cross-Profile Thread History & Cleanup**: Aggregates `session/list` across all enabled profiles, supports `session/load`, `session/resume`, and `session/fork` (automatically migrating conversations on mid-thread profile switches), and prunes empty draft threads.
-* **Direct Bypass**: Pass `--direct`, `--no-proxy`, or `--login` to bypass the proxy and talk directly to `agy acp`.
+* **Direct Mode**: Explicit profiles (`agys acp <profile>`, or bare `agys acp` when `agys use <profile>` is set) automatically lock to that profile and connect directly to `agy acp` without the proxy; for `auto` mode, pass `--direct` or `--no-proxy` to bypass the proxy.
 
 ```bash
 # Start ACP stdio server with auto quota profile selection + Profile/Quota dropdown (recommended for IDEs)
 agys acp auto
 
-# Start ACP server for a specific initial profile (still switchable via UI dropdown)
+# Start ACP server locked directly to a specific profile (bypasses proxy)
 agys acp work
 
 # Pass ACP flags directly (e.g. auto-approve tool execution permissions)
 agys acp auto --dangerously-skip-permissions
 
-# Bypass the ACP proxy and connect directly to agy acp
-agys acp work --direct
+# Bypass the ACP proxy in auto mode and connect directly to agy acp
+agys acp auto --direct
 ```
 
 #### Editor Configuration Examples
