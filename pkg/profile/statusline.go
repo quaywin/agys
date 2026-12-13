@@ -461,6 +461,15 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 		}
 	}
 
+	// 3. Cold-cache fallback (e.g. brand new profile right after login in `agys add` before quota_cache.json exists)
+	if quotaDetails == nil && currentProfile != "" && HasProfileToken(currentProfile) {
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, 2*time.Second)
+		if fetched, fetchErr := GetProfileFullQuotaDetailsForModel(fetchCtx, currentProfile, activeModel); fetchErr == nil && fetched != nil {
+			quotaDetails = fetched
+		}
+		fetchCancel()
+	}
+
 	// Format high-contrast real-time telemetry string for Antigravity CLI footer
 	useColor := os.Getenv("NO_COLOR") == ""
 	ctxPct := int(ctxUsedPct + 0.5)

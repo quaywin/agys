@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1036,5 +1038,75 @@ func TestParsePayloadQuota_OmittedRemainingFraction(t *testing.T) {
 	detailsZero := parsePayloadQuota(payloadZero.Quota, "gemini-4-hydrogen")
 	if detailsZero == nil || detailsZero.Fraction5H != 0.0 {
 		t.Errorf("expected explicit remaining_fraction: 0 to parse as 0.0, got %+v", detailsZero)
+	}
+}
+
+func TestHandleStatusLine_ColdCacheLiveFetch(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("AGYS_PROFILE", "cold-prof")
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("NO_COLOR", "1")
+
+	profDir, err := Create("cold-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-cold","refresh_token":"ref-cold","expiry":%q},"unified":true}`, time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	if err := SaveCachedProjectID("cold-prof", "proj-cold"); err != nil {
+		t.Fatalf("SaveCachedProjectID failed: %v", err)
+	}
+
+	apiCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"groups": [
+				{
+					"displayName": "Gemini Models",
+					"buckets": [
+						{"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.88, "resetTime": "2099-01-01T00:00:00Z"},
+						{"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.95, "resetTime": "2099-01-07T00:00:00Z"}
+					]
+				}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	origQuotaURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origQuotaURL })
+
+	// First call with no quota_cache.json and no quota in payload triggers a single cold live fetch
+	payloadJSON := `{"model":{"id":"gemini-4-hydrogen"},"effort":"high"}`
+	var out1 bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payloadJSON), &out1, nil); err != nil {
+		t.Fatalf("First HandleStatusLine failed: %v", err)
+	}
+	line1 := out1.String()
+	if !strings.Contains(line1, "[cold-prof]") || !strings.Contains(line1, "88%") || !strings.Contains(line1, "95%") {
+		t.Errorf("expected cold HandleStatusLine output to include [cold-prof], 88%%, and 95%%, got: %q", line1)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected 1 cold API call, got %d", apiCalls)
+	}
+
+	// Second call should hit populated quota_cache.json with 0 extra API calls
+	var out2 bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payloadJSON), &out2, nil); err != nil {
+		t.Fatalf("Second HandleStatusLine failed: %v", err)
+	}
+	if apiCalls != 1 {
+		t.Errorf("expected 0 extra API calls on warm cache, got %d total", apiCalls)
 	}
 }

@@ -133,6 +133,9 @@ func TestAddCmd_ExistingAuthenticatedProfile_Unified(t *testing.T) {
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	t.Setenv("HERDR_PANE_ID", "")
 
 	profName := "existing-unified-profile"
 	pDir, err := profile.Create(profName)
@@ -163,6 +166,9 @@ func TestAddCmd_UnifiedAuthSavesProfile(t *testing.T) {
 	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_SOCKET_PATH", "")
+	t.Setenv("HERDR_PANE_ID", "")
 
 	// Place a fake `agy` binary in <tempHome>/.local/bin so GetAgyPath/SanitizeProfilePath picks it up
 	fakeBinDir := filepath.Join(tempHome, ".local", "bin")
@@ -205,5 +211,13 @@ exit 0
 		if err != nil || !strings.Contains(string(data), "uni-access") {
 			t.Errorf("expected unified token synced at %s, got %q (err=%v)", p, string(data), err)
 		}
+	}
+	settingsPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "settings.json")
+	settingsData, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatalf("expected settings.json at %s to exist even outside Herdr: %v", settingsPath, err)
+	}
+	if !strings.Contains(string(settingsData), "agys statusline-hook") {
+		t.Errorf("expected settings.json to configure statusLine hook, got: %s", string(settingsData))
 	}
 }

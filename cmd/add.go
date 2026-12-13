@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 
@@ -32,6 +33,7 @@ var addCmd = &cobra.Command{
 			fmt.Printf("Profile %q exists but is not authenticated (%s).\n", profileName, profileDir)
 			createdDir = profileDir
 			_ = profile.EnsureKeychain(createdDir)
+			_ = profile.SyncStatusLineSettings(createdDir)
 			_ = profile.SyncHerdrIntegration(createdDir)
 			_ = profile.EnsureGitConfig(createdDir)
 			_ = profile.EnsureGlobalSkills(createdDir)
@@ -45,6 +47,18 @@ var addCmd = &cobra.Command{
 			fmt.Printf("Profile directory created at: %s\n", createdDir)
 		}
 
+		_ = profile.SyncStatusLineSettings(createdDir)
+		_ = profile.SyncTrustedWorkspaces()
+
+		if profile.IsInHerdrEnvironment() {
+			_ = profile.SyncHerdrIntegration(createdDir)
+			stopWatcher := profile.StartHerdrQuotaWatcher(cmd.Context(), profileName, "")
+			defer func() {
+				stopWatcher()
+				_ = profile.ClearHerdrMetadata(context.Background())
+			}()
+		}
+
 		fmt.Printf("Initiating authentication for profile %q via `agy`...\n\n", profileName)
 
 		runErr := profile.RunCmdWithSignals(cmd.Context(), createdDir)
@@ -53,6 +67,7 @@ var addCmd = &cobra.Command{
 		profile.SyncKeychainTokenToDisk(createdDir, "")
 		_ = profile.SyncAllTokenLocations(createdDir)
 		_ = profile.EnsureOnboardingCompleted(createdDir)
+		_ = profile.SyncStatusLineSettings(createdDir)
 
 		if !profile.HasProfileToken(profileName) {
 			if !exists {

@@ -162,6 +162,7 @@ func Create(name string) (string, error) {
 		return "", fmt.Errorf("failed to create profile directory %s: %w", profileDir, err)
 	}
 	_ = EnsureKeychain(profileDir)
+	_ = SyncStatusLineSettings(profileDir)
 	_ = SyncHerdrIntegration(profileDir)
 	_ = EnsureGitConfig(profileDir)
 	_ = EnsureGlobalSkills(profileDir)
