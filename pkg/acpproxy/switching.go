@@ -73,6 +73,10 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 		return
 	}
 
+	if p.cfg.LockProfile && (req.ConfigID == ProfileConfigOptionID || req.ConfigID == QuotaFallbackConfigOptionID) {
+		p.sendError(msg.ID, -32602, fmt.Sprintf("profile is locked to %q", p.cfg.InitialResolved))
+		return
+	}
 	if req.ConfigID == ProfileConfigOptionID {
 		p.handleSwitchProfile(ctx, msg.ID, req.SessionID, req.Value)
 		return
@@ -82,27 +86,18 @@ func (p *Proxy) handleSetConfigOption(ctx context.Context, msg *RPCMessage) {
 		return
 	}
 
-	if err := p.waitForPendingSwitch(ctx, req.SessionID); err != nil {
-		p.sendError(msg.ID, -32000, err.Error())
-		return
-	}
-
-	snap := p.getSessionSnapshot(req.SessionID)
-	if snap == nil {
-		p.sendError(msg.ID, -32602, fmt.Sprintf("unknown sessionId %q", req.SessionID))
-		return
-	}
-	backend := p.getLiveBackend(snap.profileName)
-	if backend == nil || snap.backendSessionID == "" {
-		if snap.lastSwitchErr != nil {
-			p.sendError(msg.ID, -32000, snap.lastSwitchErr.Error())
+	snap, backend, backendSID, endCall, resErr := p.acquireSessionBackendCall(ctx, req.SessionID)
+	if resErr != nil {
+		if errors.Is(resErr, errUnknownSession) {
+			p.sendError(msg.ID, -32602, resErr.Error())
 		} else {
-			p.sendError(msg.ID, -32000, fmt.Sprintf("backend for profile %q is not active", snap.profileName))
+			p.sendError(msg.ID, -32000, resErr.Error())
 		}
 		return
 	}
+	defer endCall()
 
-	params := rewriteSessionID(msg.Params, req.SessionID, snap.backendSessionID)
+	params := rewriteSessionID(msg.Params, req.SessionID, backendSID)
 	result, rpcErr, callErr := backend.Call(ctx, "session/set_config_option", params)
 	if callErr != nil {
 		p.sendError(msg.ID, -32000, callErr.Error())
@@ -224,6 +219,9 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	sess.switching = true
 	curProfile := sess.profileName
 	curBackendSID := sess.backendSessionID
+	curDiskProfile := sess.diskProfile
+	curDiskSID := sess.diskSessionID
+	curHibernated := sess.hibernated
 	hasHistory := sess.hasHistory
 	curPending := sess.pending
 	curBackendCfgOpts := append(json.RawMessage(nil), sess.lastBackendConfigOptions...)
@@ -269,8 +267,8 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	}
 
 	// Same backend profile: just update selection label ("auto" <-> explicit name),
-	// unless a prior switch left this session with no active backend and no pending switch.
-	if targetProfile == curProfile && (curBackendSID != "" || curPending != nil) {
+	// unless a prior switch or hibernation left this session with no active backend and no pending switch.
+	if targetProfile == curProfile && !curHibernated && (curBackendSID != "" || curPending != nil) {
 		var isPending, autoApprove, quotaFallback bool
 		p.mu.Lock()
 		if cur, exists := p.sessions[proxySID]; exists {
@@ -323,8 +321,8 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		ownedOldProfile := cur.profileName
 		ownedOldSID := cur.backendSessionID
 		var ownedOldBackend Backend
-		if ownedOldSID != "" {
-			if oldEntry, ok := p.backends[ownedOldProfile]; ok {
+		if ownedOldSID != "" && cur.boundBackend != nil {
+			if oldEntry, ok := p.backends[ownedOldProfile]; ok && oldEntry.backend == cur.boundBackend {
 				ownedOldBackend = oldEntry.backend
 			}
 			delete(p.backendToProxy, backendSessionKey{profileName: ownedOldProfile, backendSessionID: ownedOldSID})
@@ -333,6 +331,8 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		cur.profileName = targetProfile
 		cur.selection = value
 		cur.backendSessionID = ""
+		cur.boundBackend = nil
+		cur.hibernated = false
 		cur.pending = ps
 		cur.lastSwitchErr = nil
 		cur.switching = false
@@ -355,11 +355,12 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 		}
 	}
 
-	newBackend, err := p.ensureBackend(ctx, targetProfile, true)
+	newBackend, err := p.ensureBackendWithOptions(ctx, targetProfile, true, true)
 	if err != nil {
 		p.sendError(reqID, -32000, err.Error())
 		return
 	}
+	defer p.endBackendCall(targetProfile, newBackend)
 
 	var newResRaw json.RawMessage
 	var rpcErr *RPCError
@@ -367,54 +368,37 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	var usedResume bool
 	var oldSessionClosed bool
 	var oldReleased bool
+	var srcSID string
 
-	if hasHistory && curBackendSID != "" {
+	if hasHistory && (curBackendSID != "" || (curHibernated && curDiskSID != "")) {
 		// Flush/close the source session and release an idle source backend so SQLite WAL is checkpointed before migrating.
-		if oldBackend != nil {
-			closeParams, _ := json.Marshal(map[string]string{"sessionId": curBackendSID})
-			closeCtx, cancelClose := context.WithTimeout(ctx, oldSessionCloseWait)
-			_, _, _ = oldBackend.Call(closeCtx, "session/close", closeParams)
-			cancelClose()
+		if oldBackend != nil && curBackendSID != "" {
+			p.closeBackendSession(ctx, oldBackend, curBackendSID)
 			oldSessionClosed = true
 		}
-		p.mu.Lock()
-		delete(p.backendToProxy, backendSessionKey{profileName: curProfile, backendSessionID: curBackendSID})
-		p.mu.Unlock()
-		p.releaseBackend(curProfile)
-		oldReleased = true
+		if curBackendSID != "" {
+			p.mu.Lock()
+			delete(p.backendToProxy, backendSessionKey{profileName: curProfile, backendSessionID: curBackendSID})
+			p.mu.Unlock()
+			p.releaseBackendInstance(curProfile, oldBackend)
+			oldReleased = true
+		}
 
-		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, targetProfile, curProfile, curBackendSID, newParamsCopy)
-	}
-
-	if !usedResume {
-		newParamsBytes, _ := json.Marshal(newParamsCopy)
-		newResRaw, rpcErr, callErr = newBackend.Call(ctx, "session/new", newParamsBytes)
-	}
-
-	if callErr != nil {
-		p.releaseBackend(targetProfile)
-		p.sendError(reqID, -32000, fmt.Sprintf("failed to create session on profile %q: %v", targetProfile, callErr))
-		return
-	}
-	if rpcErr != nil {
-		p.releaseBackend(targetProfile)
-		_ = p.out.WriteMessage(&RPCMessage{JSONRPC: "2.0", ID: reqID, Error: rpcErr})
-		return
+		srcProfile := curDiskProfile
+		if srcProfile == "" {
+			srcProfile = curProfile
+		}
+		srcSID = curDiskSID
+		if srcSID == "" {
+			srcSID = curBackendSID
+		}
+		newResRaw, usedResume, rpcErr, callErr = p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, targetProfile, srcProfile, srcSID, newParamsCopy)
 	}
 
-	newResMap, parseErr := decodeObjectMap(newResRaw)
-	if parseErr != nil {
-		p.releaseBackend(targetProfile)
-		p.sendError(reqID, -32603, fmt.Sprintf("invalid session response from profile %q: %v", targetProfile, parseErr))
-		return
-	}
-	newBackendSID := decodeStringField(newResMap["sessionId"])
-	if newBackendSID == "" && usedResume {
-		newBackendSID = curBackendSID
-	}
-	if newBackendSID == "" {
-		p.releaseBackend(targetProfile)
-		p.sendError(reqID, -32603, fmt.Sprintf("profile %q session response missing sessionId", targetProfile))
+	newBackendSID, newResMap, openErr := p.finishOpenOrNewSession(ctx, newBackend, targetProfile, srcSID, usedResume, newResRaw, rpcErr, callErr, newParamsCopy)
+	if openErr != nil {
+		p.releaseBackendInstance(targetProfile, newBackend)
+		p.sendError(reqID, -32000, openErr.Error())
 		return
 	}
 
@@ -431,7 +415,7 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	if !ok {
 		delete(p.backendToProxy, backendSessionKey{profileName: targetProfile, backendSessionID: newBackendSID})
 		p.mu.Unlock()
-		p.releaseBackend(targetProfile)
+		p.closeAndReleaseBackendSession(newBackend, targetProfile, newBackendSID)
 		p.sendError(reqID, -32602, fmt.Sprintf("session %q was closed during switch", proxySID))
 		return
 	}
@@ -443,8 +427,10 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	cur.profileName = targetProfile
 	cur.selection = value
 	cur.backendSessionID = newBackendSID
+	cur.boundBackend = newBackend
 	cur.diskProfile = targetProfile
 	cur.diskSessionID = newBackendSID
+	cur.hibernated = false
 	cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
 	cur.lastSwitchErr = nil
 	cur.switching = false
@@ -463,13 +449,10 @@ func (p *Proxy) handleSwitchProfile(ctx context.Context, reqID json.RawMessage, 
 	p.mu.Unlock()
 
 	if !oldSessionClosed && oldBackend != nil && curBackendSID != "" {
-		closeParams, _ := json.Marshal(map[string]string{"sessionId": curBackendSID})
-		closeCtx, cancelClose := context.WithTimeout(ctx, oldSessionCloseWait)
-		_, _, _ = oldBackend.Call(closeCtx, "session/close", closeParams)
-		cancelClose()
+		p.closeBackendSession(ctx, oldBackend, curBackendSID)
 	}
-	if !oldReleased {
-		p.releaseBackend(curProfile)
+	if !oldReleased && oldBackend != nil && curBackendSID != "" {
+		p.releaseBackendInstance(curProfile, oldBackend)
 	}
 
 	profOpt := p.buildProfileOptionFast(value, targetProfile, effectiveModel)
@@ -542,13 +525,8 @@ func (p *Proxy) runLazySwitch(
 			return
 		}
 		oldCleaned = true
-		if oldBackend != nil {
-			closeParams, _ := json.Marshal(map[string]string{"sessionId": oldBackendSID})
-			closeCtx, cancelClose := context.WithTimeout(context.Background(), oldSessionCloseWait)
-			_, _, _ = oldBackend.Call(closeCtx, "session/close", closeParams)
-			cancelClose()
-		}
-		p.releaseBackend(oldProfile)
+		p.closeBackendSession(p.getRunCtx(), oldBackend, oldBackendSID)
+		p.releaseBackendInstance(oldProfile, oldBackend)
 	}
 	defer cleanupOld()
 
@@ -564,17 +542,18 @@ func (p *Proxy) runLazySwitch(
 		return
 	}
 
-	newBackend, err := p.ensureBackend(swCtx, targetProfile, true)
+	newBackend, err := p.ensureBackendWithOptions(swCtx, targetProfile, true, true)
 	if err != nil {
 		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, err)
 		return
 	}
+	defer p.endBackendCall(targetProfile, newBackend)
 
 	// Safe to tear down the previous profile's backend now that the new backend is initialized.
 	cleanupOld()
 
 	if swCtx.Err() != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, newBackend)
 		return
 	}
 
@@ -612,41 +591,16 @@ func (p *Proxy) runLazySwitch(
 					p.pruneEmptySession(targetProfile, resumedSID, "abandoned lazy-switch resume")
 				}
 			} else {
-				p.releaseBackend(targetProfile)
+				p.releaseBackendInstance(targetProfile, newBackend)
 			}
 			return
 		}
 	}
 
-	if !usedResume {
-		newParamsBytes, _ := json.Marshal(newParamsCopy)
-		newResRaw, rpcErr, callErr = newBackend.Call(swCtx, "session/new", newParamsBytes)
-	}
-
-	if callErr != nil {
-		p.releaseBackend(targetProfile)
-		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, fmt.Errorf("failed to create session on profile %q: %w", targetProfile, callErr))
-		return
-	}
-	if rpcErr != nil {
-		p.releaseBackend(targetProfile)
-		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, fmt.Errorf("session/new RPC error on profile %q: %s", targetProfile, rpcErr.Message))
-		return
-	}
-
-	newResMap, parseErr := decodeObjectMap(newResRaw)
-	if parseErr != nil {
-		p.releaseBackend(targetProfile)
-		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, fmt.Errorf("invalid session/new response from profile %q: %w", targetProfile, parseErr))
-		return
-	}
-	newBackendSID := decodeStringField(newResMap["sessionId"])
-	if newBackendSID == "" && usedResume {
-		newBackendSID = canonicalSID
-	}
-	if newBackendSID == "" {
-		p.releaseBackend(targetProfile)
-		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, fmt.Errorf("profile %q session/new response missing sessionId", targetProfile))
+	newBackendSID, newResMap, openErr := p.finishOpenOrNewSession(swCtx, newBackend, targetProfile, canonicalSID, usedResume, newResRaw, rpcErr, callErr, newParamsCopy)
+	if openErr != nil {
+		p.releaseBackendInstance(targetProfile, newBackend)
+		p.failPendingSwitch(swCtx, proxySID, ps, targetProfile, openErr)
 		return
 	}
 
@@ -700,8 +654,10 @@ func (p *Proxy) runLazySwitch(
 	}
 
 	cur.backendSessionID = newBackendSID
+	cur.boundBackend = newBackend
 	cur.diskProfile = targetProfile
 	cur.diskSessionID = newBackendSID
+	cur.hibernated = false
 	p.sessionOwners[newBackendSID] = targetProfile
 	cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
 	if finalModel != "" {

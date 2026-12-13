@@ -35,11 +35,8 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 	promptCtx, promptCancel := context.WithCancel(ctx)
 	promptID := p.nextPromptID.Add(1)
 
-	var sess *sessionState
 	var backendSID string
-	var diskSID string
 	var profileName string
-	var inFlight int
 	var backend Backend
 	for {
 		if err := p.waitForPendingSwitch(ctx, proxySID); err != nil {
@@ -53,8 +50,7 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 		}
 
 		p.mu.Lock()
-		var ok bool
-		sess, ok = p.sessions[proxySID]
+		sess, ok := p.sessions[proxySID]
 		if !ok {
 			p.mu.Unlock()
 			promptCancel()
@@ -71,7 +67,7 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 			p.sendError(msg.ID, -32000, "profile switch in progress")
 			return
 		}
-		if sess.lastSwitchErr != nil && sess.backendSessionID == "" {
+		if sess.lastSwitchErr != nil && !sess.hibernated && sess.backendSessionID == "" {
 			errMsg := sess.lastSwitchErr.Error()
 			p.mu.Unlock()
 			promptCancel()
@@ -79,27 +75,31 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 			return
 		}
 		sess.inFlightPrompts++
-		inFlight = sess.inFlightPrompts
 		sess.hasHistory = true
 		if sess.promptCancels == nil {
 			sess.promptCancels = make(map[uint64]context.CancelFunc)
 		}
 		sess.promptCancels[promptID] = promptCancel
 		backendSID = sess.backendSessionID
-		diskSID = sess.diskSessionID
 		profileName = sess.profileName
-		if entry, exists := p.backends[profileName]; exists {
-			select {
-			case <-entry.backend.Done():
-				delete(p.backends, profileName)
-			default:
-				backend = entry.backend
+		var live Backend
+		if backendSID != "" && sess.boundBackend != nil {
+			if entry, exists := p.backends[profileName]; exists {
+				select {
+				case <-entry.backend.Done():
+					delete(p.backends, profileName)
+				default:
+					if entry.backend == sess.boundBackend {
+						entry.lastActivityAt = time.Now()
+						live = entry.backend
+					}
+				}
 			}
 		}
+		backend = live
 		p.mu.Unlock()
 		break
 	}
-	_ = sess
 
 	var released bool
 	releasePrompt := func() {
@@ -113,27 +113,24 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 				cur.inFlightPrompts--
 			}
 			delete(cur.promptCancels, promptID)
+			if entry, exists := p.backends[cur.profileName]; exists {
+				entry.lastActivityAt = time.Now()
+			}
 		}
 		p.mu.Unlock()
 		promptCancel()
 	}
 	defer releasePrompt()
 
-	if backend == nil {
-		if profileName != "" && inFlight == 1 {
-			recoveredBackend, recoveredSID, recErr := p.recoverDeadSessionBackend(promptCtx, proxySID, profileName, backendSID, diskSID)
-			if recErr != nil {
-				releasePrompt()
-				p.sendError(msg.ID, -32000, fmt.Sprintf("backend for profile %q exited and recovery failed: %v", profileName, recErr))
-				return
-			}
-			backend = recoveredBackend
-			backendSID = recoveredSID
-		} else {
+	if backend == nil || backendSID == "" {
+		wokenBackend, wokenSID, wakeErr := p.ensureSessionAwake(promptCtx, proxySID)
+		if wakeErr != nil {
 			releasePrompt()
-			p.sendError(msg.ID, -32000, fmt.Sprintf("backend for profile %q is not active", profileName))
+			p.sendError(msg.ID, -32000, wakeErr.Error())
 			return
 		}
+		backend = wokenBackend
+		backendSID = wokenSID
 	}
 
 	tried := map[string]bool{profileName: true}
@@ -400,21 +397,17 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	newParamsCopy := normalizeSessionNewParams(sess.newParams)
 	p.mu.Unlock()
 
-	newBackend, err := p.ensureBackend(ctx, nextProfile, true)
+	newBackend, err := p.ensureBackendWithOptions(ctx, nextProfile, true, true)
 	if err != nil {
 		return nil, "", err
 	}
+	defer p.endBackendCall(nextProfile, newBackend)
 
-	if oldBackend != nil && oldBackendSID != "" {
-		closeParams, _ := json.Marshal(map[string]string{"sessionId": oldBackendSID})
-		closeCtx, cancelClose := context.WithTimeout(ctx, oldSessionCloseWait)
-		_, _, _ = oldBackend.Call(closeCtx, "session/close", closeParams)
-		cancelClose()
-	}
+	p.closeBackendSession(ctx, oldBackend, oldBackendSID)
 	p.mu.Lock()
 	delete(p.backendToProxy, backendSessionKey{profileName: oldProfile, backendSessionID: oldBackendSID})
 	p.mu.Unlock()
-	p.releaseBackend(oldProfile)
+	p.releaseBackendInstance(oldProfile, oldBackend)
 
 	markFailedAfterOldClosed := func(failErr error) {
 		var sel, prof, model string
@@ -423,6 +416,8 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 		p.mu.Lock()
 		if cur, exists := p.sessions[proxySID]; exists {
 			cur.backendSessionID = ""
+			cur.boundBackend = nil
+			cur.hibernated = false
 			cur.lastSwitchErr = failErr
 			sel = cur.selection
 			prof = cur.profileName
@@ -442,7 +437,7 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	newResRaw, usedResume, rpcErr, callErr := p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, nextProfile, oldProfile, oldBackendSID, newParamsCopy)
 	newBackendSID, newResMap, openErr := p.finishOpenOrNewSession(ctx, newBackend, nextProfile, oldBackendSID, usedResume, newResRaw, rpcErr, callErr, newParamsCopy)
 	if openErr != nil {
-		p.releaseBackend(nextProfile)
+		p.releaseBackendInstance(nextProfile, newBackend)
 		markFailedAfterOldClosed(openErr)
 		return nil, "", openErr
 	}
@@ -462,8 +457,10 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 			cur.selection = nextProfile
 		}
 		cur.backendSessionID = newBackendSID
+		cur.boundBackend = newBackend
 		cur.diskProfile = nextProfile
 		cur.diskSessionID = newBackendSID
+		cur.hibernated = false
 		p.sessionOwners[newBackendSID] = nextProfile
 		cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
 		if finalModel != "" {
@@ -488,14 +485,289 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	return newBackend, newBackendSID, nil
 }
 
-func (p *Proxy) recoverDeadSessionBackend(
+type hibernateTarget struct {
+	profileName string
+	backend     Backend
+	sessions    []hibernateSessionTarget
+}
+
+type hibernateSessionTarget struct {
+	proxySID    string
+	backendSID  string
+	diskProfile string
+	diskSID     string
+	hasHistory  bool
+}
+
+func (p *Proxy) hibernateIdleBackends() {
+	idleTimeout := p.cfg.IdleTimeout
+	if idleTimeout <= 0 {
+		return
+	}
+
+	now := time.Now()
+	var targets []hibernateTarget
+	var hibChannels []chan struct{}
+
+	p.mu.Lock()
+	for profName, entry := range p.backends {
+		select {
+		case <-entry.backend.Done():
+			delete(p.backends, profName)
+			continue
+		default:
+		}
+		if p.pendingCreateCount[profName] > 0 || entry.inFlightCalls > 0 {
+			continue
+		}
+		if entry.lastActivityAt.IsZero() || now.Sub(entry.lastActivityAt) < idleTimeout {
+			continue
+		}
+
+		busy := false
+		var sessTargets []hibernateSessionTarget
+		for _, sess := range p.sessions {
+			if sess == nil || sess.profileName != profName {
+				continue
+			}
+			if sess.lastSwitchErr != nil && sess.backendSessionID == "" {
+				continue
+			}
+			if sess.inFlightPrompts > 0 || sess.switching || sess.pending != nil || sess.wakeDone != nil {
+				busy = true
+				break
+			}
+			sessTargets = append(sessTargets, hibernateSessionTarget{
+				proxySID:    sess.proxySessionID,
+				backendSID:  sess.backendSessionID,
+				diskProfile: sess.diskProfile,
+				diskSID:     sess.diskSessionID,
+				hasHistory:  sess.hasHistory,
+			})
+		}
+		if busy {
+			continue
+		}
+
+		delete(p.backends, profName)
+		hibDone := make(chan struct{})
+		hibChannels = append(hibChannels, hibDone)
+		for _, st := range sessTargets {
+			if sess, ok := p.sessions[st.proxySID]; ok {
+				if st.backendSID != "" {
+					delete(p.backendToProxy, backendSessionKey{profileName: profName, backendSessionID: st.backendSID})
+				}
+				sess.backendSessionID = ""
+				sess.boundBackend = nil
+				sess.hibernated = true
+				sess.wakeDone = hibDone
+				if !st.hasHistory {
+					sess.diskSessionID = ""
+				}
+			}
+		}
+		targets = append(targets, hibernateTarget{
+			profileName: profName,
+			backend:     entry.backend,
+			sessions:    sessTargets,
+		})
+	}
+	p.mu.Unlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	runCtx := p.getRunCtx()
+	for idx, t := range targets {
+		for _, st := range t.sessions {
+			if st.backendSID != "" && t.backend != nil {
+				p.closeBackendSession(runCtx, t.backend, st.backendSID)
+			}
+			if !st.hasHistory {
+				delProfile := st.diskProfile
+				delSID := st.diskSID
+				if delProfile == "" {
+					delProfile = t.profileName
+				}
+				if delSID == "" {
+					delSID = st.backendSID
+				}
+				p.pruneEmptySession(delProfile, delSID, "idle hibernate")
+			}
+		}
+		if t.backend != nil {
+			_ = t.backend.Close()
+		}
+		p.logf("hibernated idle ACP backend for profile %q after %s", t.profileName, idleTimeout)
+
+		hibDone := hibChannels[idx]
+		p.mu.Lock()
+		for _, st := range t.sessions {
+			if cur, ok := p.sessions[st.proxySID]; ok && cur.wakeDone == hibDone {
+				cur.wakeDone = nil
+			}
+		}
+		p.mu.Unlock()
+		close(hibDone)
+	}
+}
+
+func (p *Proxy) waitForSessionWake(ctx context.Context, proxySID string) error {
+	if proxySID == "" {
+		return nil
+	}
+	for {
+		p.mu.Lock()
+		sess, ok := p.sessions[proxySID]
+		if !ok {
+			p.mu.Unlock()
+			return fmt.Errorf("%w %q", errUnknownSession, proxySID)
+		}
+		ch := sess.wakeDone
+		p.mu.Unlock()
+		if ch == nil {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (p *Proxy) acquireSessionBackendCall(ctx context.Context, proxySID string) (*sessionState, Backend, string, func(), error) {
+	for {
+		snap, backend, backendSID, err := p.resolveSessionBackend(ctx, proxySID)
+		if err != nil {
+			return nil, nil, "", nil, err
+		}
+		if p.beginBackendCall(snap.profileName, backend) {
+			prof := snap.profileName
+			return snap, backend, backendSID, func() { p.endBackendCall(prof, backend) }, nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil, "", nil, ctx.Err()
+		}
+	}
+}
+
+func (p *Proxy) resolveSessionBackend(ctx context.Context, proxySID string) (*sessionState, Backend, string, error) {
+	if err := p.waitForPendingSwitch(ctx, proxySID); err != nil {
+		return nil, nil, "", err
+	}
+	snap := p.getSessionSnapshot(proxySID)
+	if snap == nil {
+		return nil, nil, "", fmt.Errorf("%w %q", errUnknownSession, proxySID)
+	}
+	if snap.backendSessionID != "" && snap.boundBackend != nil {
+		if b := p.getLiveBoundBackend(snap.profileName, snap.boundBackend); b != nil {
+			return snap, b, snap.backendSessionID, nil
+		}
+	}
+	backend, backendSID, err := p.ensureSessionAwake(ctx, proxySID)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if refreshed := p.getSessionSnapshot(proxySID); refreshed != nil {
+		snap = refreshed
+	}
+	return snap, backend, backendSID, nil
+}
+
+func (p *Proxy) ensureSessionAwake(ctx context.Context, proxySID string) (Backend, string, error) {
+	for {
+		if err := p.waitForPendingSwitch(ctx, proxySID); err != nil {
+			return nil, "", err
+		}
+
+		p.mu.Lock()
+		sess, ok := p.sessions[proxySID]
+		if !ok {
+			p.mu.Unlock()
+			return nil, "", fmt.Errorf("%w %q", errUnknownSession, proxySID)
+		}
+		if sess.pending != nil {
+			p.mu.Unlock()
+			continue
+		}
+		if sess.switching {
+			p.mu.Unlock()
+			return nil, "", errors.New("profile switch in progress")
+		}
+		if sess.wakeDone != nil {
+			waitCh := sess.wakeDone
+			p.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		}
+		if sess.lastSwitchErr != nil && !sess.hibernated && sess.backendSessionID == "" {
+			err := sess.lastSwitchErr
+			p.mu.Unlock()
+			return nil, "", err
+		}
+
+		profileName := sess.profileName
+		backendSID := sess.backendSessionID
+		var live Backend
+		if backendSID != "" && sess.boundBackend != nil {
+			if entry, exists := p.backends[profileName]; exists {
+				select {
+				case <-entry.backend.Done():
+					delete(p.backends, profileName)
+				default:
+					if entry.backend == sess.boundBackend {
+						entry.lastActivityAt = time.Now()
+						live = entry.backend
+					}
+				}
+			}
+		}
+		if live != nil {
+			p.mu.Unlock()
+			return live, backendSID, nil
+		}
+
+		wakeCh := make(chan struct{})
+		sess.wakeDone = wakeCh
+		diskSID := sess.diskSessionID
+		wasHibernated := sess.hibernated
+		p.mu.Unlock()
+
+		backend, newSID, err := p.wakeOrRecoverSessionBackend(ctx, proxySID, profileName, backendSID, diskSID, wasHibernated)
+
+		p.mu.Lock()
+		if cur, exists := p.sessions[proxySID]; exists && cur.wakeDone == wakeCh {
+			cur.wakeDone = nil
+		}
+		p.mu.Unlock()
+		close(wakeCh)
+
+		if err != nil {
+			if wasHibernated {
+				return nil, "", fmt.Errorf("failed to resume hibernated session for profile %q: %w", profileName, err)
+			}
+			return nil, "", fmt.Errorf("backend for profile %q exited and recovery failed: %w", profileName, err)
+		}
+		return backend, newSID, nil
+	}
+}
+
+func (p *Proxy) wakeOrRecoverSessionBackend(
 	ctx context.Context,
 	proxySID, profileName, prevBackendSID, diskSID string,
+	wasHibernated bool,
 ) (Backend, string, error) {
-	newBackend, err := p.ensureBackend(ctx, profileName, true)
+	newBackend, err := p.ensureBackendWithOptions(ctx, profileName, true, true)
 	if err != nil {
 		return nil, "", err
 	}
+	defer p.endBackendCall(profileName, newBackend)
 
 	p.mu.Lock()
 	var curModel, curThought, curMode string
@@ -533,7 +805,7 @@ func (p *Proxy) recoverDeadSessionBackend(
 
 	newBackendSID, newResMap, openErr := p.finishOpenOrNewSession(ctx, newBackend, profileName, diskSID, usedResume, newResRaw, rpcErr, callErr, newParamsCopy)
 	if openErr != nil {
-		p.releaseBackend(profileName)
+		p.releaseBackendInstance(profileName, newBackend)
 		return nil, "", openErr
 	}
 
@@ -546,30 +818,39 @@ func (p *Proxy) recoverDeadSessionBackend(
 	var sel, effectiveModel string
 	var autoApprove, quotaFallback bool
 	p.mu.Lock()
-	if cur, exists := p.sessions[proxySID]; exists {
-		cur.backendSessionID = newBackendSID
-		cur.diskProfile = profileName
-		cur.diskSessionID = newBackendSID
-		cur.lastSwitchErr = nil
-		cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
-		if finalModel != "" {
-			cur.activeModel = finalModel
-		}
-		if finalThought != "" {
-			cur.activeThoughtLevel = finalThought
-		}
-		if finalMode != "" {
-			cur.activeMode = finalMode
-		}
-		p.sessionOwners[newBackendSID] = profileName
-		sel = cur.selection
-		effectiveModel = cur.activeModel
-		autoApprove = cur.autoApprove
-		quotaFallback = cur.quotaFallback
+	cur, exists := p.sessions[proxySID]
+	if !exists {
+		delete(p.backendToProxy, backendSessionKey{profileName: profileName, backendSessionID: newBackendSID})
+		p.mu.Unlock()
+		p.closeAndReleaseBackendSession(newBackend, profileName, newBackendSID)
+		return nil, "", fmt.Errorf("%w %q", errUnknownSession, proxySID)
 	}
+	cur.backendSessionID = newBackendSID
+	cur.boundBackend = newBackend
+	cur.diskProfile = profileName
+	cur.diskSessionID = newBackendSID
+	cur.hibernated = false
+	cur.lastSwitchErr = nil
+	cur.lastBackendConfigOptions = append(json.RawMessage(nil), newBackendCfgOpts...)
+	if finalModel != "" {
+		cur.activeModel = finalModel
+	}
+	if finalThought != "" {
+		cur.activeThoughtLevel = finalThought
+	}
+	if finalMode != "" {
+		cur.activeMode = finalMode
+	}
+	p.sessionOwners[newBackendSID] = profileName
+	sel = cur.selection
+	effectiveModel = cur.activeModel
+	autoApprove = cur.autoApprove
+	quotaFallback = cur.quotaFallback
 	p.mu.Unlock()
 
-	p.emitAgentTextNotice(proxySID, fmt.Sprintf("\n> 🔄 Backend for profile %q restarted — resumed session.\n\n", profileName))
+	if !wasHibernated {
+		p.emitAgentTextNotice(proxySID, fmt.Sprintf("\n> 🔄 Backend for profile %q restarted — resumed session.\n\n", profileName))
+	}
 	profOpt := p.buildProfileOptionFast(sel, profileName, effectiveModel)
 	p.emitConfigOptionUpdate(proxySID, p.mergeProxyConfigOptions(newBackendCfgOpts, profOpt, autoApprove, quotaFallback))
 	return newBackend, newBackendSID, nil
@@ -586,6 +867,9 @@ func (p *Proxy) finishOpenOrNewSession(
 	newParamsCopy map[string]json.RawMessage,
 ) (string, map[string]json.RawMessage, error) {
 	if !usedResume {
+		if ctx != nil && ctx.Err() != nil {
+			return "", nil, ctx.Err()
+		}
 		newParamsBytes, _ := json.Marshal(newParamsCopy)
 		newResRaw, rpcErr, callErr = backend.Call(ctx, "session/new", newParamsBytes)
 	}

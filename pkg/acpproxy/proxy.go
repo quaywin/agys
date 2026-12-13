@@ -32,6 +32,8 @@ const (
 type Config struct {
 	InitialSelection string
 	InitialResolved  string
+	LockProfile      bool
+	IdleTimeout      time.Duration
 	PassThroughArgs  []string
 	Catalog          ProfileCatalog
 	Factory          BackendFactory
@@ -42,8 +44,10 @@ type Config struct {
 }
 
 type backendEntry struct {
-	backend  Backend
-	refCount int
+	backend        Backend
+	refCount       int
+	inFlightCalls  int
+	lastActivityAt time.Time
 }
 
 type backendSessionKey struct {
@@ -70,6 +74,7 @@ type sessionState struct {
 	selection                string
 	profileName              string
 	backendSessionID         string
+	boundBackend             Backend
 	diskProfile              string
 	diskSessionID            string
 	newParams                map[string]json.RawMessage
@@ -82,10 +87,12 @@ type sessionState struct {
 	inFlightPrompts          int
 	promptCancels            map[uint64]context.CancelFunc
 	hasHistory               bool
+	hibernated               bool
 	deferringNotifs          bool
 	switching                bool
 	switchGen                uint64
 	pending                  *pendingSwitch
+	wakeDone                 chan struct{}
 	lastSwitchErr            error
 }
 
@@ -155,6 +162,13 @@ func New(cfg Config) *Proxy {
 	if cfg.InitialSelection == "" {
 		cfg.InitialSelection = profile.AutoProfileKeyword
 	}
+	if cfg.LockProfile {
+		if cfg.InitialResolved != "" {
+			cfg.InitialSelection = cfg.InitialResolved
+		} else if !profile.IsAuto(cfg.InitialSelection) {
+			cfg.InitialResolved = cfg.InitialSelection
+		}
+	}
 
 	var lastAutoProf string
 	var lastAutoAt time.Time
@@ -212,6 +226,30 @@ func (p *Proxy) Run(ctx context.Context) error {
 
 	var wg sync.WaitGroup
 	var runErr error
+
+	if p.cfg.IdleTimeout > 0 {
+		sweepInterval := p.cfg.IdleTimeout / 2
+		if sweepInterval > time.Minute {
+			sweepInterval = time.Minute
+		}
+		if sweepInterval < 10*time.Millisecond {
+			sweepInterval = 10 * time.Millisecond
+		}
+		p.bgWg.Add(1)
+		go func() {
+			defer p.bgWg.Done()
+			ticker := time.NewTicker(sweepInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					p.hibernateIdleBackends()
+				}
+			}
+		}()
+	}
 
 readLoop:
 	for {
@@ -432,31 +470,54 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 	var profileName string
 	var model string
 	var autoApprove, quotaFallback bool
+	var trackProfile string
+	var releaseCall func()
 
 	if proxySID != "" {
-		if msg.Method != "session/cancel" || canonicalIDKey(msg.ID) != "" {
-			if err := p.waitForPendingSwitch(ctx, proxySID); err != nil {
-				p.sendError(msg.ID, -32000, err.Error())
+		if msg.Method == "session/cancel" && canonicalIDKey(msg.ID) == "" {
+			if snap := p.getSessionSnapshot(proxySID); snap != nil && snap.backendSessionID != "" && snap.boundBackend != nil {
+				backendSID = snap.backendSessionID
+				profileName = snap.profileName
+				backend = p.getLiveBoundBackend(profileName, snap.boundBackend)
+			}
+		} else {
+			snap, resolvedBackend, resolvedSID, endCall, resErr := p.acquireSessionBackendCall(ctx, proxySID)
+			if resErr != nil {
+				if msg.Method == "session/cancel" {
+					p.sendResult(msg.ID, json.RawMessage("{}"))
+					return
+				}
+				p.sendError(msg.ID, -32000, resErr.Error())
 				return
 			}
-		}
-		if snap := p.getSessionSnapshot(proxySID); snap != nil {
-			backendSID = snap.backendSessionID
+			backend = resolvedBackend
+			backendSID = resolvedSID
 			selection = snap.selection
 			profileName = snap.profileName
 			model = snap.activeModel
 			autoApprove = snap.autoApprove
 			quotaFallback = snap.quotaFallback
-			if backendSID != "" {
-				backend = p.getLiveBackend(profileName)
-			}
+			trackProfile = profileName
+			releaseCall = endCall
 		}
 	}
-	if msg.Method == "session/cancel" && proxySID != "" && backendSID == "" {
+	if releaseCall != nil {
+		defer releaseCall()
+	}
+	if msg.Method == "session/cancel" && proxySID != "" && (backend == nil || backendSID == "") {
+		if canonicalIDKey(msg.ID) != "" {
+			p.sendResult(msg.ID, json.RawMessage("{}"))
+		}
 		return
 	}
 	if backend == nil {
-		backend = p.getAnyBackend()
+		if b, pName := p.getAnyBackendWithProfile(); b != nil {
+			backend = b
+			trackProfile = pName
+			if p.beginBackendCall(pName, b) {
+				defer p.endBackendCall(pName, b)
+			}
+		}
 	}
 	if backend == nil {
 		p.mu.Lock()
@@ -466,7 +527,11 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 			target, _ = p.resolveAutoCached(ctx)
 		}
 		if target != "" {
-			backend, _ = p.ensureBackend(ctx, target, false)
+			if b, bErr := p.ensureBackendWithOptions(ctx, target, false, true); bErr == nil {
+				backend = b
+				trackProfile = target
+				defer p.endBackendCall(target, b)
+			}
 		}
 	}
 	if backend == nil {
@@ -480,6 +545,7 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 	}
 
 	if canonicalIDKey(msg.ID) == "" {
+		p.touchBackend(trackProfile)
 		_ = backend.Notify(msg.Method, params)
 		return
 	}
@@ -534,6 +600,10 @@ func (p *Proxy) handlePassthrough(ctx context.Context, msg *RPCMessage) {
 }
 
 func (p *Proxy) ensureBackend(ctx context.Context, profileName string, incrementRef bool) (Backend, error) {
+	return p.ensureBackendWithOptions(ctx, profileName, incrementRef, false)
+}
+
+func (p *Proxy) ensureBackendWithOptions(ctx context.Context, profileName string, incrementRef, trackCall bool) (Backend, error) {
 	p.spawnMu.Lock()
 	defer p.spawnMu.Unlock()
 
@@ -546,6 +616,10 @@ func (p *Proxy) ensureBackend(ctx context.Context, profileName string, increment
 			if incrementRef {
 				entry.refCount++
 			}
+			if trackCall {
+				entry.inFlightCalls++
+			}
+			entry.lastActivityAt = time.Now()
 			b := entry.backend
 			p.mu.Unlock()
 			return b, nil
@@ -580,9 +654,15 @@ func (p *Proxy) ensureBackend(ctx context.Context, profileName string, increment
 	if incrementRef {
 		refs = 1
 	}
+	calls := 0
+	if trackCall {
+		calls = 1
+	}
 	p.backends[profileName] = &backendEntry{
-		backend:  backend,
-		refCount: refs,
+		backend:        backend,
+		refCount:       refs,
+		inFlightCalls:  calls,
+		lastActivityAt: time.Now(),
 	}
 	p.mu.Unlock()
 
@@ -590,12 +670,16 @@ func (p *Proxy) ensureBackend(ctx context.Context, profileName string, increment
 }
 
 func (p *Proxy) releaseBackend(profileName string) {
+	p.releaseBackendInstance(profileName, nil)
+}
+
+func (p *Proxy) releaseBackendInstance(profileName string, expected Backend) {
 	if profileName == "" {
 		return
 	}
 	var toClose Backend
 	p.mu.Lock()
-	if entry, ok := p.backends[profileName]; ok {
+	if entry, ok := p.backends[profileName]; ok && (expected == nil || entry.backend == expected) {
 		if entry.refCount > 0 {
 			entry.refCount--
 		}
@@ -611,14 +695,22 @@ func (p *Proxy) releaseBackend(profileName string) {
 	}
 }
 
-func (p *Proxy) closeAndReleaseBackendSession(backend Backend, profileName, backendSID string) {
-	if backend != nil && backendSID != "" {
-		closeParams, _ := json.Marshal(map[string]string{"sessionId": backendSID})
-		closeCtx, cancelClose := context.WithTimeout(context.Background(), oldSessionCloseWait)
-		_, _, _ = backend.Call(closeCtx, "session/close", closeParams)
-		cancelClose()
+func (p *Proxy) closeBackendSession(ctx context.Context, backend Backend, backendSID string) {
+	if backend == nil || backendSID == "" {
+		return
 	}
-	p.releaseBackend(profileName)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	closeParams, _ := json.Marshal(map[string]string{"sessionId": backendSID})
+	closeCtx, cancelClose := context.WithTimeout(ctx, oldSessionCloseWait)
+	_, _, _ = backend.Call(closeCtx, "session/close", closeParams)
+	cancelClose()
+}
+
+func (p *Proxy) closeAndReleaseBackendSession(backend Backend, profileName, backendSID string) {
+	p.closeBackendSession(p.getRunCtx(), backend, backendSID)
+	p.releaseBackendInstance(profileName, backend)
 }
 
 // closeIdleBackendsExcept closes any zero-refcount backends other than keepProfile (e.g. an initial
@@ -630,7 +722,7 @@ func (p *Proxy) closeIdleBackendsExcept(keepProfile string) {
 	var toClose []Backend
 	p.mu.Lock()
 	for name, entry := range p.backends {
-		if name != keepProfile && entry.refCount == 0 {
+		if name != keepProfile && entry.refCount == 0 && entry.inFlightCalls == 0 {
 			toClose = append(toClose, entry.backend)
 			delete(p.backends, name)
 		}
@@ -695,6 +787,16 @@ func (p *Proxy) resolveProfileForNewSession(ctx context.Context) (selection, res
 		return initSel, initRes, nil
 	}
 
+	if p.cfg.LockProfile {
+		if initRes == "" {
+			initRes = initSel
+		}
+		if vErr := p.cfg.Catalog.ExistsAndEnabled(initRes); vErr != nil {
+			return "", "", vErr
+		}
+		return initRes, initRes, nil
+	}
+
 	if profile.IsAuto(initSel) || initSel == "" {
 		best, rErr := p.resolveAutoCached(ctx)
 		if rErr != nil {
@@ -723,6 +825,10 @@ func (p *Proxy) getRunCtx() context.Context {
 }
 
 func (p *Proxy) getLiveBackend(profileName string) Backend {
+	return p.getLiveBoundBackend(profileName, nil)
+}
+
+func (p *Proxy) getLiveBoundBackend(profileName string, expected Backend) Backend {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	entry, ok := p.backends[profileName]
@@ -734,11 +840,60 @@ func (p *Proxy) getLiveBackend(profileName string) Backend {
 		delete(p.backends, profileName)
 		return nil
 	default:
+		if expected != nil && entry.backend != expected {
+			return nil
+		}
+		entry.lastActivityAt = time.Now()
 		return entry.backend
 	}
 }
 
+func (p *Proxy) beginBackendCall(profileName string, expected Backend) bool {
+	if profileName == "" || expected == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	entry, ok := p.backends[profileName]
+	if !ok || entry.backend != expected {
+		return false
+	}
+	entry.inFlightCalls++
+	entry.lastActivityAt = time.Now()
+	return true
+}
+
+func (p *Proxy) endBackendCall(profileName string, expected Backend) {
+	if profileName == "" || expected == nil {
+		return
+	}
+	p.mu.Lock()
+	if entry, ok := p.backends[profileName]; ok && entry.backend == expected {
+		if entry.inFlightCalls > 0 {
+			entry.inFlightCalls--
+		}
+		entry.lastActivityAt = time.Now()
+	}
+	p.mu.Unlock()
+}
+
+func (p *Proxy) touchBackend(profileName string) {
+	if profileName == "" {
+		return
+	}
+	p.mu.Lock()
+	if entry, ok := p.backends[profileName]; ok {
+		entry.lastActivityAt = time.Now()
+	}
+	p.mu.Unlock()
+}
+
 func (p *Proxy) getAnyBackend() Backend {
+	b, _ := p.getAnyBackendWithProfile()
+	return b
+}
+
+func (p *Proxy) getAnyBackendWithProfile() (Backend, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for name, entry := range p.backends {
@@ -746,10 +901,11 @@ func (p *Proxy) getAnyBackend() Backend {
 		case <-entry.backend.Done():
 			delete(p.backends, name)
 		default:
-			return entry.backend
+			entry.lastActivityAt = time.Now()
+			return entry.backend, name
 		}
 	}
-	return nil
+	return nil, ""
 }
 
 func (p *Proxy) getAllLiveBackends() []Backend {

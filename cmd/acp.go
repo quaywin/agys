@@ -31,7 +31,24 @@ func parseAcpFlags(args []string) (directMode bool, filteredArgs []string) {
 	return directMode, filteredArgs
 }
 
-func resolveAcpInvocation(args []string) (profileName string, directMode bool, filteredArgs []string, err error) {
+const defaultAcpIdleTimeout = 30 * time.Minute
+
+func resolveAcpIdleTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("AGYS_ACP_IDLE_TIMEOUT"))
+	if raw == "" {
+		return defaultAcpIdleTimeout
+	}
+	switch strings.ToLower(raw) {
+	case "0", "off", "false", "none":
+		return 0
+	}
+	if d, err := time.ParseDuration(raw); err == nil && d >= 0 {
+		return d
+	}
+	return defaultAcpIdleTimeout
+}
+
+func resolveAcpInvocation(args []string) (profileName string, directMode bool, lockProfile bool, filteredArgs []string, err error) {
 	directMode, remaining := parseAcpFlags(args)
 	if len(remaining) > 0 {
 		first := remaining[0]
@@ -42,10 +59,10 @@ func resolveAcpInvocation(args []string) (profileName string, directMode bool, f
 			} else {
 				exists, _, existsErr := profile.Exists(first)
 				if existsErr != nil {
-					return "", false, nil, existsErr
+					return "", false, false, nil, existsErr
 				}
 				if !exists {
-					return "", false, nil, fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", first, first)
+					return "", false, false, nil, fmt.Errorf("profile %q does not exist. Use `agys add %s` to create it", first, first)
 				}
 				profileName = first
 				filteredArgs = remaining[1:]
@@ -58,7 +75,7 @@ func resolveAcpInvocation(args []string) (profileName string, directMode bool, f
 	if profileName == "" {
 		defaultProf, defErr := resolveDefaultProfile()
 		if defErr != nil {
-			return "", false, nil, defErr
+			return "", false, false, nil, defErr
 		}
 		if defaultProf == "" {
 			profileName = profile.AutoProfileKeyword
@@ -67,23 +84,22 @@ func resolveAcpInvocation(args []string) (profileName string, directMode bool, f
 		}
 	}
 
-	// Explicit profiles run directly without the multiplexing proxy so client
-	// configOptions persistence cannot override or switch the requested profile.
-	if !profile.IsAuto(profileName) {
-		directMode = true
-	}
+	// Explicit profiles lock the proxy to that single profile so client
+	// configOptions persistence cannot override or switch away from it,
+	// while still retaining cached initialize, disk session/list, and idle hibernation.
+	lockProfile = !profile.IsAuto(profileName)
 
-	return profileName, directMode, filteredArgs, nil
+	return profileName, directMode, lockProfile, filteredArgs, nil
 }
 
 var acpCmd = &cobra.Command{
 	Use:                "acp [profile_name] [flags]",
 	Short:              "Start the Agent Client Protocol (ACP) server with profile isolation",
-	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Explicit profile invocations (agys acp <profile>) run directly locked to that profile. Auto mode (agys acp auto) uses the multiplexing proxy with dynamic quota selection and an inline Profile + Quota selector (use --direct to bypass the proxy).`,
+	Long:               `Starts the Agent Client Protocol (ACP) stdio JSON-RPC server for integration with IDEs (Zed, JetBrains, Neovim, etc.). Explicit profile invocations (agys acp <profile>) run locked to that profile through the lightweight ACP proxy (with cached initialize, idle hibernation, and no profile switching). Auto mode (agys acp auto) enables dynamic quota selection and the inline Profile + Quota selector. Pass --direct or --no-proxy to bypass the proxy completely.`,
 	DisableFlagParsing: true,
 	ValidArgsFunction:  CompleteProfileNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		profileName, directMode, filteredArgs, err := resolveAcpInvocation(args)
+		profileName, directMode, lockProfile, filteredArgs, err := resolveAcpInvocation(args)
 		if err != nil {
 			return err
 		}
@@ -130,6 +146,8 @@ var acpCmd = &cobra.Command{
 			proxy := acpproxy.New(acpproxy.Config{
 				InitialSelection: profileName,
 				InitialResolved:  targetProfile,
+				LockProfile:      lockProfile,
+				IdleTimeout:      resolveAcpIdleTimeout(),
 				PassThroughArgs:  filteredArgs,
 				Stdin:            os.Stdin,
 				Stdout:           os.Stdout,

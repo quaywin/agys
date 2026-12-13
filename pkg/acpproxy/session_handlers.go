@@ -64,11 +64,12 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 		return
 	}
 
-	backend, err := p.ensureBackend(ctx, targetProfile, true)
+	backend, err := p.ensureBackendWithOptions(ctx, targetProfile, true, true)
 	if err != nil {
 		p.sendError(msg.ID, -32000, err.Error())
 		return
 	}
+	defer p.endBackendCall(targetProfile, backend)
 	p.closeIdleBackendsExcept(targetProfile)
 
 	p.beginPendingCreate(targetProfile)
@@ -81,26 +82,26 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 
 	result, rpcErr, callErr := backend.Call(ctx, "session/new", msg.Params)
 	if callErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendError(msg.ID, -32000, callErr.Error())
 		return
 	}
 	if rpcErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		_ = p.out.WriteMessage(&RPCMessage{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr})
 		return
 	}
 
 	resMap, parseErr := decodeObjectMap(result)
 	if parseErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendError(msg.ID, -32603, fmt.Sprintf("invalid session/new response: %v", parseErr))
 		return
 	}
 
 	backendSID := decodeStringField(resMap["sessionId"])
 	if backendSID == "" {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendError(msg.ID, -32603, "session/new response missing sessionId")
 		return
 	}
@@ -110,12 +111,13 @@ func (p *Proxy) handleSessionNew(ctx context.Context, msg *RPCMessage) {
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 
 	autoApprove := false
-	quotaFallback := profile.IsAuto(selection)
+	quotaFallback := !p.cfg.LockProfile && profile.IsAuto(selection)
 	profOpt := p.buildProfileOptionFast(selection, targetProfile, model)
 	proxySID := p.registerSession(&sessionState{
 		selection:                selection,
 		profileName:              targetProfile,
 		backendSessionID:         backendSID,
+		boundBackend:             backend,
 		newParams:                newParamsMap,
 		activeModel:              model,
 		activeThoughtLevel:       thoughtLevel,
@@ -231,6 +233,15 @@ func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 	defer cancel()
 
 	liveBackends := p.getAllLiveBackends()
+	if p.cfg.LockProfile && p.cfg.InitialResolved != "" {
+		filtered := make([]Backend, 0, len(liveBackends))
+		for _, b := range liveBackends {
+			if b.Profile() == p.cfg.InitialResolved {
+				filtered = append(filtered, b)
+			}
+		}
+		liveBackends = filtered
+	}
 	type backendListResult struct {
 		profile string
 		items   []SessionListItem
@@ -268,7 +279,27 @@ func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		items, err := p.cfg.Catalog.ListAllSessions(listCtx, req.Cwd, 200)
+		var (
+			items []SessionListItem
+			err   error
+		)
+		if p.cfg.LockProfile && p.cfg.InitialResolved != "" {
+			if sc, ok := p.cfg.Catalog.(ProfileSessionCatalog); ok {
+				items, err = sc.ListProfileSessions(listCtx, p.cfg.InitialResolved, req.Cwd, 200)
+			} else {
+				allItems, listErr := p.cfg.Catalog.ListAllSessions(listCtx, req.Cwd, 200)
+				err = listErr
+				if listErr == nil {
+					for _, it := range allItems {
+						if it.Profile == "" || it.Profile == p.cfg.InitialResolved {
+							items = append(items, it)
+						}
+					}
+				}
+			}
+		} else {
+			items, err = p.cfg.Catalog.ListAllSessions(listCtx, req.Cwd, 200)
+		}
 		if err != nil {
 			return
 		}
@@ -329,13 +360,18 @@ func (p *Proxy) handleSessionList(ctx context.Context, msg *RPCMessage) {
 		}
 	}
 	for _, item := range mergedMap {
+		if p.cfg.LockProfile && p.cfg.InitialResolved != "" && item.Profile != "" && item.Profile != p.cfg.InitialResolved {
+			continue
+		}
 		if item.Profile != "" {
 			p.sessionOwners[item.SessionID] = item.Profile
 		}
 		if isEmptyOrNoisySessionTitle(item.Title) || activeEmptyIDs[item.SessionID] {
 			continue
 		}
-		if item.Profile != "" {
+		if p.cfg.LockProfile {
+			item.Title = strings.TrimSpace(item.Title)
+		} else if item.Profile != "" {
 			title := strings.TrimSpace(item.Title)
 			prefix := fmt.Sprintf("[%s] ", item.Profile)
 			if !strings.HasPrefix(title, prefix) {
@@ -385,6 +421,14 @@ func parseSessionTimestamp(raw string) time.Time {
 }
 
 func (p *Proxy) resolveTargetProfileForSession(ctx context.Context, reqSID string) (string, error) {
+	if p.cfg.LockProfile {
+		p.mu.Lock()
+		targetProfile := p.cfg.InitialResolved
+		p.mu.Unlock()
+		if targetProfile != "" {
+			return targetProfile, nil
+		}
+	}
 	var targetProfile string
 	if reqSID != "" {
 		targetProfile = p.lookupSessionOwner(reqSID)
@@ -411,27 +455,36 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 			p.sendError(msg.ID, -32000, err.Error())
 			return
 		}
+		if err := p.waitForSessionWake(ctx, existing.proxySessionID); err != nil {
+			p.sendError(msg.ID, -32000, err.Error())
+			return
+		}
 		existing = p.getSessionSnapshot(reqSID)
 	}
 
 	var targetProfile, selection string
 	var acquiredNewRef bool
+	var wasAsleep bool
 	var backend Backend
+	var existingBackendSID string
 	var err error
 
 	if existing != nil {
 		targetProfile = existing.profileName
 		selection = existing.selection
-		backend = p.getLiveBackend(targetProfile)
-		if backend == nil {
-			backend, err = p.ensureBackend(ctx, targetProfile, true)
-			acquiredNewRef = err == nil
+		existingBackendSID = existing.backendSessionID
+		if existingBackendSID != "" && existing.boundBackend != nil {
+			backend = p.getLiveBoundBackend(targetProfile, existing.boundBackend)
+		}
+		if backend == nil || existingBackendSID == "" {
+			wasAsleep = true
+			backend, existingBackendSID, err = p.ensureSessionAwake(ctx, existing.proxySessionID)
 		}
 	} else {
 		targetProfile, err = p.resolveTargetProfileForSession(ctx, reqSID)
 		if err == nil {
 			selection = targetProfile
-			backend, err = p.ensureBackend(ctx, targetProfile, true)
+			backend, err = p.ensureBackendWithOptions(ctx, targetProfile, true, true)
 			acquiredNewRef = err == nil
 		}
 	}
@@ -440,12 +493,23 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 		p.sendError(msg.ID, -32000, err.Error())
 		return
 	}
+	if wasAsleep || (existing != nil && !acquiredNewRef) {
+		if !p.beginBackendCall(targetProfile, backend) {
+			backend, existingBackendSID, err = p.ensureSessionAwake(ctx, existing.proxySessionID)
+			if err != nil {
+				p.sendError(msg.ID, -32000, err.Error())
+				return
+			}
+			_ = p.beginBackendCall(targetProfile, backend)
+		}
+	}
+	defer p.endBackendCall(targetProfile, backend)
 	p.closeIdleBackendsExcept(targetProfile)
 
 	params := msg.Params
 	var provisionalRegistered bool
 	if existing != nil {
-		params = rewriteSessionID(params, reqSID, existing.backendSessionID)
+		params = rewriteSessionID(params, reqSID, existingBackendSID)
 	} else if reqSID != "" {
 		// Pre-register the session route BEFORE backend.Call because agy acp streams
 		// historical session/update notifications (user_message_chunk, agent_message_chunk, tool_call)
@@ -460,10 +524,11 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 				selection:        selection,
 				profileName:      targetProfile,
 				backendSessionID: reqSID,
+				boundBackend:     backend,
 				diskProfile:      targetProfile,
 				diskSessionID:    reqSID,
 				newParams:        newParamsMap,
-				quotaFallback:    profile.IsAuto(selection),
+				quotaFallback:    !p.cfg.LockProfile && profile.IsAuto(selection),
 				hasHistory:       true,
 			}
 			p.backendToProxy[backendSessionKey{
@@ -493,7 +558,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	if callErr != nil {
 		cleanupProvisional()
 		if acquiredNewRef {
-			p.releaseBackend(targetProfile)
+			p.releaseBackendInstance(targetProfile, backend)
 		}
 		p.sendError(msg.ID, -32000, callErr.Error())
 		return
@@ -501,7 +566,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	if rpcErr != nil {
 		cleanupProvisional()
 		if acquiredNewRef {
-			p.releaseBackend(targetProfile)
+			p.releaseBackendInstance(targetProfile, backend)
 		}
 		_ = p.out.WriteMessage(&RPCMessage{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr})
 		return
@@ -511,7 +576,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	if parseErr != nil {
 		cleanupProvisional()
 		if acquiredNewRef {
-			p.releaseBackend(targetProfile)
+			p.releaseBackendInstance(targetProfile, backend)
 		}
 		p.sendResult(msg.ID, result)
 		return
@@ -520,22 +585,38 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	backendSID := decodeStringField(resMap["sessionId"])
 	if backendSID == "" {
 		if existing != nil {
-			backendSID = existing.backendSessionID
+			backendSID = existingBackendSID
 		} else {
 			backendSID = reqSID
 		}
 	}
 
 	rawCfgOpts := resMap["configOptions"]
+	if wasAsleep && existing != nil && backendSID != "" && len(rawCfgOpts) > 0 && string(rawCfgOpts) != "null" &&
+		(existing.activeModel != "" || existing.activeThoughtLevel != "" || existing.activeMode != "") {
+		rawCfgOpts, _, _, _ = p.syncSessionSettings(ctx, backend, backendSID, rawCfgOpts, existing.activeModel, existing.activeThoughtLevel, existing.activeMode)
+	}
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 
 	var proxySID string
 	autoApprove := false
-	quotaFallback := profile.IsAuto(selection)
+	quotaFallback := !p.cfg.LockProfile && profile.IsAuto(selection)
 	if existing != nil {
 		p.mu.Lock()
 		if cur, ok := p.sessions[existing.proxySessionID]; ok {
 			cur.hasHistory = true
+			cur.hibernated = false
+			cur.boundBackend = backend
+			if backendSID != "" {
+				if cur.backendSessionID != "" && cur.backendSessionID != backendSID {
+					delete(p.backendToProxy, backendSessionKey{profileName: cur.profileName, backendSessionID: cur.backendSessionID})
+				}
+				cur.backendSessionID = backendSID
+				cur.diskProfile = cur.profileName
+				cur.diskSessionID = backendSID
+				p.backendToProxy[backendSessionKey{profileName: cur.profileName, backendSessionID: backendSID}] = existing.proxySessionID
+				p.sessionOwners[backendSID] = cur.profileName
+			}
 			if len(rawCfgOpts) > 0 && string(rawCfgOpts) != "null" {
 				cur.lastBackendConfigOptions = append(json.RawMessage(nil), rawCfgOpts...)
 			}
@@ -559,6 +640,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 	} else if provisionalRegistered {
 		p.mu.Lock()
 		if cur, ok := p.sessions[reqSID]; ok {
+			cur.boundBackend = backend
 			if len(rawCfgOpts) > 0 && string(rawCfgOpts) != "null" {
 				cur.lastBackendConfigOptions = append(json.RawMessage(nil), rawCfgOpts...)
 			}
@@ -590,6 +672,7 @@ func (p *Proxy) handleSessionLoadOrResume(ctx context.Context, msg *RPCMessage) 
 			selection:                selection,
 			profileName:              targetProfile,
 			backendSessionID:         backendSID,
+			boundBackend:             backend,
 			newParams:                newParamsMap,
 			activeModel:              model,
 			activeThoughtLevel:       thoughtLevel,
@@ -632,29 +715,35 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 	}
 
 	var targetProfile, selection string
+	var forkBackendSID string
+	var backend Backend
 	var err error
 	if existing != nil {
-		targetProfile = existing.profileName
-		selection = existing.selection
+		var resolvedSnap *sessionState
+		resolvedSnap, _, forkBackendSID, err = p.resolveSessionBackend(ctx, existing.proxySessionID)
+		if err == nil {
+			targetProfile = resolvedSnap.profileName
+			selection = resolvedSnap.selection
+			backend, err = p.ensureBackendWithOptions(ctx, targetProfile, true, true)
+		}
 	} else {
 		targetProfile, err = p.resolveTargetProfileForSession(ctx, reqSID)
-		if err != nil {
-			p.sendError(msg.ID, -32000, err.Error())
-			return
+		if err == nil {
+			selection = targetProfile
+			backend, err = p.ensureBackendWithOptions(ctx, targetProfile, true, true)
 		}
-		selection = targetProfile
 	}
 
-	backend, err := p.ensureBackend(ctx, targetProfile, true)
 	if err != nil {
 		p.sendError(msg.ID, -32000, err.Error())
 		return
 	}
+	defer p.endBackendCall(targetProfile, backend)
 	p.closeIdleBackendsExcept(targetProfile)
 
 	params := msg.Params
 	if existing != nil {
-		params = rewriteSessionID(params, reqSID, existing.backendSessionID)
+		params = rewriteSessionID(params, reqSID, forkBackendSID)
 	}
 
 	p.beginPendingCreate(targetProfile)
@@ -667,26 +756,26 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 
 	result, rpcErr, callErr := backend.Call(ctx, "session/fork", params)
 	if callErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendError(msg.ID, -32000, callErr.Error())
 		return
 	}
 	if rpcErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		_ = p.out.WriteMessage(&RPCMessage{JSONRPC: "2.0", ID: msg.ID, Error: rpcErr})
 		return
 	}
 
 	resMap, parseErr := decodeObjectMap(result)
 	if parseErr != nil {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendResult(msg.ID, result)
 		return
 	}
 
 	backendSID := decodeStringField(resMap["sessionId"])
 	if backendSID == "" {
-		p.releaseBackend(targetProfile)
+		p.releaseBackendInstance(targetProfile, backend)
 		p.sendError(msg.ID, -32603, "session/fork response missing sessionId")
 		return
 	}
@@ -695,11 +784,11 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 	model, thoughtLevel, mode := extractModelAndSettings(rawCfgOpts)
 	var newParams map[string]json.RawMessage
 	autoApprove := false
-	quotaFallback := profile.IsAuto(selection)
+	quotaFallback := !p.cfg.LockProfile && profile.IsAuto(selection)
 	if existing != nil {
 		newParams = existing.newParams
 		autoApprove = existing.autoApprove
-		quotaFallback = existing.quotaFallback
+		quotaFallback = !p.cfg.LockProfile && existing.quotaFallback
 	}
 
 	profOpt := p.buildProfileOptionFast(selection, targetProfile, model)
@@ -707,6 +796,7 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 		selection:                selection,
 		profileName:              targetProfile,
 		backendSessionID:         backendSID,
+		boundBackend:             backend,
 		newParams:                newParams,
 		activeModel:              model,
 		activeThoughtLevel:       thoughtLevel,
@@ -736,45 +826,75 @@ func (p *Proxy) handleSessionFork(ctx context.Context, msg *RPCMessage) {
 
 func (p *Proxy) handleSessionClose(ctx context.Context, msg *RPCMessage) {
 	proxySID := extractSessionID(msg.Params)
+	if proxySID != "" {
+		p.cancelSessionPrompts(proxySID)
+	}
 
-	p.mu.Lock()
-	sess, ok := p.sessions[proxySID]
-	if !ok {
-		p.mu.Unlock()
-		p.sendError(msg.ID, -32602, fmt.Sprintf("unknown sessionId %q", proxySID))
-		return
-	}
-	ps := sess.pending
-	if ps != nil {
-		ps.cancel()
-		sess.switchGen++
-		sess.pending = nil
-	}
-	profileName := sess.profileName
-	backendSID := sess.backendSessionID
-	diskProfile := sess.diskProfile
-	diskSID := sess.diskSessionID
-	hasHistory := sess.hasHistory
-	var backend Backend
-	if backendSID != "" {
-		if entry, exists := p.backends[profileName]; exists {
-			backend = entry.backend
+	var (
+		ps           *pendingSwitch
+		profileName  string
+		backendSID   string
+		boundBackend Backend
+		diskProfile  string
+		diskSID      string
+		hasHistory   bool
+		backend      Backend
+	)
+	for {
+		p.mu.Lock()
+		sess, ok := p.sessions[proxySID]
+		if !ok {
+			p.mu.Unlock()
+			p.sendError(msg.ID, -32602, fmt.Sprintf("unknown sessionId %q", proxySID))
+			return
 		}
-		delete(p.backendToProxy, backendSessionKey{profileName: profileName, backendSessionID: backendSID})
+		if sess.wakeDone != nil {
+			waitCh := sess.wakeDone
+			p.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				p.sendError(msg.ID, -32000, ctx.Err().Error())
+				return
+			}
+		}
+		ps = sess.pending
+		if ps != nil {
+			ps.cancel()
+			sess.switchGen++
+			sess.pending = nil
+		}
+		profileName = sess.profileName
+		backendSID = sess.backendSessionID
+		boundBackend = sess.boundBackend
+		diskProfile = sess.diskProfile
+		diskSID = sess.diskSessionID
+		hasHistory = sess.hasHistory
+		if backendSID != "" && boundBackend != nil {
+			if entry, exists := p.backends[profileName]; exists && entry.backend == boundBackend {
+				backend = entry.backend
+			}
+			delete(p.backendToProxy, backendSessionKey{profileName: profileName, backendSessionID: backendSID})
+		}
+		delete(p.sessions, proxySID)
+		p.mu.Unlock()
+		break
 	}
-	delete(p.sessions, proxySID)
-	p.mu.Unlock()
 
 	var result json.RawMessage
 	var rpcErr *RPCError
 	var callErr error
 	if backend != nil && backendSID != "" {
-		params := rewriteSessionID(msg.Params, proxySID, backendSID)
-		result, rpcErr, callErr = backend.Call(ctx, "session/close", params)
+		if p.beginBackendCall(profileName, backend) {
+			params := rewriteSessionID(msg.Params, proxySID, backendSID)
+			result, rpcErr, callErr = backend.Call(ctx, "session/close", params)
+			p.endBackendCall(profileName, backend)
+		}
 	}
 
-	if backendSID != "" {
-		p.releaseBackend(profileName)
+	if boundBackend != nil && backendSID != "" {
+		p.releaseBackendInstance(profileName, boundBackend)
 	} else if ps != nil {
 		select {
 		case <-ps.done:

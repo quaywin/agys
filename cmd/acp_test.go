@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
 )
@@ -80,36 +81,36 @@ func TestResolveAcpInvocation(t *testing.T) {
 		t.Fatalf("profile.Create(quaywin) failed: %v", err)
 	}
 
-	t.Run("explicit profile locks direct mode", func(t *testing.T) {
-		prof, direct, filtered, err := resolveAcpInvocation([]string{"quaywin", "--sandbox"})
+	t.Run("explicit profile locks profile while keeping proxy", func(t *testing.T) {
+		prof, direct, lockProf, filtered, err := resolveAcpInvocation([]string{"quaywin", "--sandbox"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "quaywin" || !direct {
-			t.Fatalf("expected prof=quaywin direct=true, got prof=%q direct=%v", prof, direct)
+		if prof != "quaywin" || direct || !lockProf {
+			t.Fatalf("expected prof=quaywin direct=false lockProf=true, got prof=%q direct=%v lockProf=%v", prof, direct, lockProf)
 		}
 		if len(filtered) != 1 || filtered[0] != "--sandbox" {
 			t.Fatalf("unexpected filtered args: %v", filtered)
 		}
 	})
 
-	t.Run("direct flag before explicit profile still resolves profile", func(t *testing.T) {
-		prof, direct, filtered, err := resolveAcpInvocation([]string{"--direct", "quaywin"})
+	t.Run("direct flag before explicit profile enables direct bypass", func(t *testing.T) {
+		prof, direct, lockProf, filtered, err := resolveAcpInvocation([]string{"--direct", "quaywin"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "quaywin" || !direct || len(filtered) != 0 {
-			t.Fatalf("expected prof=quaywin direct=true filtered=[], got prof=%q direct=%v filtered=%v", prof, direct, filtered)
+		if prof != "quaywin" || !direct || !lockProf || len(filtered) != 0 {
+			t.Fatalf("expected prof=quaywin direct=true lockProf=true filtered=[], got prof=%q direct=%v lockProf=%v filtered=%v", prof, direct, lockProf, filtered)
 		}
 	})
 
-	t.Run("auto keeps multiplexing proxy enabled by default", func(t *testing.T) {
-		prof, direct, filtered, err := resolveAcpInvocation([]string{"AUTO", "--sandbox"})
+	t.Run("auto keeps multiplexing proxy unlocked by default", func(t *testing.T) {
+		prof, direct, lockProf, filtered, err := resolveAcpInvocation([]string{"AUTO", "--sandbox"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "auto" || direct {
-			t.Fatalf("expected prof=auto direct=false, got prof=%q direct=%v", prof, direct)
+		if prof != "auto" || direct || lockProf {
+			t.Fatalf("expected prof=auto direct=false lockProf=false, got prof=%q direct=%v lockProf=%v", prof, direct, lockProf)
 		}
 		if len(filtered) != 1 || filtered[0] != "--sandbox" {
 			t.Fatalf("unexpected filtered args: %v", filtered)
@@ -117,54 +118,80 @@ func TestResolveAcpInvocation(t *testing.T) {
 	})
 
 	t.Run("auto with --direct bypasses proxy", func(t *testing.T) {
-		prof, direct, filtered, err := resolveAcpInvocation([]string{"auto", "--direct"})
+		prof, direct, lockProf, filtered, err := resolveAcpInvocation([]string{"auto", "--direct"})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "auto" || !direct || len(filtered) != 0 {
-			t.Fatalf("expected prof=auto direct=true filtered=[], got prof=%q direct=%v filtered=%v", prof, direct, filtered)
+		if prof != "auto" || !direct || lockProf || len(filtered) != 0 {
+			t.Fatalf("expected prof=auto direct=true lockProf=false filtered=[], got prof=%q direct=%v lockProf=%v filtered=%v", prof, direct, lockProf, filtered)
 		}
 	})
 
-	t.Run("no args defaults to auto with proxy when current profile unset", func(t *testing.T) {
-		prof, direct, _, err := resolveAcpInvocation(nil)
+	t.Run("no args defaults to auto unlocked when current profile unset", func(t *testing.T) {
+		prof, direct, lockProf, _, err := resolveAcpInvocation(nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "auto" || direct {
-			t.Fatalf("expected prof=auto direct=false, got prof=%q direct=%v", prof, direct)
+		if prof != "auto" || direct || lockProf {
+			t.Fatalf("expected prof=auto direct=false lockProf=false, got prof=%q direct=%v lockProf=%v", prof, direct, lockProf)
 		}
 	})
 
-	t.Run("no args with auto current profile keeps proxy", func(t *testing.T) {
+	t.Run("no args with auto current profile keeps proxy unlocked", func(t *testing.T) {
 		if err := profile.SetCurrent("auto"); err != nil {
 			t.Fatalf("SetCurrent(auto) failed: %v", err)
 		}
-		prof, direct, _, err := resolveAcpInvocation(nil)
+		prof, direct, lockProf, _, err := resolveAcpInvocation(nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "auto" || direct {
-			t.Fatalf("expected prof=auto direct=false, got prof=%q direct=%v", prof, direct)
+		if prof != "auto" || direct || lockProf {
+			t.Fatalf("expected prof=auto direct=false lockProf=false, got prof=%q direct=%v lockProf=%v", prof, direct, lockProf)
 		}
 	})
 
-	t.Run("no args with explicit current profile locks direct mode", func(t *testing.T) {
+	t.Run("no args with explicit current profile locks profile via proxy", func(t *testing.T) {
 		if err := profile.SetCurrent("quaywin"); err != nil {
 			t.Fatalf("SetCurrent failed: %v", err)
 		}
-		prof, direct, _, err := resolveAcpInvocation(nil)
+		prof, direct, lockProf, _, err := resolveAcpInvocation(nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if prof != "quaywin" || !direct {
-			t.Fatalf("expected prof=quaywin direct=true, got prof=%q direct=%v", prof, direct)
+		if prof != "quaywin" || direct || !lockProf {
+			t.Fatalf("expected prof=quaywin direct=false lockProf=true, got prof=%q direct=%v lockProf=%v", prof, direct, lockProf)
 		}
 	})
 
 	t.Run("invalid traversal profile name returns validation error", func(t *testing.T) {
-		if _, _, _, err := resolveAcpInvocation([]string{"../etc"}); err == nil {
+		if _, _, _, _, err := resolveAcpInvocation([]string{"../etc"}); err == nil {
 			t.Fatalf("expected validation error for ../etc")
 		}
 	})
+}
+
+func TestResolveAcpIdleTimeout(t *testing.T) {
+	t.Setenv("AGYS_ACP_IDLE_TIMEOUT", "")
+	if got := resolveAcpIdleTimeout(); got != 30*time.Minute {
+		t.Fatalf("expected default 30m, got %v", got)
+	}
+
+	t.Setenv("AGYS_ACP_IDLE_TIMEOUT", "10m")
+	if got := resolveAcpIdleTimeout(); got != 10*time.Minute {
+		t.Fatalf("expected 10m, got %v", got)
+	}
+
+	for _, off := range []string{"0", "0s", "off", "  OFF  ", "false", "none"} {
+		t.Setenv("AGYS_ACP_IDLE_TIMEOUT", off)
+		if got := resolveAcpIdleTimeout(); got != 0 {
+			t.Fatalf("expected 0 for %q, got %v", off, got)
+		}
+	}
+
+	for _, invalid := range []string{"invalid-duration", "-5m"} {
+		t.Setenv("AGYS_ACP_IDLE_TIMEOUT", invalid)
+		if got := resolveAcpIdleTimeout(); got != 30*time.Minute {
+			t.Fatalf("expected fallback 30m for %q, got %v", invalid, got)
+		}
+	}
 }

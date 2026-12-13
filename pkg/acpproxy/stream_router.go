@@ -69,6 +69,7 @@ func (p *Proxy) onBackendMessage(profileName string, msg *RPCMessage) {
 	if msg == nil {
 		return
 	}
+	p.touchBackend(profileName)
 	isReq := canonicalIDKey(msg.ID) != "" && msg.Method != ""
 	backendSID := extractSessionID(msg.Params)
 
@@ -361,6 +362,9 @@ func shouldPreferDiskSnapshot(memSnap, diskSnap *QuotaSnapshot) bool {
 }
 
 func (p *Proxy) buildProfileOptionFast(selection, resolvedProfile, modelName string) ConfigOption {
+	if p.cfg.LockProfile {
+		return ConfigOption{}
+	}
 	opt, _ := p.buildProfileOption(selection, resolvedProfile, modelName, false)
 	return opt
 }
@@ -436,6 +440,13 @@ func (p *Proxy) buildProfileOption(selection, resolvedProfile, modelName string,
 }
 
 func (p *Proxy) mergeProxyConfigOptions(rawBackendOpts json.RawMessage, profOpt ConfigOption, autoApprove, quotaFallback bool) json.RawMessage {
+	if p.cfg.LockProfile {
+		return injectManagedConfigOptions(
+			rawBackendOpts,
+			false,
+			BuildAutoApproveConfigOption(autoApprove),
+		)
+	}
 	return injectProxyConfigOptions(
 		rawBackendOpts,
 		profOpt,
@@ -445,6 +456,9 @@ func (p *Proxy) mergeProxyConfigOptions(rawBackendOpts json.RawMessage, profOpt 
 }
 
 func (p *Proxy) spawnQuotaRefresh(proxySID string, forceActive bool) {
+	if p.cfg.LockProfile {
+		return
+	}
 	parentCtx := p.getRunCtx()
 	p.bgWg.Add(1)
 	go func() {

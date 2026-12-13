@@ -92,6 +92,12 @@ type FreshQuotaCatalog interface {
 	RefreshQuotaFresh(ctx context.Context, profileName, modelName string) *QuotaSnapshot
 }
 
+// ProfileSessionCatalog is an optional extension of ProfileCatalog for querying
+// saved sessions scoped to a single profile without scanning other profiles.
+type ProfileSessionCatalog interface {
+	ListProfileSessions(ctx context.Context, profileName, cwd string, limit int) ([]SessionListItem, error)
+}
+
 // DefaultProfileCatalog implements ProfileCatalog and FreshQuotaCatalog using pkg/profile.
 type DefaultProfileCatalog struct{}
 
@@ -210,9 +216,19 @@ func (DefaultProfileCatalog) ExistsAndEnabled(profileName string) error {
 	return nil
 }
 
+func validateSessionID(raw string) (string, error) {
+	sid := strings.TrimSpace(raw)
+	if sid == "" || sid == "." || sid == ".." ||
+		filepath.Base(sid) != sid || strings.ContainsAny(sid, "/\\\x00") {
+		return "", fmt.Errorf("invalid session ID %q", raw)
+	}
+	return sid, nil
+}
+
 // FindProfileForSession locates which enabled profile owns the given conversation/session ID on disk.
 func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
-	if strings.TrimSpace(sessionID) == "" {
+	sid, err := validateSessionID(sessionID)
+	if err != nil {
 		return ""
 	}
 	profiles, err := profile.ListEnabled()
@@ -225,16 +241,16 @@ func (DefaultProfileCatalog) FindProfileForSession(sessionID string) string {
 			continue
 		}
 		for _, sub := range []string{
-			filepath.Join(".gemini", "antigravity-cli", "brain", sessionID),
-			filepath.Join(".gemini", "antigravity", "brain", sessionID),
+			filepath.Join(".gemini", "antigravity-cli", "brain", sid),
+			filepath.Join(".gemini", "antigravity", "brain", sid),
 		} {
 			if info, statErr := os.Stat(filepath.Join(dir, sub)); statErr == nil && info.IsDir() {
 				return p
 			}
 		}
 		for _, sub := range []string{
-			filepath.Join(".gemini", "antigravity-cli", "conversations", sessionID+".db"),
-			filepath.Join(".gemini", "antigravity", "conversations", sessionID+".db"),
+			filepath.Join(".gemini", "antigravity-cli", "conversations", sid+".db"),
+			filepath.Join(".gemini", "antigravity", "conversations", sid+".db"),
 		} {
 			if info, statErr := os.Stat(filepath.Join(dir, sub)); statErr == nil && !info.IsDir() {
 				return p
@@ -255,13 +271,12 @@ var errSessionCacheNoChange = errors.New("session cache entry not present")
 // and cached summary entry for profileName/sessionID without touching real conversations.
 func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) error {
 	profileName = strings.TrimSpace(profileName)
-	sessionID = strings.TrimSpace(sessionID)
 	if err := profile.ValidateName(profileName); err != nil {
 		return err
 	}
-	if sessionID == "" || sessionID == "." || sessionID == ".." ||
-		filepath.Base(sessionID) != sessionID || strings.ContainsAny(sessionID, "/\\\x00") {
-		return fmt.Errorf("invalid session ID %q", sessionID)
+	sessionID, err := validateSessionID(sessionID)
+	if err != nil {
+		return err
 	}
 
 	profileDir, err := profile.GetProfileDir(profileName)
@@ -310,11 +325,11 @@ func (DefaultProfileCatalog) DeleteEmptySession(profileName, sessionID string) e
 	return firstErr
 }
 
-// ListAllSessions scans all enabled profiles on disk and returns ACP session/list items matching cwd.
-func (DefaultProfileCatalog) ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error) {
+func listSessionsFiltered(ctx context.Context, profileName, cwd string, limit int) ([]SessionListItem, error) {
 	disabled, _ := profile.GetAllDisabled()
 	sessions, err := session.ListSessions(ctx, session.SessionFilter{
 		Project: cwd,
+		Profile: profileName,
 		All:     cwd == "",
 		Limit:   limit,
 	})
@@ -343,6 +358,16 @@ func (DefaultProfileCatalog) ListAllSessions(ctx context.Context, cwd string, li
 		})
 	}
 	return items, nil
+}
+
+// ListAllSessions scans all enabled profiles on disk and returns ACP session/list items matching cwd.
+func (DefaultProfileCatalog) ListAllSessions(ctx context.Context, cwd string, limit int) ([]SessionListItem, error) {
+	return listSessionsFiltered(ctx, "", cwd, limit)
+}
+
+// ListProfileSessions scans only profileName on disk and returns ACP session/list items matching cwd.
+func (DefaultProfileCatalog) ListProfileSessions(ctx context.Context, profileName, cwd string, limit int) ([]SessionListItem, error) {
+	return listSessionsFiltered(ctx, profileName, cwd, limit)
 }
 
 func formatPercent(fraction float64) int {
@@ -672,15 +697,16 @@ func BuildQuotaFallbackConfigOption(enabled bool) ConfigOption {
 	}
 }
 
-// injectProfileOption appends or replaces ProfileConfigOptionID inside a raw configOptions JSON array,
-// demoting any backend thought_level option to `_thought_level` so Profile owns the visible slot.
-func injectProfileOption(rawConfigOptions json.RawMessage, profOpt ConfigOption) json.RawMessage {
-	return injectProxyConfigOptions(rawConfigOptions, profOpt)
-}
-
 // injectProxyConfigOptions appends or replaces proxy-managed config options (Profile + extraOpts)
 // inside rawConfigOptions while demoting any backend thought_level option to `_thought_level`.
 func injectProxyConfigOptions(rawConfigOptions json.RawMessage, profOpt ConfigOption, extraOpts ...ConfigOption) json.RawMessage {
+	managed := make([]ConfigOption, 0, 1+len(extraOpts))
+	managed = append(managed, profOpt)
+	managed = append(managed, extraOpts...)
+	return injectManagedConfigOptions(rawConfigOptions, true, managed...)
+}
+
+func injectManagedConfigOptions(rawConfigOptions json.RawMessage, demoteThoughtLevel bool, managedOpts ...ConfigOption) json.RawMessage {
 	var items []json.RawMessage
 	if len(rawConfigOptions) > 0 && string(rawConfigOptions) != "null" {
 		_ = json.Unmarshal(rawConfigOptions, &items)
@@ -691,14 +717,14 @@ func injectProxyConfigOptions(rawConfigOptions json.RawMessage, profOpt ConfigOp
 		AutoApproveConfigOptionID:   true,
 		QuotaFallbackConfigOptionID: true,
 	}
-	for _, opt := range extraOpts {
+	for _, opt := range managedOpts {
 		if opt.ID != "" {
 			stripIDs[opt.ID] = true
 		}
 	}
 
 	demotedCatJSON, _ := json.Marshal(demotedThoughtLevelCategory)
-	filtered := make([]json.RawMessage, 0, len(items)+1+len(extraOpts))
+	filtered := make([]json.RawMessage, 0, len(items)+len(managedOpts))
 	for _, item := range items {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal(item, &obj) == nil && obj != nil {
@@ -707,7 +733,7 @@ func injectProxyConfigOptions(rawConfigOptions json.RawMessage, profOpt ConfigOp
 			if stripIDs[id] {
 				continue
 			}
-			if id == "thought_level" || cat == ProfileConfigCategory {
+			if demoteThoughtLevel && (id == "thought_level" || cat == ProfileConfigCategory) {
 				obj["category"] = demotedCatJSON
 				if reencoded, mErr := json.Marshal(obj); mErr == nil {
 					filtered = append(filtered, reencoded)
@@ -718,18 +744,12 @@ func injectProxyConfigOptions(rawConfigOptions json.RawMessage, profOpt ConfigOp
 		filtered = append(filtered, item)
 	}
 
-	encoded, err := json.Marshal(profOpt)
-	if err != nil {
-		return rawConfigOptions
-	}
-	filtered = append(filtered, encoded)
-
-	for _, opt := range extraOpts {
-		extraEncoded, mErr := json.Marshal(opt)
+	for _, opt := range managedOpts {
+		encoded, mErr := json.Marshal(opt)
 		if mErr != nil {
 			return rawConfigOptions
 		}
-		filtered = append(filtered, extraEncoded)
+		filtered = append(filtered, encoded)
 	}
 
 	out, err := json.Marshal(filtered)

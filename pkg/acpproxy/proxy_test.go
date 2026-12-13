@@ -371,6 +371,15 @@ func (h *proxyTestHarness) stop() {
 }
 
 func startProxyHarnessWithCache(t *testing.T, initialSel, initialResolved string, cat ProfileCatalog, initCache InitResultCache, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
+	return startProxyHarnessWithConfig(t, Config{
+		InitialSelection: initialSel,
+		InitialResolved:  initialResolved,
+		Catalog:          cat,
+		InitCache:        initCache,
+	}, handler)
+}
+
+func startProxyHarnessWithConfig(t *testing.T, cfg Config, handler func(*fakeBackend, context.Context, string, json.RawMessage) (json.RawMessage, *RPCError, error)) *proxyTestHarness {
 	t.Helper()
 	clientInR, clientInW := io.Pipe()
 	clientOutR, clientOutW := io.Pipe()
@@ -382,22 +391,22 @@ func startProxyHarnessWithCache(t *testing.T, initialSel, initialResolved string
 		backends: make(map[string][]*fakeBackend),
 	}
 
-	p := New(Config{
-		InitialSelection: initialSel,
-		InitialResolved:  initialResolved,
-		Catalog:          cat,
-		InitCache:        initCache,
-		Stdin:            clientInR,
-		Stdout:           clientOutW,
-		Stderr:           io.Discard,
-		Factory: func(ctx context.Context, profileName string, args []string, onServerMsg func(string, *RPCMessage)) (Backend, error) {
+	cfg.Stdin = clientInR
+	cfg.Stdout = clientOutW
+	if cfg.Stderr == nil {
+		cfg.Stderr = io.Discard
+	}
+	if cfg.Factory == nil {
+		cfg.Factory = func(ctx context.Context, profileName string, args []string, onServerMsg func(string, *RPCMessage)) (Backend, error) {
 			fb := newFakeBackend(profileName, onServerMsg, handler)
 			h.backendsMu.Lock()
 			h.backends[profileName] = append(h.backends[profileName], fb)
 			h.backendsMu.Unlock()
 			return fb, nil
-		},
-	})
+		}
+	}
+
+	p := New(cfg)
 	h.proxy = p
 
 	go func() {
@@ -3923,5 +3932,725 @@ func TestProxy_ModelChangeWithinCooldownUpdatesQuotaFromFastCache(t *testing.T) 
 	}
 	if got := cat.refreshCnt.Load(); got != refreshBefore {
 		t.Errorf("expected no network RefreshQuota during cooldown, before=%d after=%d", refreshBefore, got)
+	}
+}
+
+func TestProxy_LockProfileHidesSelectorRejectsSwitchesAndScopesSessions(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"quaywin", "khoinguyen"},
+		autoTarget: "khoinguyen",
+		sessionHome: map[string]string{
+			"other-sid": "khoinguyen",
+		},
+		diskSessions: []SessionListItem{
+			{SessionID: "q-1", Cwd: "/repo", Title: "Quaywin thread", UpdatedAt: "2026-12-13T10:00:00Z", Profile: "quaywin"},
+			{SessionID: "k-1", Cwd: "/repo", Title: "Khoinguyen thread", UpdatedAt: "2026-12-13T11:00:00Z", Profile: "khoinguyen"},
+		},
+	}
+
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		Catalog:          cat,
+	}, nil)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/new failed: %+v", r2.Error)
+	}
+
+	var newRes struct {
+		SessionID     string         `json:"sessionId"`
+		ConfigOptions []ConfigOption `json:"configOptions"`
+	}
+	if err := json.Unmarshal(r2.Result, &newRes); err != nil {
+		t.Fatalf("unmarshal session/new failed: %v", err)
+	}
+
+	var sawThought, sawAutoApprove bool
+	for _, opt := range newRes.ConfigOptions {
+		switch opt.ID {
+		case ProfileConfigOptionID, QuotaFallbackConfigOptionID:
+			t.Fatalf("locked proxy must not expose %q in configOptions", opt.ID)
+		case "thought_level":
+			sawThought = true
+			if opt.Category != "thought_level" {
+				t.Errorf("locked proxy must not demote thought_level category, got %q", opt.Category)
+			}
+		case AutoApproveConfigOptionID:
+			sawAutoApprove = true
+		}
+	}
+	if !sawThought || !sawAutoApprove {
+		t.Fatalf("expected thought_level (%v) and agys_auto_approve (%v) preserved", sawThought, sawAutoApprove)
+	}
+
+	// Switching profile or quota fallback must be rejected cleanly.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option", "params": map[string]any{
+		"sessionId": newRes.SessionID,
+		"configId":  ProfileConfigOptionID,
+		"value":     "khoinguyen",
+	}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error == nil || !strings.Contains(r3.Error.Message, "locked") {
+		t.Fatalf("expected locked error for agys_profile switch, got %+v", r3)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": map[string]any{
+		"sessionId": newRes.SessionID,
+		"configId":  QuotaFallbackConfigOptionID,
+		"value":     "on",
+	}})
+	r4 := h.waitForID(t, "4")
+	if r4.Error == nil || !strings.Contains(r4.Error.Message, "locked") {
+		t.Fatalf("expected locked error for agys_quota_fallback switch, got %+v", r4)
+	}
+
+	// session/list must only return quaywin threads without [quaywin] prefix.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/list", "params": map[string]any{"cwd": "/repo"}})
+	r5 := h.waitForID(t, "5")
+	var listRes struct {
+		Sessions []SessionListItem `json:"sessions"`
+	}
+	if err := json.Unmarshal(r5.Result, &listRes); err != nil {
+		t.Fatalf("unmarshal session/list failed: %v", err)
+	}
+	if len(listRes.Sessions) != 1 || listRes.Sessions[0].SessionID != "q-1" || listRes.Sessions[0].Title != "Quaywin thread" {
+		t.Fatalf("expected only quaywin session q-1 without prefix, got %+v", listRes.Sessions)
+	}
+
+	// session/load for an ID belonging to khoinguyen must stay on locked quaywin.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "session/load", "params": map[string]any{"sessionId": "other-sid", "cwd": "/repo"}})
+	r6 := h.waitForID(t, "6")
+	if r6.Error != nil {
+		t.Fatalf("session/load failed: %+v", r6.Error)
+	}
+
+	h.backendsMu.Lock()
+	khoiCount := len(h.backends["khoinguyen"])
+	quayCount := len(h.backends["quaywin"])
+	h.backendsMu.Unlock()
+	if khoiCount != 0 || quayCount != 1 {
+		t.Fatalf("expected only quaywin backend spawned (quaywin=%d, khoinguyen=%d)", quayCount, khoiCount)
+	}
+	if got := cat.refreshCnt.Load(); got != 0 {
+		t.Errorf("expected zero quota refreshes in locked mode, got %d", got)
+	}
+}
+
+func TestProxy_IdleHibernationAndSeamlessResume(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"quaywin"},
+		autoTarget: "quaywin",
+	}
+
+	var resumes []string
+	var mu sync.Mutex
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		IdleTimeout:      45 * time.Millisecond,
+		Catalog:          cat,
+	}, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/resume":
+			var req struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(params, &req)
+			mu.Lock()
+			resumes = append(resumes, req.SessionID)
+			mu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId": req.SessionID,
+				"configOptions": []ConfigOption{
+					{ID: "model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon"},
+					{ID: "thought_level", Category: "thought_level", Type: "select", CurrentValue: "high"},
+					{ID: "mode", Category: "mode", Type: "select", CurrentValue: "auto"},
+				},
+			})
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID, "prompt": []any{}}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("first prompt failed: %+v", r3.Error)
+	}
+
+	waitClosed := func(idx int) *fakeBackend {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			h.backendsMu.Lock()
+			var b *fakeBackend
+			if len(h.backends["quaywin"]) > idx {
+				b = h.backends["quaywin"][idx]
+			}
+			h.backendsMu.Unlock()
+			if b != nil && b.isClosed() {
+				return b
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for backend[%d] to hibernate and close", idx)
+		return nil
+	}
+
+	b0 := waitClosed(0)
+	if b0.callCount("session/close") != 1 {
+		t.Errorf("expected session/close called before hibernation, got %d", b0.callCount("session/close"))
+	}
+
+	snap := h.proxy.getSessionSnapshot(s2.SessionID)
+	if snap == nil || !snap.hibernated || snap.backendSessionID != "" {
+		t.Fatalf("expected hibernated session state, got %+v", snap)
+	}
+
+	// Changing model while hibernated must wake backend #2 via session/resume and apply set_config_option.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option", "params": map[string]any{
+		"sessionId": s2.SessionID,
+		"configId":  "model",
+		"value":     "claude-sonnet-4-6",
+	}})
+	r4 := h.waitForID(t, "4")
+	if r4.Error != nil {
+		t.Fatalf("set_config_option while hibernated failed: %+v", r4.Error)
+	}
+
+	// Let backend #2 hibernate too, then send a prompt; backend #3 must resume and sync claude-sonnet-4-6.
+	_ = waitClosed(1)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID, "prompt": []any{}}})
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("prompt after second hibernation failed: %+v", r5.Error)
+	}
+
+	// Drain buffered notifications briefly and verify no crash-restart notice was emitted.
+	drainDeadline := time.After(50 * time.Millisecond)
+drainLoop:
+	for {
+		select {
+		case m, ok := <-h.messages:
+			if !ok {
+				break drainLoop
+			}
+			if m.Method == "session/update" && strings.Contains(string(m.Params), "restarted") {
+				t.Fatalf("hibernation wake-up must not emit crash restart notice: %s", string(m.Params))
+			}
+		case <-drainDeadline:
+			break drainLoop
+		}
+	}
+
+	mu.Lock()
+	resumeCount := len(resumes)
+	mu.Unlock()
+	if resumeCount < 2 {
+		t.Errorf("expected at least 2 session/resume calls across two hibernations, got %d (%v)", resumeCount, resumes)
+	}
+
+	h.backendsMu.Lock()
+	b2 := h.backends["quaywin"][2]
+	h.backendsMu.Unlock()
+	if b2.callCount("session/set_config_option") == 0 {
+		t.Errorf("expected activeModel claude-sonnet-4-6 synced on wake")
+	}
+}
+
+func TestProxy_IdleHibernationSkipsInFlightPromptAndPrunesEmptyDraft(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"quaywin"},
+		autoTarget: "quaywin",
+	}
+
+	promptGate := make(chan struct{})
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		IdleTimeout:      30 * time.Millisecond,
+		Catalog:          cat,
+	}, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/prompt" {
+			<-promptGate
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	// 1. Empty draft (!hasHistory) should hibernate and prune without crashing, then close cleanly without spawning.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var sEmpty struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &sEmpty)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := len(h.backends["quaywin"]) > 0 && h.backends["quaywin"][0].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cat.mu.Lock()
+	deleted := append([]deleteCall(nil), cat.deletedCalls...)
+	cat.mu.Unlock()
+	if len(deleted) != 1 {
+		t.Fatalf("expected empty draft pruned on hibernate, deleted=%v", deleted)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/close", "params": map[string]any{"sessionId": sEmpty.SessionID}})
+	r3 := h.waitForID(t, "3")
+	if r3.Error != nil {
+		t.Fatalf("session/close on hibernated session failed: %+v", r3.Error)
+	}
+	h.backendsMu.Lock()
+	if len(h.backends["quaywin"]) != 1 {
+		h.backendsMu.Unlock()
+		t.Fatalf("session/close on hibernated session must not spawn a new backend, got %d", len(h.backends["quaywin"]))
+	}
+	h.backendsMu.Unlock()
+
+	// 2. Active session with in-flight prompt must NOT be hibernated while prompt is running.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r4 := h.waitForID(t, "4")
+	var sBusy struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r4.Result, &sBusy)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": map[string]any{"sessionId": sBusy.SessionID, "prompt": []any{}}})
+	time.Sleep(90 * time.Millisecond) // > 3x IdleTimeout
+
+	h.backendsMu.Lock()
+	bBusy := h.backends["quaywin"][1]
+	h.backendsMu.Unlock()
+	if bBusy.isClosed() {
+		close(promptGate)
+		t.Fatalf("active backend with in-flight prompt must not hibernate")
+	}
+
+	close(promptGate)
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("in-flight prompt failed: %+v", r5.Error)
+	}
+}
+
+func TestProxy_MultiSessionCrashRecoveryPreservesRefCountAndResumesSiblings(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+	}
+
+	var resumes []string
+	var mu sync.Mutex
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/resume" {
+			var req struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(params, &req)
+			mu.Lock()
+			resumes = append(resumes, req.SessionID)
+			mu.Unlock()
+			raw, _ := json.Marshal(map[string]any{"sessionId": req.SessionID, "configOptions": []ConfigOption{}})
+			return raw, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s1 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s1)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r3 := h.waitForID(t, "3")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r3.Result, &s2)
+
+	// Crash backend #1 shared by s1 and s2.
+	h.backendsMu.Lock()
+	b0 := h.backends["work"][0]
+	h.backendsMu.Unlock()
+	_ = b0.Close()
+
+	// Prompt s1 -> spawns backend #2 and resumes s1.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	if r4 := h.waitForID(t, "4"); r4.Error != nil {
+		t.Fatalf("s1 prompt recovery failed: %+v", r4.Error)
+	}
+
+	// Prompt s2 -> MUST resume s2 on backend #2 and increment refCount to 2.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID, "prompt": []any{}}})
+	if r5 := h.waitForID(t, "5"); r5.Error != nil {
+		t.Fatalf("s2 prompt recovery failed: %+v", r5.Error)
+	}
+
+	// Closing s2 must leave backend #2 alive (refCount=1) for s1.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "session/close", "params": map[string]any{"sessionId": s2.SessionID}})
+	if r6 := h.waitForID(t, "6"); r6.Error != nil {
+		t.Fatalf("s2 close failed: %+v", r6.Error)
+	}
+
+	h.backendsMu.Lock()
+	b1 := h.backends["work"][1]
+	backendCnt := len(h.backends["work"])
+	h.backendsMu.Unlock()
+	if backendCnt != 2 || b1.isClosed() {
+		t.Fatalf("expected backend #2 alive after closing s2 (backendCnt=%d, closed=%v)", backendCnt, b1.isClosed())
+	}
+
+	// s1 can still prompt on backend #2.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 7, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	if r7 := h.waitForID(t, "7"); r7.Error != nil {
+		t.Fatalf("s1 prompt after s2 close failed: %+v", r7.Error)
+	}
+
+	mu.Lock()
+	resumeCnt := len(resumes)
+	mu.Unlock()
+	if resumeCnt != 2 {
+		t.Errorf("expected both s1 and s2 resumed onto backend #2 (got %d resumes: %v)", resumeCnt, resumes)
+	}
+}
+
+func TestProxy_ConcurrentWakeAndCloseOnHibernatedSession(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"quaywin"},
+		autoTarget: "quaywin",
+	}
+
+	resumeGate := make(chan struct{})
+	var resumeStarted atomic.Bool
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		IdleTimeout:      35 * time.Millisecond,
+		Catalog:          cat,
+	}, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/resume":
+			if resumeStarted.CompareAndSwap(false, true) {
+				<-resumeGate
+			}
+			var req struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(params, &req)
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId": req.SessionID,
+				"configOptions": []ConfigOption{
+					{ID: "model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon"},
+					{ID: "thought_level", Category: "thought_level", Type: "select", CurrentValue: "high"},
+					{ID: "mode", Category: "mode", Type: "select", CurrentValue: "default"},
+				},
+			})
+			return raw, nil, nil
+		case "session/fork":
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId":     "quaywin-fork-1",
+				"configOptions": []ConfigOption{},
+			})
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s1 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s1)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	h.waitForID(t, "3")
+
+	// Wait for backend #1 to hibernate.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := len(h.backends["quaywin"]) > 0 && h.backends["quaywin"][0].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Trigger concurrent prompt + set_config_option while session is hibernated and blocked in resume.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	for !resumeStarted.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/set_config_option", "params": map[string]any{
+		"sessionId": s1.SessionID,
+		"configId":  "model",
+		"value":     "claude-sonnet-4-6",
+	}})
+	time.Sleep(20 * time.Millisecond)
+	close(resumeGate)
+
+	if r4 := h.waitForID(t, "4"); r4.Error != nil {
+		t.Fatalf("concurrent wake prompt failed: %+v", r4.Error)
+	}
+	if r5 := h.waitForID(t, "5"); r5.Error != nil {
+		t.Fatalf("concurrent wake set_config_option failed: %+v", r5.Error)
+	}
+
+	h.backendsMu.Lock()
+	spawnCount := len(h.backends["quaywin"])
+	h.backendsMu.Unlock()
+	if spawnCount != 2 {
+		t.Fatalf("expected exactly 1 woken backend spawned for concurrent calls, got %d", spawnCount)
+	}
+
+	// Wait for backend #2 to hibernate, then verify session/load wakes backend #3 preserving activeModel.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := h.backends["quaywin"][1].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Verify session/load and session/fork also wake hibernated session cleanly preserving activeModel.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 6, "method": "session/load", "params": map[string]any{"sessionId": s1.SessionID, "cwd": "/repo"}})
+	if r6 := h.waitForID(t, "6"); r6.Error != nil {
+		t.Fatalf("session/load on hibernated session failed: %+v", r6.Error)
+	}
+	snap := h.proxy.getSessionSnapshot(s1.SessionID)
+	if snap == nil || snap.activeModel != "claude-sonnet-4-6" || snap.hibernated {
+		t.Fatalf("expected activeModel preserved and hibernated=false after session/load, got %+v", snap)
+	}
+
+	// Wait for backend #3 to hibernate, then test session/fork waking it.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := len(h.backends["quaywin"]) >= 3 && h.backends["quaywin"][2].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 7, "method": "session/fork", "params": map[string]any{"sessionId": s1.SessionID, "cwd": "/repo"}})
+	if r7 := h.waitForID(t, "7"); r7.Error != nil {
+		t.Fatalf("session/fork on hibernated session failed: %+v", r7.Error)
+	}
+}
+
+func TestProxy_CloseRacingWithWakeReleasesBackendCleanly(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"quaywin"},
+		autoTarget: "quaywin",
+	}
+
+	resumeGate := make(chan struct{})
+	var resumeStarted atomic.Bool
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		IdleTimeout:      30 * time.Millisecond,
+		Catalog:          cat,
+	}, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/resume" {
+			resumeStarted.Store(true)
+			<-resumeGate
+			var req struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(params, &req)
+			raw, _ := json.Marshal(map[string]any{"sessionId": req.SessionID, "configOptions": []ConfigOption{}})
+			return raw, nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s1 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s1)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	h.waitForID(t, "3")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := len(h.backends["quaywin"]) > 0 && h.backends["quaywin"][0].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": s1.SessionID, "prompt": []any{}}})
+	for !resumeStarted.Load() {
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/close", "params": map[string]any{"sessionId": s1.SessionID}})
+	time.Sleep(20 * time.Millisecond)
+	close(resumeGate)
+
+	_ = h.waitForID(t, "4")
+	r5 := h.waitForID(t, "5")
+	if r5.Error != nil {
+		t.Fatalf("session/close after wake failed: %+v", r5.Error)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.backendsMu.Lock()
+		closed := len(h.backends["quaywin"]) >= 2 && h.backends["quaywin"][1].isClosed()
+		h.backendsMu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.backendsMu.Lock()
+	b1 := h.backends["quaywin"][1]
+	h.backendsMu.Unlock()
+	if !b1.isClosed() {
+		t.Fatalf("expected woken backend #2 closed after session/close completed")
+	}
+}
+
+func TestProxy_LockProfileWarmInitCacheSpawnsZeroBackends(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles: []string{"quaywin"},
+		diskSessions: []SessionListItem{
+			{SessionID: "q-1", Cwd: "/repo", Title: "Saved", Profile: "quaywin"},
+		},
+	}
+	cache := NewDiskInitResultCacheAt(filepath.Join(t.TempDir(), "acp_init_cache.json"))
+	initKey := buildInitCacheKey(nil, json.RawMessage(`{"protocolVersion":1}`))
+	if initKey == "" {
+		t.Skip("agy binary not available for buildInitCacheKey")
+	}
+	cache.Save(initKey, json.RawMessage(`{"protocolVersion":1,"agentInfo":{"name":"cached-acp","version":"1.0"}}`))
+
+	h := startProxyHarnessWithConfig(t, Config{
+		InitialSelection: "quaywin",
+		InitialResolved:  "quaywin",
+		LockProfile:      true,
+		Catalog:          cat,
+		InitCache:        cache,
+	}, nil)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	if r2.Error != nil {
+		t.Fatalf("session/list failed: %+v", r2.Error)
+	}
+
+	h.backendsMu.Lock()
+	cnt := len(h.backends["quaywin"])
+	h.backendsMu.Unlock()
+	if cnt != 0 {
+		t.Fatalf("expected 0 backends spawned for initialize + session/list on warm cache, got %d", cnt)
+	}
+}
+
+func TestDefaultProfileCatalog_ListProfileSessionsAndValidation(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	dirA, err := profile.Create("alpha")
+	if err != nil {
+		t.Fatalf("Create(alpha) failed: %v", err)
+	}
+	dirB, err := profile.Create("beta")
+	if err != nil {
+		t.Fatalf("Create(beta) failed: %v", err)
+	}
+
+	// Seed one valid conversation DB in each profile.
+	for _, item := range []struct {
+		dir, sid string
+	}{
+		{dirA, "conv-alpha-1"},
+		{dirB, "conv-beta-1"},
+	} {
+		convDir := filepath.Join(item.dir, ".gemini", "antigravity-cli", "conversations")
+		if err := os.MkdirAll(convDir, 0700); err != nil {
+			t.Fatalf("MkdirAll failed: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(convDir, item.sid+".db"), []byte("sqlite"), 0600); err != nil {
+			t.Fatalf("WriteFile failed: %v", err)
+		}
+	}
+
+	cat := DefaultProfileCatalog{}
+	if got := cat.FindProfileForSession("../etc"); got != "" {
+		t.Errorf("expected path traversal FindProfileForSession to return empty, got %q", got)
+	}
+	if got := cat.FindProfileForSession("conv-alpha-1"); got != "alpha" {
+		t.Errorf("expected conv-alpha-1 owned by alpha, got %q", got)
+	}
+
+	items, err := cat.ListProfileSessions(context.Background(), "alpha", "", 50)
+	if err != nil {
+		t.Fatalf("ListProfileSessions failed: %v", err)
+	}
+	for _, it := range items {
+		if it.Profile != "alpha" {
+			t.Errorf("expected only alpha sessions, got %+v", it)
+		}
 	}
 }
