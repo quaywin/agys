@@ -40,6 +40,7 @@ type fakeCatalog struct {
 	deletedCalls []deleteCall
 	migrateErr      error
 	onMigrate       func(convID, src, dest string)
+	onRefresh       func(ctx context.Context, profileName, modelName string) *QuotaSnapshot
 	refreshCnt      atomic.Int32
 	listProfilesCnt atomic.Int32
 	fastQuotaCnt    atomic.Int32
@@ -84,6 +85,12 @@ func (c *fakeCatalog) GetFastQuota(profileName, modelName string) *QuotaSnapshot
 
 func (c *fakeCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
 	c.refreshCnt.Add(1)
+	c.mu.Lock()
+	hook := c.onRefresh
+	c.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, profileName, modelName)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if m, ok := c.freshQuotas[modelName]; ok {
@@ -3392,5 +3399,269 @@ func TestBuildProfileOption_CallsGetFastQuotaAtMostOncePerProfile(t *testing.T) 
 	_ = p.buildProfileOptionFast("work", "work", "gemini-4-neon")
 	if got := cat.fastQuotaCnt.Load(); got != 1 {
 		t.Errorf("expected GetFastQuota called once when fractions < 0, got %d", got)
+	}
+}
+
+func TestProxy_SessionNewAndForkBufferEarlyNotificationsUntilAfterResponse(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+	}
+
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/new":
+			resRaw, rpcErr, callErr := b.defaultHandle(method, params)
+			var out struct {
+				SessionID string `json:"sessionId"`
+			}
+			_ = json.Unmarshal(resRaw, &out)
+			cmdUpd, _ := json.Marshal(map[string]any{
+				"sessionId": out.SessionID,
+				"update":    map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{map[string]any{"name": "/help"}}},
+			})
+			usageUpd, _ := json.Marshal(map[string]any{
+				"sessionId": out.SessionID,
+				"update":    map[string]any{"sessionUpdate": "usage_update", "used": 1, "size": 100},
+			})
+			b.onServerMsg(b.profileName, &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: cmdUpd})
+			b.onServerMsg(b.profileName, &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: usageUpd})
+			return resRaw, rpcErr, callErr
+		case "session/fork":
+			forkSID := "work-fork-1"
+			cmdUpd, _ := json.Marshal(map[string]any{
+				"sessionId": forkSID,
+				"update":    map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": []any{map[string]any{"name": "/forked"}}},
+			})
+			usageUpd, _ := json.Marshal(map[string]any{
+				"sessionId": forkSID,
+				"update":    map[string]any{"sessionUpdate": "usage_update", "used": 2, "size": 100},
+			})
+			b.onServerMsg(b.profileName, &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: cmdUpd})
+			b.onServerMsg(b.profileName, &RPCMessage{JSONRPC: "2.0", Method: "session/update", Params: usageUpd})
+			raw, _ := json.Marshal(map[string]any{"sessionId": forkSID, "configOptions": []ConfigOption{}})
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	collectThreeOrdered := func(reqIDKey, label string) (resp *RPCMessage, sid string) {
+		var order []string
+		deadline := time.After(3 * time.Second)
+		for len(order) < 3 {
+			select {
+			case m, ok := <-h.messages:
+				if !ok {
+					t.Fatalf("%s: stream closed waiting for ordered events (got %v)", label, order)
+				}
+				if canonicalIDKey(m.ID) == reqIDKey {
+					resp = m
+					var out struct {
+						SessionID string `json:"sessionId"`
+					}
+					_ = json.Unmarshal(m.Result, &out)
+					sid = out.SessionID
+					order = append(order, "resp")
+				} else if m.Method == "session/update" {
+					var upd struct {
+						SessionID string `json:"sessionId"`
+						Update    struct {
+							SessionUpdate string `json:"sessionUpdate"`
+						} `json:"update"`
+					}
+					if json.Unmarshal(m.Params, &upd) == nil &&
+						(upd.Update.SessionUpdate == "available_commands_update" || upd.Update.SessionUpdate == "usage_update") {
+						order = append(order, upd.Update.SessionUpdate)
+					}
+				}
+			case <-deadline:
+				t.Fatalf("%s: timeout waiting for ordered events (got %v)", label, order)
+			}
+		}
+		expected := []string{"resp", "available_commands_update", "usage_update"}
+		for i := range expected {
+			if order[i] != expected[i] {
+				t.Fatalf("%s: expected order %v, got %v", label, expected, order)
+			}
+		}
+		return resp, sid
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2, newSID := collectThreeOrdered("2", "session/new")
+	if r2.Error != nil || newSID == "" {
+		t.Fatalf("session/new failed: %+v", r2)
+	}
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/fork", "params": map[string]any{"sessionId": newSID, "cwd": "/repo"}})
+	r3, forkSID := collectThreeOrdered("3", "session/fork")
+	if r3.Error != nil || forkSID == "" {
+		t.Fatalf("session/fork failed: %+v", r3)
+	}
+}
+
+func TestProxy_SessionCancelAbortsInFlightQuotaFallback(t *testing.T) {
+	var promptStarted atomic.Bool
+	var refreshCanceled atomic.Bool
+	var refreshOnce sync.Once
+	refreshEntered := make(chan struct{})
+
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		onRefresh: func(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+			if promptStarted.Load() && profileName == "personal" {
+				refreshOnce.Do(func() { close(refreshEntered) })
+				<-ctx.Done()
+				refreshCanceled.Store(true)
+				return nil
+			}
+			return &QuotaSnapshot{Fraction5H: 0.90, FractionWeekly: 0.90}
+		},
+	}
+
+	var personalPrompts atomic.Int32
+	h := startProxyHarness(t, "auto", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		if method == "session/prompt" {
+			if b.profileName == "work" {
+				return nil, &RPCError{Code: 429, Message: "RESOURCE_EXHAUSTED"}, nil
+			}
+			personalPrompts.Add(1)
+			return json.RawMessage(`{"stopReason":"end_turn"}`), nil, nil
+		}
+		return b.defaultHandle(method, params)
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Wait for initial background quota refresh notification before triggering prompt fallback.
+	h.waitFor(t, "initial quota refresh before prompt", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 90%")
+	})
+	promptStarted.Store(true)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	<-refreshEntered
+
+	// User clicks Stop -> proxy must immediately abort quota fallback without migrating or retrying.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": s2.SessionID}})
+
+	r3 := h.waitForID(t, "3")
+	if r3.Error == nil || r3.Error.Code != 429 {
+		t.Fatalf("expected original 429 after fallback aborted by cancel, got %+v", r3)
+	}
+	if !refreshCanceled.Load() {
+		t.Errorf("expected RefreshQuota context to cancel promptly on session/cancel")
+	}
+	if personalPrompts.Load() != 0 {
+		t.Errorf("expected 0 prompt retries on personal after cancel, got %d", personalPrompts.Load())
+	}
+	cat.mu.Lock()
+	migs := len(cat.migrateCalls)
+	cat.mu.Unlock()
+	if migs != 0 {
+		t.Errorf("expected 0 migrations after cancel, got %d", migs)
+	}
+}
+
+func TestProxy_AutoRecoversCrashedBackendOnNextPrompt(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work"},
+		autoTarget: "work",
+	}
+
+	var resumeSID atomic.Value
+	var promptCount atomic.Int32
+	h := startProxyHarness(t, "work", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+		switch method {
+		case "session/prompt":
+			n := promptCount.Add(1)
+			raw, _ := json.Marshal(map[string]any{"stopReason": "end_turn", "turn": n})
+			return raw, nil, nil
+		case "session/resume":
+			sid := extractSessionID(params)
+			resumeSID.Store(sid)
+			raw, _ := json.Marshal(map[string]any{
+				"sessionId": sid,
+				"configOptions": []ConfigOption{
+					{ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: "gemini-4-neon"},
+				},
+			})
+			return raw, nil, nil
+		default:
+			return b.defaultHandle(method, params)
+		}
+	})
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+	if r3 := h.waitForID(t, "3"); r3.Error != nil {
+		t.Fatalf("prompt #1 failed: %+v", r3.Error)
+	}
+
+	// Simulate backend process crashing unexpectedly between turns.
+	workB1 := h.latestBackend("work")
+	if workB1 == nil {
+		t.Fatalf("expected initial work backend")
+	}
+	_ = workB1.Close()
+
+	// Next prompt on the same proxy session must respawn backend, call session/resume, and succeed.
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+
+	var sawRestartNotice bool
+	var r4 *RPCMessage
+	deadline := time.After(3 * time.Second)
+	for r4 == nil {
+		select {
+		case m, ok := <-h.messages:
+			if !ok {
+				t.Fatalf("stream closed waiting for recovered prompt #2")
+			}
+			if canonicalIDKey(m.ID) == "4" {
+				r4 = m
+			} else if m.Method == "session/update" && strings.Contains(string(m.Params), "restarted") && strings.Contains(string(m.Params), "resumed") {
+				sawRestartNotice = true
+			}
+		case <-deadline:
+			t.Fatalf("timeout waiting for recovered prompt #2")
+		}
+	}
+
+	if r4.Error != nil {
+		t.Fatalf("expected prompt #2 to succeed after auto-recovery, got %+v", r4.Error)
+	}
+	if !sawRestartNotice {
+		t.Errorf("expected agent_message_chunk restart/resumed notice during recovery")
+	}
+	if gotResume, _ := resumeSID.Load().(string); gotResume != s2.SessionID {
+		t.Errorf("expected session/resume called with original sid %q, got %q", s2.SessionID, gotResume)
+	}
+	h.backendsMu.Lock()
+	backendCount := len(h.backends["work"])
+	h.backendsMu.Unlock()
+	if backendCount != 2 {
+		t.Errorf("expected 2 work backend instances (crashed + recovered), got %d", backendCount)
 	}
 }
