@@ -512,10 +512,10 @@ func TestProxy_SessionNewInjectsProfileAndQuota(t *testing.T) {
 	if len(profOpt.Options) != 3 {
 		t.Fatalf("expected 3 options (auto, work, personal), got %d", len(profOpt.Options))
 	}
-	if profOpt.Options[0].Name != "auto → work · 92%/84%" {
+	if profOpt.Options[0].Name != "auto → work · 92%(2h15m)/84%(4d)" {
 		t.Errorf("unexpected auto label: %q", profOpt.Options[0].Name)
 	}
-	if profOpt.Options[1].Name != "work · 92%/84%" || !strings.Contains(profOpt.Options[1].Description, "5h: 92% (2h15m)") || !strings.Contains(profOpt.Options[1].Description, "Wk: 84% (4d)") {
+	if profOpt.Options[1].Name != "work · 92%(2h15m)/84%(4d)" || !strings.Contains(profOpt.Options[1].Description, "5h: 92% (2h15m)") || !strings.Contains(profOpt.Options[1].Description, "Wk: 84% (4d)") {
 		t.Errorf("unexpected work option: %+v", profOpt.Options[1])
 	}
 
@@ -532,7 +532,7 @@ func TestProxy_SessionNewInjectsProfileAndQuota(t *testing.T) {
 	}
 	_ = json.Unmarshal(modelResp.Result, &modelRes)
 	profAfterModel := findConfigOption(t, modelRes.ConfigOptions, ProfileConfigOptionID)
-	if profAfterModel.Options[1].Name != "work · 30%/70%" || profAfterModel.Options[2].Name != "personal · 88%/90%" {
+	if profAfterModel.Options[1].Name != "work · 30%(40m)/70%(3d)" || profAfterModel.Options[2].Name != "personal · 88%(3h)/90%(5d)" {
 		t.Errorf("expected recalculated model quotas, got: %+v", profAfterModel.Options)
 	}
 }
@@ -922,10 +922,10 @@ func TestProxy_BackgroundQuotaRefreshAndBackendConfigOptionUpdate(t *testing.T) 
 
 	// Background refresh should push config_option_update with fresh quotas
 	updMsg := h.waitFor(t, "background quota config_option_update", func(m *RPCMessage) bool {
-		return m.Method == "session/update" && strings.Contains(string(m.Params), "personal · 99%")
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "personal · 99%(4h50m)")
 	})
-	if !strings.Contains(string(updMsg.Params), "work · 85%") {
-		t.Errorf("expected refreshed work 85%% in update: %s", string(updMsg.Params))
+	if !strings.Contains(string(updMsg.Params), "work · 85%(2h)") {
+		t.Errorf("expected refreshed work 85%%(2h) in update: %s", string(updMsg.Params))
 	}
 
 	// Backend-initiated config_option_update must still retain agys_profile
@@ -2066,5 +2066,102 @@ func TestProxy_LazySwitchCanonicalUUIDSurvivesReopen(t *testing.T) {
 	}
 	if loadedProfile != "personal" || loadedSID != proxySID {
 		t.Errorf("expected session/load on personal with %q, got profile=%q sid=%q", proxySID, loadedProfile, loadedSID)
+	}
+}
+
+
+func TestProxy_BackgroundQuotaRefreshAppliesPartialResultsOnTimeout(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles:   []string{"work", "personal"},
+		autoTarget: "work",
+		freshQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work": {Fraction5H: 0.77, FractionWeekly: 0.88},
+			},
+		},
+	}
+
+	// Custom catalog wrapper where "personal" blocks until ctx expires while "work" succeeds quickly.
+	partialCat := &timeoutPersonalCatalog{fakeCatalog: cat}
+	h := startProxyHarness(t, "work", "work", partialCat, nil)
+
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	h.waitForID(t, "1")
+	h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo", "mcpServers": []any{}}})
+	r2 := h.waitForID(t, "2")
+	var s2 struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(r2.Result, &s2)
+
+	// Reset cooldown so refreshSessionQuotas fetches immediately with a short context timeout.
+	h.proxy.mu.Lock()
+	h.proxy.lastRefreshAt = make(map[string]time.Time)
+	h.proxy.mu.Unlock()
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	go h.proxy.refreshSessionQuotas(shortCtx, s2.SessionID, true)
+
+	upd := h.waitFor(t, "partial fresh quota update", func(m *RPCMessage) bool {
+		return m.Method == "session/update" && strings.Contains(string(m.Params), "work · 77%/88%")
+	})
+	if upd == nil {
+		t.Fatalf("expected partial quota update for work despite personal timeout")
+	}
+}
+
+type timeoutPersonalCatalog struct {
+	*fakeCatalog
+}
+
+func (c *timeoutPersonalCatalog) RefreshQuota(ctx context.Context, profileName, modelName string) *QuotaSnapshot {
+	if profileName == "personal" {
+		<-ctx.Done()
+		return nil
+	}
+	return c.fakeCatalog.RefreshQuota(ctx, profileName, modelName)
+}
+
+
+func TestFormatCompactQuotaBadge_IncludesResetTimes(t *testing.T) {
+	cases := []struct {
+		name string
+		snap *QuotaSnapshot
+		want string
+	}{
+		{
+			name: "both 5h and weekly with reset times",
+			snap: &QuotaSnapshot{Fraction5H: 0.80, CompactReset5H: "4h29m", FractionWeekly: 0.79, CompactResetWeekly: "6d14h"},
+			want: "80%(4h29m)/79%(6d14h)",
+		},
+		{
+			name: "100% full omits empty reset while <100% keeps reset",
+			snap: &QuotaSnapshot{Fraction5H: 1.0, CompactReset5H: "", FractionWeekly: 0.33, CompactResetWeekly: "4d6h"},
+			want: "100%/33%(4d6h)",
+		},
+		{
+			name: "both 100% omits dashes",
+			snap: &QuotaSnapshot{Fraction5H: 1.0, CompactReset5H: "-", FractionWeekly: 1.0, CompactResetWeekly: "-"},
+			want: "100%/100%",
+		},
+		{
+			name: "5h only with reset",
+			snap: &QuotaSnapshot{Fraction5H: 0.85, CompactReset5H: "2h", FractionWeekly: -1},
+			want: "85%(2h)",
+		},
+		{
+			name: "weekly only with reset",
+			snap: &QuotaSnapshot{Fraction5H: -1, FractionWeekly: 0.80, CompactResetWeekly: "3d3h"},
+			want: "W80%(3d3h)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatCompactQuotaBadge(tc.snap); got != tc.want {
+				t.Errorf("formatCompactQuotaBadge() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

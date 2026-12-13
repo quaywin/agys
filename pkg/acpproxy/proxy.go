@@ -20,7 +20,7 @@ import (
 
 const (
 	quotaRefreshCooldown = 20 * time.Second
-	quotaFetchTimeout    = 8 * time.Second
+	quotaFetchTimeout    = 15 * time.Second
 	oldSessionCloseWait  = 1 * time.Second
 	autoResolveCacheTTL  = 30 * time.Second
 )
@@ -2300,7 +2300,9 @@ func (p *Proxy) buildProfileOptionFast(selection, resolvedProfile, modelName str
 	p.mu.Unlock()
 
 	for _, name := range profiles {
-		if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil && (snap.Fraction5H >= 0 || snap.FractionWeekly >= 0) {
+		if memCache != nil && memCache[name] != nil && (memCache[name].Fraction5H >= 0 || memCache[name].FractionWeekly >= 0) {
+			quotas[name] = memCache[name]
+		} else if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil && (snap.Fraction5H >= 0 || snap.FractionWeekly >= 0) {
 			quotas[name] = snap
 		} else if memCache != nil && memCache[name] != nil {
 			quotas[name] = memCache[name]
@@ -2309,7 +2311,9 @@ func (p *Proxy) buildProfileOptionFast(selection, resolvedProfile, modelName str
 		}
 	}
 	if resolvedProfile != "" && quotas[resolvedProfile] == nil {
-		if snap := p.cfg.Catalog.GetFastQuota(resolvedProfile, modelName); snap != nil {
+		if memCache != nil && memCache[resolvedProfile] != nil && (memCache[resolvedProfile].Fraction5H >= 0 || memCache[resolvedProfile].FractionWeekly >= 0) {
+			quotas[resolvedProfile] = memCache[resolvedProfile]
+		} else if snap := p.cfg.Catalog.GetFastQuota(resolvedProfile, modelName); snap != nil {
 			quotas[resolvedProfile] = snap
 		} else if memCache != nil && memCache[resolvedProfile] != nil {
 			quotas[resolvedProfile] = memCache[resolvedProfile]
@@ -2388,7 +2392,7 @@ func (p *Proxy) refreshSessionQuotas(ctx context.Context, proxySID string, force
 	}
 	wg.Wait()
 
-	if len(fetched) == 0 || ctx.Err() != nil {
+	if len(fetched) == 0 || p.getRunCtx().Err() != nil {
 		return
 	}
 

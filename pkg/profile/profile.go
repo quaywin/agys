@@ -387,13 +387,7 @@ func GetAgyPath() string {
 	return "agy"
 }
 
-// BuildCmdContext constructs an exec.Cmd with context cancellation for running `agy` with isolated profile environment variables.
-func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *exec.Cmd {
-	_ = EnsureKeychain(profileDir)
-	_ = SyncHerdrIntegration(profileDir)
-	_ = EnsureGitConfig(profileDir)
-	_ = EnsureGlobalSkills(profileDir)
-
+func buildIsolatedAgyCmd(ctx context.Context, profileDir string, args ...string) *exec.Cmd {
 	agyPath := GetAgyPath()
 
 	cmd := exec.CommandContext(ctx, agyPath, args...)
@@ -429,13 +423,31 @@ func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *ex
 		}
 	}
 
-	CleanStaleProfileBinaries(profileDir)
-
 	// Ensure PATH retains real user binary locations and prevents stale profile binaries from shadowing agys
 	envMap["PATH"] = SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir)
 
 	cmd.Env = SanitizeAgyEnv(os.Environ(), envMap)
 	return cmd
+}
+
+// BuildCmdContext constructs an exec.Cmd with context cancellation for running `agy` with isolated profile environment variables.
+func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *exec.Cmd {
+	_ = EnsureKeychain(profileDir)
+	_ = SyncHerdrIntegration(profileDir)
+	_ = EnsureGitConfig(profileDir)
+	_ = EnsureGlobalSkills(profileDir)
+	CleanStaleProfileBinaries(profileDir)
+
+	return buildIsolatedAgyCmd(ctx, profileDir, args...)
+}
+
+// BuildACPCmdContext constructs a fast-start exec.Cmd for `agy acp`, deferring non-critical housekeeping
+// (global skills symlink, Herdr hook sync, binary cleanup) out of the synchronous ACP launch path.
+func BuildACPCmdContext(ctx context.Context, profileDir string, args ...string) *exec.Cmd {
+	_ = EnsureKeychain(profileDir)
+	_ = EnsureGitConfig(profileDir)
+
+	return buildIsolatedAgyCmd(ctx, profileDir, args...)
 }
 
 // SanitizeAgyEnv prepares an environment variable slice for executing `agy`:

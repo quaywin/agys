@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1001,5 +1002,55 @@ func TestUnifiedTokenDiscoveryAndPriority(t *testing.T) {
 	otherLegacy := filepath.Join(profDir, ".gemini", "oauth_creds.json")
 	if _, err := os.Stat(otherLegacy); !os.IsNotExist(err) {
 		t.Errorf("expected SyncAllTokenLocations not to create %s for unified profile", otherLegacy)
+	}
+}
+
+
+func TestBuildACPCmdContext_SetsIsolatedEnvAndSanitizesSSH(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("SSH_CLIENT", "10.0.0.1 12345 22")
+	t.Setenv("SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")
+	t.Setenv("SSH_TTY", "/dev/ttys001")
+
+	profDir, err := Create("acp-fast-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	cmd := BuildACPCmdContext(context.Background(), profDir, "acp", "--sandbox")
+	if cmd == nil {
+		t.Fatalf("expected non-nil exec.Cmd")
+	}
+
+	envLookup := make(map[string]string, len(cmd.Env))
+	for _, e := range cmd.Env {
+		parts := strings.SplitN(e, "=", 2)
+		if len(parts) == 2 {
+			envLookup[parts[0]] = parts[1]
+		}
+	}
+
+	if envLookup["HOME"] != profDir {
+		t.Errorf("expected HOME=%q, got %q", profDir, envLookup["HOME"])
+	}
+	if envLookup["AGYS_PROFILE"] != "acp-fast-prof" {
+		t.Errorf("expected AGYS_PROFILE=acp-fast-prof, got %q", envLookup["AGYS_PROFILE"])
+	}
+	if want := filepath.Join(profDir, ".gemini"); envLookup["GEMINI_DIR"] != want {
+		t.Errorf("expected GEMINI_DIR=%q, got %q", want, envLookup["GEMINI_DIR"])
+	}
+	if want := filepath.Join(profDir, ".gemini", "antigravity-cli"); envLookup["GEMINI_CLI_DIR"] != want {
+		t.Errorf("expected GEMINI_CLI_DIR=%q, got %q", want, envLookup["GEMINI_CLI_DIR"])
+	}
+	if envLookup["TERM_PROGRAM"] == "" {
+		t.Errorf("expected non-empty TERM_PROGRAM")
+	}
+	for _, stripped := range []string{"SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"} {
+		if _, ok := envLookup[stripped]; ok {
+			t.Errorf("expected %s to be stripped from cmd.Env", stripped)
+		}
 	}
 }

@@ -32,13 +32,19 @@ const (
 	quotaCacheFilename           = "quota_cache.json"
 	oauthTokenURL                = "https://oauth2.googleapis.com/token"
 	minAntigravityQuotaClientVer = "2.35.0"
+	cliUsageReuseTTL = 3 * time.Minute
 	// TierCacheTTL defines how long cached profile subscription tier metadata stays fresh.
 	TierCacheTTL = 6 * time.Hour
 )
 
+const (
+	defaultLoadCodeAssistURL           = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+	defaultRetrieveUserQuotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+)
+
 var (
-	loadCodeAssistURL           = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
-	retrieveUserQuotaSummaryURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+	loadCodeAssistURL           = defaultLoadCodeAssistURL
+	retrieveUserQuotaSummaryURL = defaultRetrieveUserQuotaSummaryURL
 )
 
 var (
@@ -131,14 +137,14 @@ func classifyQuotaGroup(group *QuotaGroup) (isGroup3P bool, isGroupGemini bool) 
 	return isGroup3P, isGroupGemini
 }
 
-// CachedProfileQuota stores cached user quota summary with a timestamp.
+// CachedProfileQuota stores cached user quota summary with timestamps.
 type CachedProfileQuota struct {
-	Summary   *QuotaSummary `json:"summary"`
-	UpdatedAt time.Time     `json:"updated_at"`
+	Summary         *QuotaSummary `json:"summary"`
+	UpdatedAt       time.Time     `json:"updated_at"`
+	GeminiUpdatedAt time.Time     `json:"gemini_updated_at,omitempty"`
 }
 
-// SaveCachedQuota saves the quota summary for a profile to local disk cache.
-func SaveCachedQuota(profileName string, summary *QuotaSummary) error {
+func saveCachedQuotaWithGeminiTime(profileName string, summary *QuotaSummary, geminiUpdatedAt time.Time) error {
 	if profileName == "" || summary == nil {
 		return nil
 	}
@@ -147,14 +153,24 @@ func SaveCachedQuota(profileName string, summary *QuotaSummary) error {
 		return err
 	}
 	cached := CachedProfileQuota{
-		Summary:   summary,
-		UpdatedAt: time.Now(),
+		Summary:         summary,
+		UpdatedAt:       time.Now(),
+		GeminiUpdatedAt: geminiUpdatedAt,
 	}
 	data, err := json.Marshal(cached)
 	if err != nil {
 		return err
 	}
 	return WriteFileAtomic(filepath.Join(profileDir, quotaCacheFilename), data, 0600)
+}
+
+// SaveCachedQuota saves the quota summary for a profile to local disk cache.
+func SaveCachedQuota(profileName string, summary *QuotaSummary) error {
+	var geminiUpdatedAt time.Time
+	if hasGeminiQuotaGroup(summary) {
+		geminiUpdatedAt = time.Now()
+	}
+	return saveCachedQuotaWithGeminiTime(profileName, summary, geminiUpdatedAt)
 }
 
 // UpdateCachedQuotaFractions updates the cached quota summary with newly parsed real-time fractions.
@@ -280,9 +296,7 @@ func NormalizeQuotaSummary(summary *QuotaSummary) {
 	}
 }
 
-// getCachedQuotaRaw returns the cached summary exactly as stored — used by
-// write paths that must not persist derived (normalized) values.
-func getCachedQuotaRaw(profileName string, maxAge time.Duration) (*QuotaSummary, bool) {
+func getCachedQuotaEntryRaw(profileName string, maxAge time.Duration) (*CachedProfileQuota, bool) {
 	if profileName == "" {
 		return nil, false
 	}
@@ -301,7 +315,17 @@ func getCachedQuotaRaw(profileName string, maxAge time.Duration) (*QuotaSummary,
 	if maxAge > 0 && time.Since(cached.UpdatedAt) > maxAge {
 		return nil, false
 	}
-	return cached.Summary, true
+	return &cached, true
+}
+
+// getCachedQuotaRaw returns the cached summary exactly as stored — used by
+// write paths that must not persist derived (normalized) values.
+func getCachedQuotaRaw(profileName string, maxAge time.Duration) (*QuotaSummary, bool) {
+	entry, ok := getCachedQuotaEntryRaw(profileName, maxAge)
+	if !ok || entry == nil {
+		return nil, false
+	}
+	return entry.Summary, true
 }
 
 func calculateTokenFingerprint(token *OAuthToken) string {
@@ -840,6 +864,16 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 	// 0. Fast-path: Check fresh cache (TTL 45s) for instant 0ms latency,
 	// unless a cached bucket's reset boundary has already passed.
 	if cached, fresh := getCachedQuotaRaw(profileName, 45*time.Second); fresh && cached != nil && !hasExpiredResetWindow(cached) {
+		if hasGeminiQuotaGroup(cached) {
+			NormalizeQuotaSummary(cached)
+			return cached, nil
+		}
+		if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
+			merged := mergeQuotaSummaries(cached, cliSummary)
+			_ = SaveCachedQuota(profileName, merged)
+			NormalizeQuotaSummary(merged)
+			return merged, nil
+		}
 		NormalizeQuotaSummary(cached)
 		return cached, nil
 	}
@@ -910,11 +944,48 @@ func FetchQuota(ctx context.Context, profileName string) (*QuotaSummary, error) 
 	}
 
 	if err == nil && summary != nil {
+		if !hasGeminiQuotaGroup(summary) {
+			prevEntry, hasPrev := getCachedQuotaEntryRaw(profileName, 4*time.Hour)
+			var prevGeminiAt time.Time
+			hasPrevGemini := false
+			if hasPrev && prevEntry != nil && prevEntry.Summary != nil && hasGeminiQuotaGroup(prevEntry.Summary) {
+				hasPrevGemini = true
+				prevGeminiAt = prevEntry.GeminiUpdatedAt
+				if prevGeminiAt.IsZero() {
+					prevGeminiAt = prevEntry.UpdatedAt
+				}
+			}
+
+			if hasPrevGemini && !hasExpiredResetWindow(prevEntry.Summary) && !prevGeminiAt.IsZero() && time.Since(prevGeminiAt) < cliUsageReuseTTL {
+				merged := mergeQuotaSummaries(summary, prevEntry.Summary)
+				_ = saveCachedQuotaWithGeminiTime(profileName, merged, prevGeminiAt)
+				NormalizeQuotaSummary(merged)
+				return merged, nil
+			}
+
+			if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
+				summary = mergeQuotaSummaries(summary, cliSummary)
+			} else if hasPrevGemini {
+				summary = mergeQuotaSummaries(summary, prevEntry.Summary)
+				_ = saveCachedQuotaWithGeminiTime(profileName, summary, prevGeminiAt)
+				NormalizeQuotaSummary(summary)
+				return summary, nil
+			}
+		}
 		_ = SaveCachedQuota(profileName, summary)
 		return summary, nil
 	}
 
-	// 4. Fallback to stale cached quota if API network request failed (< 4 hours)
+	// 4. If CCPA failed for a non-auth reason (e.g. empty cloudaicompanionProject on individual/AICode accounts),
+	// fall back to `agy usage` CLI telemetry before falling back to stale cache.
+	if err != nil && !isUnauthenticatedError(err) {
+		if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
+			_ = SaveCachedQuota(profileName, cliSummary)
+			return cliSummary, nil
+		}
+	}
+
+	// 5. Fallback to stale cached quota if API network request failed (< 4 hours)
 	if stale, ok := GetCachedQuota(profileName, 4*time.Hour); ok && stale != nil {
 		return stale, nil
 	}

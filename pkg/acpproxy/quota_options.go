@@ -264,6 +264,14 @@ func formatPercent(fraction float64) int {
 	return pct
 }
 
+func formatCompactWindowMetric(fraction float64, compactReset string) string {
+	s := fmt.Sprintf("%d%%", formatPercent(fraction))
+	if r := strings.TrimSpace(compactReset); r != "" && r != "-" {
+		s += fmt.Sprintf("(%s)", r)
+	}
+	return s
+}
+
 func formatCompactQuotaBadge(snap *QuotaSnapshot) string {
 	if snap == nil {
 		return ""
@@ -272,11 +280,14 @@ func formatCompactQuotaBadge(snap *QuotaSnapshot) string {
 	hasWeekly := snap.FractionWeekly >= 0
 	switch {
 	case has5H && hasWeekly:
-		return fmt.Sprintf("%d%%/%d%%", formatPercent(snap.Fraction5H), formatPercent(snap.FractionWeekly))
+		return fmt.Sprintf("%s/%s",
+			formatCompactWindowMetric(snap.Fraction5H, snap.CompactReset5H),
+			formatCompactWindowMetric(snap.FractionWeekly, snap.CompactResetWeekly),
+		)
 	case has5H:
-		return fmt.Sprintf("%d%%", formatPercent(snap.Fraction5H))
+		return formatCompactWindowMetric(snap.Fraction5H, snap.CompactReset5H)
 	case hasWeekly:
-		return fmt.Sprintf("W%d%%", formatPercent(snap.FractionWeekly))
+		return "W" + formatCompactWindowMetric(snap.FractionWeekly, snap.CompactResetWeekly)
 	default:
 		return ""
 	}

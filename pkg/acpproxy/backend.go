@@ -63,6 +63,8 @@ func NewProcessBackend(ctx context.Context, profileName string, passThroughArgs 
 	return newProcessBackendWithStderr(ctx, profileName, passThroughArgs, os.Stderr, onServerMsg)
 }
 
+var acpSyncTrustedOnce sync.Once
+
 func newProcessBackendWithStderr(ctx context.Context, profileName string, passThroughArgs []string, stderr io.Writer, onServerMsg func(profileName string, msg *RPCMessage)) (*ProcessBackend, error) {
 	profileDir, err := profile.GetProfileDir(profileName)
 	if err != nil {
@@ -71,15 +73,12 @@ func newProcessBackendWithStderr(ctx context.Context, profileName string, passTh
 
 	_ = profile.SyncAllTokenLocations(profileDir)
 	_ = profile.EnsureOnboardingCompleted(profileDir)
-	_ = profile.SyncTrustedWorkspaces()
-	profile.ArmTokenKeepAlive(profileName)
+	profile.MergeSharedMcpForLaunch(profileDir)
 
 	var expectedRefreshToken string
 	if initTok, readErr := profile.ReadToken(profileName); readErr == nil && initTok != nil {
 		expectedRefreshToken = initTok.Token.RefreshToken
 	}
-
-	profile.MergeSharedMcpForLaunch(profileDir)
 
 	procCtx, cancel := context.WithCancel(context.Background())
 	if ctx != nil {
@@ -93,8 +92,8 @@ func newProcessBackendWithStderr(ctx context.Context, profileName string, passTh
 	}
 
 	agyArgs := append([]string{"acp"}, passThroughArgs...)
-	cmd := profile.BuildCmdContext(procCtx, profileDir, agyArgs...)
-	// BuildCmdContext wires os.Stdin/os.Stdout for interactive runs; detach them so pipes can be attached.
+	cmd := profile.BuildACPCmdContext(procCtx, profileDir, agyArgs...)
+	// BuildACPCmdContext wires os.Stdin/os.Stdout for interactive runs; detach them so pipes can be attached.
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	if stderr != nil {
@@ -118,6 +117,16 @@ func newProcessBackendWithStderr(ctx context.Context, profileName string, passTh
 		cancel()
 		return nil, fmt.Errorf("failed to start agy acp for profile %q: %w", profileName, err)
 	}
+
+	// Non-critical housekeeping runs in background while `agy acp` boots its language server.
+	go func(pName, pDir string) {
+		acpSyncTrustedOnce.Do(func() {
+			_ = profile.SyncTrustedWorkspaces()
+		})
+		profile.ArmTokenKeepAlive(pName)
+		_ = profile.EnsureGlobalSkills(pDir)
+		profile.CleanStaleProfileBinaries(pDir)
+	}(profileName, profileDir)
 
 	pb := &ProcessBackend{
 		profileName:          profileName,
