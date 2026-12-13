@@ -2201,13 +2201,12 @@ func (p *Proxy) handleSessionPrompt(ctx context.Context, msg *RPCMessage) {
 		}
 		tried[nextProfile] = true
 
-		p.emitAgentTextNotice(proxySID, fmt.Sprintf("\n> ⚡ Profile %q hit quota limit — switching to %q and retrying...\n\n", profileName, nextProfile))
-
 		newBackend, newBackendSID, migErr := p.fallbackMigrateSessionForPrompt(ctx, proxySID, profileName, backendSID, backend, nextProfile)
 		if migErr != nil {
 			p.logf("quota fallback %s -> %s failed: %v", profileName, nextProfile, migErr)
 			break
 		}
+		p.emitAgentTextNotice(proxySID, fmt.Sprintf("\n> ⚡ Profile %q hit quota limit — switching to %q and retrying...\n\n", profileName, nextProfile))
 		profileName = nextProfile
 		backendSID = newBackendSID
 		backend = newBackend
@@ -2291,6 +2290,7 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 	defer cancel()
 
 	quotas := make(map[string]*QuotaSnapshot, len(candidates))
+	refreshedNames := make([]string, 0, len(candidates))
 	var qMu sync.Mutex
 	var wg sync.WaitGroup
 	for _, name := range candidates {
@@ -2298,19 +2298,27 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 		go func(profName string) {
 			defer wg.Done()
 			q := p.cfg.Catalog.RefreshQuota(lookupCtx, profName, modelName)
+			refreshed := q != nil
 			if q == nil {
 				q = p.cfg.Catalog.GetFastQuota(profName, modelName)
 			}
 			if q != nil {
 				qMu.Lock()
 				quotas[profName] = q
+				if refreshed {
+					refreshedNames = append(refreshedNames, profName)
+				}
 				qMu.Unlock()
 			}
 		}(name)
 	}
 	wg.Wait()
 
+	now := time.Now()
 	p.mu.Lock()
+	for _, name := range refreshedNames {
+		p.lastRefreshAt[name] = now
+	}
 	if len(quotas) > 0 {
 		if p.quotaCache[modelName] == nil {
 			p.quotaCache[modelName] = make(map[string]*QuotaSnapshot, len(quotas))
@@ -2334,7 +2342,6 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 		fracWk   float64
 	}
 	var viable []rankedCandidate
-	hasHigh5H := false
 	for idx, name := range candidates {
 		q := quotas[name]
 		if q == nil {
@@ -2350,9 +2357,6 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 		if !ok {
 			continue
 		}
-		if f5 >= 0.90 {
-			hasHigh5H = true
-		}
 		viable = append(viable, rankedCandidate{
 			name:     name,
 			priority: idx,
@@ -2366,7 +2370,11 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 
 	sort.SliceStable(viable, func(i, j int) bool {
 		a, b := viable[i], viable[j]
-		if hasHigh5H {
+		aHigh, bHigh := a.frac5h >= 0.90, b.frac5h >= 0.90
+		if aHigh != bHigh {
+			return aHigh
+		}
+		if aHigh && bHigh {
 			if a.fracWk != b.fracWk {
 				return a.fracWk > b.fracWk
 			}
@@ -2430,6 +2438,29 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	p.mu.Unlock()
 	p.releaseBackend(oldProfile)
 
+	markFailedAfterOldClosed := func(failErr error) {
+		var sel, prof, model string
+		var autoApprove, quotaFallback bool
+		var rawBackendOpts json.RawMessage
+		p.mu.Lock()
+		if cur, exists := p.sessions[proxySID]; exists {
+			cur.backendSessionID = ""
+			cur.lastSwitchErr = failErr
+			sel = cur.selection
+			prof = cur.profileName
+			model = cur.activeModel
+			autoApprove = cur.autoApprove
+			quotaFallback = cur.quotaFallback
+			rawBackendOpts = append(json.RawMessage(nil), cur.lastBackendConfigOptions...)
+		}
+		p.mu.Unlock()
+		if prof != "" {
+			profOpt := p.buildProfileOptionFast(sel, prof, model)
+			profOpt = markProfileOptionFailed(profOpt, nextProfile, failErr)
+			p.emitConfigOptionUpdate(proxySID, p.mergeProxyConfigOptions(rawBackendOpts, profOpt, autoApprove, quotaFallback))
+		}
+	}
+
 	newResRaw, usedResume, rpcErr, callErr := p.tryMigrateAndResume(ctx, proxySID, nil, newBackend, nextProfile, oldProfile, oldBackendSID, newParamsCopy)
 	if !usedResume {
 		newParamsBytes, _ := json.Marshal(newParamsCopy)
@@ -2437,16 +2468,20 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	}
 	if callErr != nil {
 		p.releaseBackend(nextProfile)
+		markFailedAfterOldClosed(callErr)
 		return nil, "", callErr
 	}
 	if rpcErr != nil {
 		p.releaseBackend(nextProfile)
-		return nil, "", fmt.Errorf("%s", rpcErr.Message)
+		failErr := fmt.Errorf("%s", rpcErr.Message)
+		markFailedAfterOldClosed(failErr)
+		return nil, "", failErr
 	}
 
 	newResMap, parseErr := decodeObjectMap(newResRaw)
 	if parseErr != nil {
 		p.releaseBackend(nextProfile)
+		markFailedAfterOldClosed(parseErr)
 		return nil, "", parseErr
 	}
 	newBackendSID := decodeStringField(newResMap["sessionId"])
@@ -2455,7 +2490,9 @@ func (p *Proxy) fallbackMigrateSessionForPrompt(
 	}
 	if newBackendSID == "" {
 		p.releaseBackend(nextProfile)
-		return nil, "", fmt.Errorf("profile %q session/new response missing sessionId", nextProfile)
+		failErr := fmt.Errorf("profile %q session/new response missing sessionId", nextProfile)
+		markFailedAfterOldClosed(failErr)
+		return nil, "", failErr
 	}
 
 	p.mu.Lock()
@@ -2987,26 +3024,26 @@ func (p *Proxy) buildProfileOption(selection, resolvedProfile, modelName string,
 		if memCache != nil && memCache[name] != nil && (memCache[name].Fraction5H >= 0 || memCache[name].FractionWeekly >= 0) {
 			return memCache[name]
 		}
+		var diskSnap *QuotaSnapshot
 		if !memOnly {
-			if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil && (snap.Fraction5H >= 0 || snap.FractionWeekly >= 0) {
+			diskSnap = p.cfg.Catalog.GetFastQuota(name, modelName)
+			if diskSnap != nil && (diskSnap.Fraction5H >= 0 || diskSnap.FractionWeekly >= 0) {
 				if loadedFromDisk == nil {
 					loadedFromDisk = make(map[string]*QuotaSnapshot)
 				}
-				loadedFromDisk[name] = snap
-				return snap
+				loadedFromDisk[name] = diskSnap
+				return diskSnap
 			}
 		}
 		if memCache != nil && memCache[name] != nil {
 			return memCache[name]
 		}
-		if !memOnly {
-			if snap := p.cfg.Catalog.GetFastQuota(name, modelName); snap != nil {
-				if loadedFromDisk == nil {
-					loadedFromDisk = make(map[string]*QuotaSnapshot)
-				}
-				loadedFromDisk[name] = snap
-				return snap
+		if diskSnap != nil {
+			if loadedFromDisk == nil {
+				loadedFromDisk = make(map[string]*QuotaSnapshot)
 			}
+			loadedFromDisk[name] = diskSnap
+			return diskSnap
 		}
 		return nil
 	}

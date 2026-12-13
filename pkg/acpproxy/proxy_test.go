@@ -3151,7 +3151,9 @@ func TestProxy_QuotaFallbackMigratesAndRetriesOnQuotaError(t *testing.T) {
 		if !sawNotice {
 			t.Errorf("expected agent_message_chunk fallback notice before retry")
 		}
-		_ = sawProfileSwitch
+		if !sawProfileSwitch {
+			t.Errorf("expected config_option_update reflecting switched profile personal")
+		}
 
 		cat.mu.Lock()
 		migs := append([]migrateCall(nil), cat.migrateCalls...)
@@ -3264,4 +3266,131 @@ func TestProxy_QuotaFallbackMigratesAndRetriesOnQuotaError(t *testing.T) {
 			t.Errorf("expected single prompt attempt without infinite loop, got %d", workCalls.Load())
 		}
 	})
+
+	t.Run("RankingPrefersHigh5HOverLow5HHighWeekly", func(t *testing.T) {
+		cat1 := &fakeCatalog{
+			profiles: []string{"work", "profA", "profB"},
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"profA": {Fraction5H: 0.95, FractionWeekly: 0.80},
+					"profB": {Fraction5H: 0.05, FractionWeekly: 0.99},
+				},
+			},
+		}
+		p1 := New(Config{Catalog: cat1})
+		if got := p1.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "profA" {
+			t.Errorf("expected profA (5h=95%%) over profB (5h=5%%, wk=99%%), got %q", got)
+		}
+
+		cat2 := &fakeCatalog{
+			profiles: []string{"work", "profA", "profB", "profC"},
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"profA": {Fraction5H: 0.95, FractionWeekly: 0.80},
+					"profB": {Fraction5H: 0.05, FractionWeekly: 0.99},
+					"profC": {Fraction5H: 0.92, FractionWeekly: 0.96},
+				},
+			},
+		}
+		p2 := New(Config{Catalog: cat2})
+		if got := p2.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "profC" {
+			t.Errorf("expected profC (5h=92%% >=90%% and wk=96%%), got %q", got)
+		}
+	})
+
+	t.Run("PartialFailureClearsStaleBackendSessionIDAndOmitsRetryNotice", func(t *testing.T) {
+		cat := &fakeCatalog{
+			profiles:   []string{"work", "personal"},
+			autoTarget: "work",
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"work":     {Fraction5H: 0.90, FractionWeekly: 0.90},
+					"personal": {Fraction5H: 0.95, FractionWeekly: 0.98},
+				},
+			},
+		}
+
+		h := startProxyHarness(t, "auto", "work", cat, func(b *fakeBackend, ctx context.Context, method string, params json.RawMessage) (json.RawMessage, *RPCError, error) {
+			if b.profileName == "work" && method == "session/prompt" {
+				return nil, &RPCError{Code: 429, Message: "RESOURCE_EXHAUSTED"}, nil
+			}
+			if b.profileName == "personal" && (method == "session/resume" || method == "session/new") {
+				return nil, &RPCError{Code: -32000, Message: "personal backend unavailable"}, nil
+			}
+			return b.defaultHandle(method, params)
+		})
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+		h.waitForID(t, "1")
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/repo"}})
+		r2 := h.waitForID(t, "2")
+		var s2 struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(r2.Result, &s2)
+
+		h.send(t, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": s2.SessionID}})
+
+		var sawRetryNotice, sawFailedOption bool
+		var promptResp *RPCMessage
+		deadline := time.After(3 * time.Second)
+		for promptResp == nil {
+			select {
+			case m, ok := <-h.messages:
+				if !ok {
+					t.Fatalf("stream closed waiting for prompt response")
+				}
+				if canonicalIDKey(m.ID) == "3" {
+					promptResp = m
+				} else if m.Method == "session/update" {
+					body := string(m.Params)
+					if strings.Contains(body, "switching to") && strings.Contains(body, "retrying") {
+						sawRetryNotice = true
+					}
+					if strings.Contains(body, `"config_option_update"`) && strings.Contains(body, "⚠️") {
+						sawFailedOption = true
+					}
+				}
+			case <-deadline:
+				t.Fatalf("timeout waiting for prompt failure response")
+			}
+		}
+
+		if promptResp.Error == nil || promptResp.Error.Code != 429 {
+			t.Fatalf("expected original 429 error returned, got %+v", promptResp)
+		}
+		if sawRetryNotice {
+			t.Errorf("expected NO switching/retrying agent_message_chunk notice when fallback migration fails")
+		}
+		if !sawFailedOption {
+			t.Errorf("expected config_option_update warning badge after partial migration failure")
+		}
+
+		snap := h.proxy.getSessionSnapshot(s2.SessionID)
+		if snap == nil {
+			t.Fatalf("expected session snapshot to still exist")
+		}
+		if snap.backendSessionID != "" {
+			t.Errorf("expected stale backendSessionID cleared after partial fallback failure, got %q", snap.backendSessionID)
+		}
+		if snap.lastSwitchErr == nil {
+			t.Errorf("expected lastSwitchErr recorded after partial fallback failure")
+		}
+	})
+}
+
+func TestBuildProfileOption_CallsGetFastQuotaAtMostOncePerProfile(t *testing.T) {
+	cat := &fakeCatalog{
+		profiles: []string{"work"},
+		fastQuotas: map[string]map[string]*QuotaSnapshot{
+			"gemini-4-neon": {
+				"work": {Fraction5H: -1, FractionWeekly: -1, Email: "a@b.com"},
+			},
+		},
+	}
+	p := New(Config{Catalog: cat})
+	_ = p.buildProfileOptionFast("work", "work", "gemini-4-neon")
+	if got := cat.fastQuotaCnt.Load(); got != 1 {
+		t.Errorf("expected GetFastQuota called once when fractions < 0, got %d", got)
+	}
 }
