@@ -173,7 +173,7 @@ func checkMcpStdioServer(ctx context.Context, entry McpServerEntry, timeout time
 		res.Detail = fmt.Sprintf("failed to open stdout pipe: %v", err)
 		return res
 	}
-	var stderrBuf bytes.Buffer
+	var stderrBuf syncBuffer
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
@@ -301,11 +301,28 @@ func checkMcpStdioServer(ctx context.Context, entry McpServerEntry, timeout time
 	return res
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // waitForRPCResponse drains stdout lines until the JSON-RPC response with the
 // wanted id arrives, the context expires, or the stream ends. readDone lets the
 // EOF path wait briefly for the child's stderr to finish copying before it is
 // included in the failure detail.
-func waitForRPCResponse(lines <-chan string, probeCtx context.Context, wantID int64, stderrBuf *bytes.Buffer, timeout time.Duration, readDone <-chan struct{}) ([]byte, error) {
+func waitForRPCResponse(lines <-chan string, probeCtx context.Context, wantID int64, stderrBuf *syncBuffer, timeout time.Duration, readDone <-chan struct{}) ([]byte, error) {
 	waitForStderr := func() string {
 		select {
 		case <-readDone:
