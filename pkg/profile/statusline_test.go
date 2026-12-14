@@ -1110,3 +1110,88 @@ func TestHandleStatusLine_ColdCacheLiveFetch(t *testing.T) {
 		t.Errorf("expected 0 extra API calls on warm cache, got %d total", apiCalls)
 	}
 }
+
+func TestHandleStatusLine_OrchestratorEffortResolution(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("HERDR_ENV", "")
+	t.Setenv("HERDR_PANE_ID", "")
+	t.Setenv("NO_COLOR", "1")
+
+	pDir, err := Create("orch-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	_ = SetCurrent("orch-prof")
+	t.Setenv("HOME", pDir)
+	t.Setenv("AGYS_PROFILE", "orch-prof")
+
+	// Seed stale medium effort from a previous Gemini 4 Hydrogen (Medium) session
+	_ = os.WriteFile(filepath.Join(pDir, ".active_model"), []byte("Gemini 4 Hydrogen (Medium)\n"), 0600)
+	_ = os.WriteFile(filepath.Join(pDir, ".active_effort"), []byte("medium\n"), 0600)
+
+	settingsDir := filepath.Join(pDir, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(settingsDir, 0700)
+	settingsPath := filepath.Join(settingsDir, "settings.json")
+
+	// 1. Stale .active_effort from a different model must NOT bleed into Orchestrator (Neon); defaults to high
+	_ = os.WriteFile(settingsPath, []byte(`{"model":"Orchestrator (Neon)"}`), 0600)
+	if got := ResolveActiveEffort(pDir, "orchestrator-neon", ""); got != "high" {
+		t.Errorf("expected stale medium from Hydrogen not to bleed into orchestrator-neon, got %q", got)
+	}
+
+	// 2. settings.json orchestrator.planner ("Gemini 4 Neon (High)" / "(XHigh)") must be respected
+	_ = os.WriteFile(settingsPath, []byte(`{"model":"Orchestrator (Neon)","orchestrator":{"planner":"Gemini 4 Neon (XHigh)"}}`), 0600)
+	if got := ResolveActiveEffort(pDir, "orchestrator-neon", ""); got != "xhigh" {
+		t.Errorf("expected orchestrator.planner effort 'xhigh', got %q", got)
+	}
+
+	// 3. Live transcript USER_SETTINGS_CHANGE overrides stale caches and shows (high) in statusline,
+	// without overwriting settings.json["model"] to an invalid "orchestrator-neon-high" suffix.
+	_ = os.WriteFile(settingsPath, []byte(`{"model":"Gemini 4 Hydrogen (Medium)"}`), 0600)
+	convID := "conv-orch-1"
+	logsDir := filepath.Join(settingsDir, "brain", convID, ".system_generated", "logs")
+	_ = os.MkdirAll(logsDir, 0700)
+	transcriptLine := `{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting ` + "`Model Selection`" + ` from None to Gemini 4 Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}` + "\n"
+	_ = os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(transcriptLine), 0600)
+
+	payloadJSON := `{
+		"conversation_id": "conv-orch-1",
+		"model": {"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)"},
+		"context_window": {"used_percentage": 12.0},
+		"quota": {"gemini-5h": {"remaining_fraction": 0.9}}
+	}`
+	var out bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payloadJSON), &out, nil); err != nil {
+		t.Fatalf("HandleStatusLine failed: %v", err)
+	}
+
+	gotLine := out.String()
+	if !strings.Contains(gotLine, "orchestrator-neon (high)") {
+		t.Errorf("expected statusline to show 'orchestrator-neon (high)', got: %q", gotLine)
+	}
+
+	sRaw, _ := os.ReadFile(settingsPath)
+	if strings.Contains(string(sRaw), "orchestrator-neon-high") {
+		t.Errorf("settings.json must keep 'Orchestrator (Neon)' instead of invalid suffix 'orchestrator-neon-high': %s", string(sRaw))
+	}
+
+	// 4. Even if agy payload sends global fallback "effort":"medium" alongside Orchestrator (Neon),
+	// live transcript Model Selection ("Gemini 4 Neon (High)") takes precedence for statusline display.
+	payloadMedium := `{
+		"conversation_id": "conv-orch-1",
+		"effort": "medium",
+		"model": {"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)"},
+		"context_window": {"used_percentage": 15.0},
+		"quota": {"gemini-5h": {"remaining_fraction": 0.9}}
+	}`
+	var outMed bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payloadMedium), &outMed, nil); err != nil {
+		t.Fatalf("HandleStatusLine with fallback medium failed: %v", err)
+	}
+	if !strings.Contains(outMed.String(), "orchestrator-neon (high)") {
+		t.Errorf("expected statusline to keep 'orchestrator-neon (high)' over global fallback medium, got: %q", outMed.String())
+	}
+}

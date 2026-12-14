@@ -168,9 +168,11 @@ func prepareRunModelAndEffortArgs(profileDir string, agyArgs []string) ([]string
 		}
 
 		// Persist .active_model, .active_effort, and settings.json when the user explicitly selects a model or effort.
-		settingsTarget := profile.FormatModelWithEffort(effectiveModel, effectiveEffort)
-		if settingsTarget == "" {
-			settingsTarget = effectiveModel
+		settingsTarget := effectiveModel
+		if !profile.IsOrchestratorModel(effectiveModel) {
+			if formatted := profile.FormatModelWithEffort(effectiveModel, effectiveEffort); formatted != "" {
+				settingsTarget = formatted
+			}
 		}
 		_ = profile.WriteFileAtomic(filepath.Join(profileDir, ".active_model"), []byte(settingsTarget), 0600)
 		profile.SyncModelToSettings(profileDir, settingsTarget)
@@ -233,6 +235,8 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 				_ = profile.ResetSessionContext(profileDir)
 			}
 		}
+	} else if isResume && isInteractiveSession(originalUserArgs) {
+		_ = profile.ResetSessionContext(profileDir)
 	}
 
 	// Ensure statusLine hook is configured in settings.json to capture real-time context window and render footer telemetry
@@ -267,13 +271,18 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		}()
 	}
 
+	runStartTime := time.Now()
 	runErr := profile.RunCmdWithSignalsInDir(cmd.Context(), profileDir, workingDir, agyArgs...)
 
 	// Persist any token created in macOS Keychain during execution (e.g. login) to profile disk storage
 	profile.SyncKeychainTokenToDisk(profileDir, expectedRefreshToken)
 
-	// Capture latest conversation info after execution
-	idAfter, _, _ := session.GetLatestConversationFileInfo(targetProfile)
+	// Capture the conversation ID that was actually active in this run
+	sessionDir := workingDir
+	if sessionDir == "" {
+		sessionDir, _ = os.Getwd()
+	}
+	idAfter := session.ResolveExitedConversationID(targetProfile, sessionDir, resumeConvID, runStartTime)
 
 	isInteractive := isInteractiveSession(originalUserArgs)
 
@@ -561,7 +570,11 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 	if isResume {
 		if explicitConvID != "" {
 			detectedConvID = explicitConvID
-			detectedProfile, detectErr = session.FindProfileByConversation(detectedConvID)
+			if !profile.IsAuto(profileName) && session.ProfileHasConversation(profileName, detectedConvID) {
+				detectedProfile = profileName
+			} else {
+				detectedProfile, detectErr = session.FindProfileByConversation(detectedConvID)
+			}
 		} else {
 			targetDir := ""
 			if len(workingDir) > 0 && workingDir[0] != "" {

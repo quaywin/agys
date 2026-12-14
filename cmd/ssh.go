@@ -235,12 +235,15 @@ Examples:
 		// 3. Prepare remote execution command with dynamic remote proxy port to support parallel SSH connections
 		remotePort := 10800 + (os.Getpid() % 1000)
 		var agyArgsStr string
+		var directAgyArgsStr string
 		if len(agyArgs) > 0 {
 			var quoted []string
 			for _, arg := range agyArgs {
 				quoted = append(quoted, shellQuote(arg))
 			}
-			agyArgsStr = " -- " + strings.Join(quoted, " ")
+			joined := strings.Join(quoted, " ")
+			agyArgsStr = " -- " + joined
+			directAgyArgsStr = " " + joined
 		}
 
 		agysRunCmd := fmt.Sprintf("agys run %s", shellQuote(targetProfile))
@@ -272,7 +275,7 @@ Examples:
 				`else `+
 				`echo "[agys] Error: Unable to locate agy or agys on %s." >&2; exit 127; `+
 				`fi`,
-			proxyEnv, sshEnv, server, server, cdPrefix, agysRunCmd, agyArgsStr, agyArgsStr, server,
+			proxyEnv, sshEnv, server, server, cdPrefix, agysRunCmd, agyArgsStr, directAgyArgsStr, server,
 		)
 
 		remoteCmd := fmt.Sprintf("sh -c %s", shellQuote(innerCmd))

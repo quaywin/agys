@@ -234,10 +234,9 @@ Examples:
 			if err := mcp.AddSharedMcpServer(entry, mcpAddForce); err != nil {
 				return err
 			}
-			fmt.Printf("\033[1;32m✓\033[0m Added MCP server \033[1;37m%q\033[0m (%s) to the shared registry\n",
+			fmt.Printf("\033[1;32m✓\033[0m Added MCP server \033[1;37m%q\033[0m (%s) to shared registry\n",
 				entry.Name, entry.Transport())
-			fmt.Printf("  \033[90m➜ %s\033[0m\n", entry.Summary())
-			fmt.Printf("  \033[90mMerged into every profile automatically at launch (agys run/auto/gui).\033[0m\n")
+			fmt.Printf("  \033[90m➜ %s (auto-merged at launch)\033[0m\n", entry.Summary())
 			if collisions, collisionErr := mcp.LocallyOwnedMcpServerProfiles(entry.Name); collisionErr == nil && len(collisions) > 0 {
 				fmt.Printf("  \033[1;33m!\033[0m %d profile(s) own a local %q server which is never overwritten: %s\n",
 					len(collisions), entry.Name, strings.Join(collisions, ", "))
@@ -501,10 +500,9 @@ func printMcpServerRow(s mcp.McpServerEntry, tail string) {
 
 // printSharedServers renders the shared registry section.
 func printSharedServers(servers []mcp.McpServerEntry) {
-	fmt.Printf("\n\033[1;34m● Shared registry\033[0m \033[90m(%d MCP server(s) — merged into every profile at launch · %s)\033[0m\n",
-		len(servers), sharedRegistryPathHint())
+	fmt.Printf("\n\033[1;34m● Shared registry\033[0m \033[90m(%d, auto-merged at launch)\033[0m\n", len(servers))
 	if len(servers) == 0 {
-		fmt.Printf("  \033[90m(Empty — add servers with \"agys mcp add <name> -- <command>\")\033[0m\n")
+		fmt.Printf("  \033[90m(empty — 'agys mcp add <name> -- <command>')\033[0m\n")
 		return
 	}
 	for _, s := range servers {
@@ -525,9 +523,9 @@ func printSharedSection() error {
 // printEffectiveServers renders what a profile will run with after launch
 // merge. sharedOwned (from EffectiveMcpServers) tags registry-owned entries.
 func printEffectiveServers(profileName string, servers []mcp.McpServerEntry, sharedOwned map[string]bool) {
-	fmt.Printf("\n\033[1;34m● Profile %q\033[0m \033[90m(effective set — %d MCP server(s))\033[0m\n", profileName, len(servers))
+	fmt.Printf("\n\033[1;34m● Profile %q\033[0m \033[90m(%d effective)\033[0m\n", profileName, len(servers))
 	if len(servers) == 0 {
-		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", mcp.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
+		fmt.Printf("  \033[90m(none configured)\033[0m\n")
 		return
 	}
 	for _, s := range servers {
@@ -553,22 +551,14 @@ func serverExtraSuffix(s mcp.McpServerEntry) string {
 
 // printProfileServers renders a profile's raw local config (list -a view).
 func printProfileServers(profileName string, servers []mcp.McpServerEntry) {
-	fmt.Printf("\n\033[1;34m● Profile %q\033[0m (%d MCP server(s))\n", profileName, len(servers))
+	fmt.Printf("\n\033[1;34m● Profile %q\033[0m (%d)\n", profileName, len(servers))
 	if len(servers) == 0 {
-		fmt.Printf("  \033[90m(No MCP servers configured in %s)\033[0m\n", mcp.GetMcpConfigPath(filepathProfilePlaceholder(profileName)))
+		fmt.Printf("  \033[90m(none configured)\033[0m\n")
 		return
 	}
 	for _, s := range servers {
 		printMcpServerRow(s, "")
 	}
-}
-
-func filepathProfilePlaceholder(profileName string) string {
-	dir, err := profile.GetProfileDir(profileName)
-	if err != nil {
-		return profileName
-	}
-	return dir
 }
 
 // registerMcpAddFlags binds the add-command flags. Factored out so tests can

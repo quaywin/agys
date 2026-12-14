@@ -222,3 +222,79 @@ func TestFindProfileAndConvByLatestConversationInWorkspace(t *testing.T) {
 		t.Errorf("Expected fallback to (%s, %s) for unknown workspace, got (%s, %s)", p2, convID2, profU, cidU)
 	}
 }
+
+func TestResolveExitedConversationID(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	pDir, err := profile.Create("work")
+	if err != nil {
+		t.Fatalf("profile.Create failed: %v", err)
+	}
+
+	projA := filepath.Join(tempHome, "projects", "projA")
+	projB := filepath.Join(tempHome, "projects", "projB")
+	_ = os.MkdirAll(projA, 0700)
+	_ = os.MkdirAll(projB, 0700)
+
+	createConv := func(convID, proj string, mod time.Time) {
+		logsDir := filepath.Join(pDir, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs")
+		_ = os.MkdirAll(logsDir, 0700)
+		tp := filepath.Join(logsDir, "transcript.jsonl")
+		content := fmt.Sprintf(`{"step":1,"content":"<user_information>\n%s -> %s\n</user_information>\n<USER_REQUEST>hello</USER_REQUEST>"}`+"\n", proj, filepath.Base(proj))
+		_ = os.WriteFile(tp, []byte(content), 0600)
+		_ = os.Chtimes(tp, mod, mod)
+	}
+
+	past := time.Now().Add(-1 * time.Hour)
+	createConv("conv-old-A", projA, past)
+	createConv("conv-newer-B", projB, past.Add(30*time.Minute))
+
+	runStart := time.Now()
+
+	// 1. Fresh run exiting immediately with no activity must NOT return an unrelated old conversation
+	if got := ResolveExitedConversationID("work", projA, "", runStart); got != "" {
+		t.Errorf("expected empty convID for idle fresh exit, got %q", got)
+	}
+
+	// 2. Resuming conv-old-A without new prompt must keep conv-old-A (not conv-newer-B)
+	if got := ResolveExitedConversationID("work", projA, "conv-old-A", runStart); got != "conv-old-A" {
+		t.Errorf("expected resumed conv-old-A to be preserved, got %q", got)
+	}
+
+	// 3. Concurrent sessions on the same profile after runStart: workspace matching picks projA over newer projB
+	createConv("conv-active-A", projA, runStart.Add(2*time.Second))
+	createConv("conv-active-B", projB, runStart.Add(5*time.Second))
+	if got := ResolveExitedConversationID("work", projA, "", runStart); got != "conv-active-A" {
+		t.Errorf("expected workspace-matched conv-active-A, got %q", got)
+	}
+
+	// 4. Live per-pane SessionContextState updated during the run takes highest precedence
+	t.Setenv("HERDR_PANE_ID", "w9:p1")
+	statePath := filepath.Join(pDir, ".session_context_w9_p1.json")
+	stateJSON := fmt.Sprintf(`{"conversation_id":"conv-pane-live","updated_at":%q}`, runStart.Add(10*time.Second).Format(time.RFC3339Nano))
+	if err := os.WriteFile(statePath, []byte(stateJSON), 0600); err != nil {
+		t.Fatalf("failed to write session context: %v", err)
+	}
+	if got := ResolveExitedConversationID("work", projA, "conv-old-A", runStart); got != "conv-pane-live" {
+		t.Errorf("expected live pane session context conv-pane-live, got %q", got)
+	}
+
+	// 5. loadProfileHistory retains max timestamp across multiple prompts in the same conversation
+	histPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "history.jsonl")
+	olderMs := runStart.Add(-1 * time.Hour).UnixMilli()
+	newerMs := runStart.Add(20 * time.Second).UnixMilli()
+	histData := fmt.Sprintf(
+		`{"display":"first prompt","timestamp":%d,"workspace":%q,"conversationId":"conv-old-A"}`+"\n"+
+			`{"display":"latest prompt","timestamp":%d,"workspace":%q,"conversationId":"conv-old-A"}`+"\n",
+		olderMs, projA, newerMs, projA,
+	)
+	if err := os.WriteFile(histPath, []byte(histData), 0600); err != nil {
+		t.Fatalf("failed to write history.jsonl: %v", err)
+	}
+	histMap := loadProfileHistory(pDir)
+	if gotTs := histMap["conv-old-A"].timestamp; gotTs != newerMs {
+		t.Errorf("expected loadProfileHistory to retain newest timestamp %d, got %d", newerMs, gotTs)
+	}
+}

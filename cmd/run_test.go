@@ -436,6 +436,31 @@ func TestResolveResumeProfile(t *testing.T) {
 			t.Errorf("expected -r to be replaced by %q, got %v", expectedArg, resArgs)
 		}
 	})
+
+	t.Run("Explicit profile owning convID is preferred over earlier alphabetical duplicate", func(t *testing.T) {
+		dupConv := "conv-dup-shared"
+		dirA, _ := profile.Create("alpha")
+		_, _ = profile.Create("zeta")
+		// Put a distinct marker file in zeta's brain dir, and also create brain dir in alpha
+		alphaBrain := filepath.Join(dirA, ".gemini", "antigravity-cli", "brain", dupConv)
+		_ = os.MkdirAll(alphaBrain, 0700)
+		zetaDir, _ := profile.GetProfileDir("zeta")
+		zetaBrain := filepath.Join(zetaDir, ".gemini", "antigravity-cli", "brain", dupConv)
+		_ = os.MkdirAll(zetaBrain, 0700)
+		marker := filepath.Join(zetaBrain, "zeta-only.txt")
+		_ = os.WriteFile(marker, []byte("keep"), 0600)
+
+		resProf, resArgs, err := resolveResumeProfile("zeta", []string{"--conversation=" + dupConv})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resProf != "zeta" || len(resArgs) != 1 || resArgs[0] != "--conversation="+dupConv {
+			t.Errorf("expected zeta to stay on %s without migration, got (%q, %v)", dupConv, resProf, resArgs)
+		}
+		if _, statErr := os.Stat(marker); statErr != nil {
+			t.Errorf("expected zeta conversation brain not to be overwritten by alpha: %v", statErr)
+		}
+	})
 }
 
 func TestNormalizeAgyArgs(t *testing.T) {

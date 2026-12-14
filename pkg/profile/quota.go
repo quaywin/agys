@@ -1732,10 +1732,142 @@ func ProgressBar(fraction float64, width int) string {
 	return bar.String()
 }
 
-// RenderQuotaTable renders a clean tabular view of profile quota information with remaining reset times.
+func resolveGroupBuckets(group *QuotaGroup) (b5h, bWeekly *QuotaBucket, isFallback5h, isFallbackWeekly bool) {
+	if group == nil {
+		return nil, nil, false, false
+	}
+
+	// First pass: exact match
+	for i := range group.Buckets {
+		b := &group.Buckets[i]
+		winLower := strings.ToLower(b.Window)
+		if winLower == "5h" {
+			b5h = b
+		} else if winLower == "weekly" {
+			bWeekly = b
+		}
+	}
+
+	// Second pass: semantic match across Window, DisplayName, and BucketID
+	if b5h == nil || bWeekly == nil {
+		for i := range group.Buckets {
+			b := &group.Buckets[i]
+			is5H, isWeekly := classifyQuotaKeyWindow(b.Window, b.DisplayName, b.BucketID)
+			if b5h == nil && is5H {
+				b5h = b
+			}
+			if bWeekly == nil && isWeekly {
+				bWeekly = b
+			}
+		}
+	}
+
+	// Third pass: fallback by index
+	if b5h == nil && bWeekly == nil && len(group.Buckets) > 0 {
+		b5h = &group.Buckets[0]
+		if len(group.Buckets) > 1 {
+			bWeekly = &group.Buckets[1]
+		}
+	}
+
+	// Fourth pass: only mirror a missing window when the available bucket is 100% full
+	// (e.g. fresh accounts with only weekly=1.0), avoiding misleading non-100% cross-window values.
+	if b5h == nil && bWeekly != nil && EffectiveRemainingFraction(bWeekly.RemainingFraction, bWeekly.ResetTime) >= 1.0 {
+		b5h = bWeekly
+		isFallback5h = true
+	} else if bWeekly == nil && b5h != nil && EffectiveRemainingFraction(b5h.RemainingFraction, b5h.ResetTime) >= 1.0 {
+		bWeekly = b5h
+		isFallbackWeekly = true
+	}
+
+	return b5h, bWeekly, isFallback5h, isFallbackWeekly
+}
+
+func formatCompactQuotaCell(bucket *QuotaBucket, isFallback bool) string {
+	if bucket == nil {
+		return "N/A"
+	}
+	frac := EffectiveRemainingFraction(bucket.RemainingFraction, bucket.ResetTime)
+	var pctStr string
+	switch {
+	case frac >= 1.0:
+		pctStr = "100%"
+	case frac <= 0:
+		pctStr = "0%"
+	case frac < 0.005:
+		pctStr = "<1%"
+	default:
+		pct := int(frac*100 + 0.5)
+		if pct >= 100 {
+			pct = 99
+		}
+		pctStr = fmt.Sprintf("%d%%", pct)
+	}
+
+	if !isFallback {
+		if resetStr := FormatCompactResetTime(bucket.ResetTime, frac); resetStr != "" {
+			pctStr += " (" + resetStr + ")"
+		}
+	}
+	return pctStr
+}
+
+func formatGroupQuotaPair(group *QuotaGroup) (string, string) {
+	if group == nil {
+		return "-", "-"
+	}
+	b5h, bWeekly, isFallback5h, isFallbackWeekly := resolveGroupBuckets(group)
+	return formatCompactQuotaCell(b5h, isFallback5h), formatCompactQuotaCell(bWeekly, isFallbackWeekly)
+}
+
+func partitionProfileQuotaGroups(groups []QuotaGroup) (primaryGemini, primary3P *QuotaGroup, extra []*QuotaGroup) {
+	var geminiList, thirdPartyList, otherList []*QuotaGroup
+	for i := range groups {
+		g := &groups[i]
+		is3P, isGemini := classifyQuotaGroup(g)
+		switch {
+		case is3P:
+			thirdPartyList = append(thirdPartyList, g)
+		case isGemini:
+			geminiList = append(geminiList, g)
+		default:
+			otherList = append(otherList, g)
+		}
+	}
+
+	pickPrimary := func(list []*QuotaGroup, preferredName string) (*QuotaGroup, []*QuotaGroup) {
+		if len(list) == 0 {
+			return nil, nil
+		}
+		bestIdx := 0
+		for i, g := range list {
+			if strings.EqualFold(strings.TrimSpace(g.DisplayName), preferredName) {
+				bestIdx = i
+				break
+			}
+		}
+		rest := make([]*QuotaGroup, 0, len(list)-1)
+		for i, g := range list {
+			if i != bestIdx {
+				rest = append(rest, g)
+			}
+		}
+		return list[bestIdx], rest
+	}
+
+	var restGemini, rest3P []*QuotaGroup
+	primaryGemini, restGemini = pickPrimary(geminiList, "Gemini Models")
+	primary3P, rest3P = pickPrimary(thirdPartyList, "Claude and GPT models")
+	extra = append(extra, restGemini...)
+	extra = append(extra, rest3P...)
+	extra = append(extra, otherList...)
+	return primaryGemini, primary3P, extra
+}
+
+// RenderQuotaTable renders a compact tabular view of profile quota information with remaining reset times.
 func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile string, priorities map[string]int) {
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "PROFILE\tTIER\tPRIO\tEMAIL\tCONFIG\tMODEL GROUP\t5H QUOTA\tRESET (5H)\tWEEKLY QUOTA\tRESET (WEEKLY)")
+	fmt.Fprintln(tw, "PROFILE\tTIER\tGEMINI 5H\tGEMINI WK\tCLAUDE/GPT 5H\tCLAUDE/GPT WK")
 
 	disabledMap, _ := GetAllDisabled()
 
@@ -1758,128 +1890,41 @@ func RenderQuotaTable(w io.Writer, results []ProfileQuotaInfo, currentProfile st
 			}
 		}
 
-		prioStr := "-"
-		if prio, ok := priorities[res.ProfileName]; ok {
-			prioStr = strconv.Itoa(prio)
-		}
-
-		emailStr := res.Email
-		if emailStr == "" {
-			emailStr = "-"
-		}
-
-		cfgStr := res.Configured
-		if cfgStr == "" {
-			cfgStr = GetConfigSummary(res.ProfileName)
-		}
-
 		if !res.Active {
-			statusCol := ""
 			if isDisabled && res.Error == "disabled" {
-				statusCol = "Disabled (skipped)"
+				fmt.Fprintf(tw, "%s\t%s\tDisabled\t-\t-\t-\n", pName, tierStr)
 			} else {
 				errStr := res.Error
 				if errStr == "" {
 					errStr = "Inactive or not logged in"
 				}
-				statusCol = "[!] Error: " + errStr
+				// Place error text in the final non-tab-terminated column so all rows stay in one aligned block
+				// without widening preceding quota columns.
+				fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t[!] Error: %s\n", pName, tierStr, errStr)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t-\t-\t-\t-\n", pName, tierStr, prioStr, emailStr, cfgStr, statusCol)
 			continue
 		}
 
 		if res.Quota == nil || len(res.Quota.Groups) == 0 {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t[!] No quota info available\t-\t-\t-\t-\n", pName, tierStr, prioStr, emailStr, cfgStr)
+			fmt.Fprintf(tw, "%s\t%s\t-\t-\t-\t[!] No quota info\n", pName, tierStr)
 			continue
 		}
 
-		for gIdx, group := range res.Quota.Groups {
-			dispProfile := pName
-			dispTier := tierStr
-			dispPrio := prioStr
-			dispEmail := emailStr
-			dispConfig := cfgStr
-			if gIdx > 0 {
-				dispProfile = ""
-				dispTier = ""
-				dispPrio = ""
-				dispEmail = ""
-				dispConfig = ""
+		primaryGemini, primary3P, extraGroups := partitionProfileQuotaGroups(res.Quota.Groups)
+		gem5h, gemWk := formatGroupQuotaPair(primaryGemini)
+		tp5h, tpWk := formatGroupQuotaPair(primary3P)
+
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+			pName, tierStr, gem5h, gemWk, tp5h, tpWk)
+
+		for _, eg := range extraGroups {
+			ex5h, exWk := formatGroupQuotaPair(eg)
+			is3P, _ := classifyQuotaGroup(eg)
+			if is3P {
+				fmt.Fprintf(tw, "  └ %s\t\t-\t-\t%s\t%s\n", eg.DisplayName, ex5h, exWk)
+			} else {
+				fmt.Fprintf(tw, "  └ %s\t\t%s\t%s\t-\t-\n", eg.DisplayName, ex5h, exWk)
 			}
-
-			var b5h, bWeekly *QuotaBucket
-
-			// First pass: exact match
-			for i := range group.Buckets {
-				b := &group.Buckets[i]
-				winLower := strings.ToLower(b.Window)
-				if winLower == "5h" {
-					b5h = b
-				} else if winLower == "weekly" {
-					bWeekly = b
-				}
-			}
-
-			// Second pass: semantic match across Window, DisplayName, and BucketID
-			if b5h == nil || bWeekly == nil {
-				for i := range group.Buckets {
-					b := &group.Buckets[i]
-					is5H, isWeekly := classifyQuotaKeyWindow(b.Window, b.DisplayName, b.BucketID)
-					if b5h == nil && is5H {
-						b5h = b
-					}
-					if bWeekly == nil && isWeekly {
-						bWeekly = b
-					}
-				}
-			}
-
-			// Third pass: fallback by index
-			if b5h == nil && bWeekly == nil && len(group.Buckets) > 0 {
-				b5h = &group.Buckets[0]
-				if len(group.Buckets) > 1 {
-					bWeekly = &group.Buckets[1]
-				}
-			}
-
-			// Fourth pass: only mirror a missing window when the available bucket is 100% full
-			// (e.g. fresh accounts with only weekly=1.0), avoiding misleading non-100% cross-window values.
-			isFallback5h := false
-			isFallbackWeekly := false
-			if b5h == nil && bWeekly != nil && EffectiveRemainingFraction(bWeekly.RemainingFraction, bWeekly.ResetTime) >= 1.0 {
-				b5h = bWeekly
-				isFallback5h = true
-			} else if bWeekly == nil && b5h != nil && EffectiveRemainingFraction(b5h.RemainingFraction, b5h.ResetTime) >= 1.0 {
-				bWeekly = b5h
-				isFallbackWeekly = true
-			}
-
-			q5h := "N/A"
-			r5h := "-"
-			if b5h != nil {
-				frac := EffectiveRemainingFraction(b5h.RemainingFraction, b5h.ResetTime)
-				pct := frac * 100
-				bar := ProgressBar(frac, 10)
-				q5h = fmt.Sprintf("%5.1f%% [%s]", pct, bar)
-				if !isFallback5h {
-					r5h = FormatResetTime(b5h.ResetTime, frac)
-				}
-			}
-
-			qWeekly := "N/A"
-			rWeekly := "-"
-			if bWeekly != nil {
-				frac := EffectiveRemainingFraction(bWeekly.RemainingFraction, bWeekly.ResetTime)
-				pct := frac * 100
-				bar := ProgressBar(frac, 10)
-				qWeekly = fmt.Sprintf("%5.1f%% [%s]", pct, bar)
-				if !isFallbackWeekly {
-					rWeekly = FormatResetTime(bWeekly.ResetTime, frac)
-				}
-			}
-
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-				dispProfile, dispTier, dispPrio, dispEmail, dispConfig, group.DisplayName, q5h, r5h, qWeekly, rWeekly)
 		}
 	}
 

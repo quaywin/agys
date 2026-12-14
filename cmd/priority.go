@@ -2,7 +2,9 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"strconv"
+	"text/tabwriter"
 
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
@@ -73,14 +75,15 @@ func listPriorities() error {
 	disabledMap, _ := profile.GetAllDisabled()
 
 	fmt.Println("Profile Priorities:")
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	for _, p := range profiles {
-		prio := priorities[p]
-		suffix := ""
+		label := p
 		if disabledMap[p] {
-			suffix = " [disabled]"
+			label += " [disabled]"
 		}
-		fmt.Printf("  - %s%s: %d\n", p, suffix, prio)
+		fmt.Fprintf(tw, "  %s\t%d\n", label, priorities[p])
 	}
+	_ = tw.Flush()
 	return nil
 }
 

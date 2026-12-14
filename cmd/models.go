@@ -3,7 +3,7 @@ package cmd
 import (
 	"fmt"
 	"strings"
-	"time"
+	"text/tabwriter"
 
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/spf13/cobra"
@@ -35,40 +35,51 @@ var modelsCmd = &cobra.Command{
 			return fmt.Errorf("no model metadata available")
 		}
 
-		fmt.Fprintf(out, "Detected Highest Models:\n")
-		fmt.Fprintf(out, "  • Flash (Default):     \033[1;32m%s\033[0m\n", dm.LatestFlash)
+		var top []string
+		if dm.LatestFlash != "" {
+			top = append(top, "flash: "+dm.LatestFlash)
+		}
 		if dm.LatestHydrogen != "" {
-			fmt.Fprintf(out, "  • Flagship (Hydrogen): \033[1;35m%s\033[0m\n", dm.LatestHydrogen)
+			top = append(top, "flagship: "+dm.LatestHydrogen)
 		}
 		if dm.LatestPro != "" {
-			fmt.Fprintf(out, "  • Pro:                 \033[1;36m%s\033[0m\n", dm.LatestPro)
+			top = append(top, "pro: "+dm.LatestPro)
 		}
-		fmt.Fprintf(out, "  • Cache Updated:       %s\n\n", dm.FetchedAt.Format(time.RFC3339))
+		if len(top) > 0 {
+			fmt.Fprintf(out, "Models (%s):\n", strings.Join(top, " · "))
+		} else {
+			fmt.Fprintln(out, "Models:")
+		}
 
 		if len(dm.AllModels) > 0 {
-			fmt.Fprintln(out, "Available Base Models:")
+			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 			for _, m := range dm.AllModels {
-				tag := ""
+				var tags []string
 				if m == dm.LatestFlash {
-					tag = " \033[1;32m(Highest Flash / Default)\033[0m"
-				} else if m == dm.LatestHydrogen && dm.LatestHydrogen != "" {
-					tag = " \033[1;35m(Highest Flagship / Hydrogen)\033[0m"
-				} else if m == dm.LatestPro && dm.LatestPro != "" {
-					tag = " \033[1;36m(Highest Pro)\033[0m"
+					tags = append(tags, "flash/default")
 				}
+				if m == dm.LatestHydrogen && dm.LatestHydrogen != "" {
+					tags = append(tags, "flagship")
+				}
+				if m == dm.LatestPro && dm.LatestPro != "" {
+					tags = append(tags, "pro")
+				}
+
 				effortsStr := ""
 				if efforts := dm.ModelEfforts[m]; len(efforts) > 0 {
-					effortsStr = fmt.Sprintf(" \033[90m[%s]\033[0m", strings.Join(efforts, ", "))
+					effortsStr = "[" + strings.Join(efforts, ", ") + "]"
 				}
-				if effortsStr == "" && tag == "" {
-					fmt.Fprintf(out, "  ● %s\n", m)
-				} else {
-					fmt.Fprintf(out, "  ● %-24s%s%s\n", m, effortsStr, tag)
+				tagStr := ""
+				if len(tags) > 0 {
+					tagStr = "(" + strings.Join(tags, ", ") + ")"
 				}
+
+				fmt.Fprintf(tw, "  ● %s\t%s\t%s\n", m, effortsStr, tagStr)
 			}
+			_ = tw.Flush()
 		}
 
-		fmt.Fprintln(cmd.ErrOrStderr(), "\nTip: Run 'agys models -r' to force an immediate refresh when agy updates.")
+		fmt.Fprintf(cmd.ErrOrStderr(), "Updated %s · refresh: agys models -r\n", dm.FetchedAt.Format("2006-01-02 15:04"))
 		return nil
 	},
 }

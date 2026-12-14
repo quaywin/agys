@@ -49,6 +49,32 @@ func GetLastConversation() (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
+// ProfileHasConversation reports whether the given profile contains convID in its brain or conversations directory.
+func ProfileHasConversation(profileName, convID string) bool {
+	if profileName == "" || convID == "" {
+		return false
+	}
+	profileDir, err := profile.GetProfileDir(profileName)
+	if err != nil {
+		return false
+	}
+
+	for _, brainDir := range profile.GetProfileBrainDirs(profileDir) {
+		convDir := filepath.Join(brainDir, convID)
+		if info, err := os.Stat(convDir); err == nil && info.IsDir() {
+			return true
+		}
+	}
+
+	for _, sub := range []string{filepath.Join(".gemini", "antigravity-cli", "conversations"), filepath.Join(".gemini", "antigravity", "conversations")} {
+		dbFile := filepath.Join(profileDir, sub, convID+".db")
+		if _, err := os.Stat(dbFile); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // FindProfileByConversation looks up which profile contains the given conversation ID in its brain directory.
 // Returns the profile name, or empty string if not found.
 func FindProfileByConversation(convID string) (string, error) {
@@ -62,24 +88,8 @@ func FindProfileByConversation(convID string) (string, error) {
 	}
 
 	for _, p := range profiles {
-		profileDir, err := profile.GetProfileDir(p)
-		if err != nil {
-			continue
-		}
-
-		for _, brainDir := range profile.GetProfileBrainDirs(profileDir) {
-			convDir := filepath.Join(brainDir, convID)
-			info, err := os.Stat(convDir)
-			if err == nil && info.IsDir() {
-				return p, nil
-			}
-		}
-
-		for _, sub := range []string{filepath.Join(".gemini", "antigravity-cli", "conversations"), filepath.Join(".gemini", "antigravity", "conversations")} {
-			dbFile := filepath.Join(profileDir, sub, convID+".db")
-			if _, err := os.Stat(dbFile); err == nil {
-				return p, nil
-			}
+		if ProfileHasConversation(p, convID) {
+			return p, nil
 		}
 	}
 
@@ -109,42 +119,14 @@ func FindProfileAndConvByLatestConversation() (string, string, error) {
 	var latestTime time.Time
 
 	for _, p := range profiles {
-		profileDir, err := profile.GetProfileDir(p)
-		if err != nil {
+		convID, mTime, infoErr := GetLatestConversationFileInfo(p)
+		if infoErr != nil || convID == "" {
 			continue
 		}
-
-		for _, brainDir := range profile.GetProfileBrainDirs(profileDir) {
-			entries, err := os.ReadDir(brainDir)
-			if err != nil {
-				continue
-			}
-
-			for _, entry := range entries {
-				if !entry.IsDir() {
-					continue
-				}
-
-				dirPath := filepath.Join(brainDir, entry.Name())
-				info, err := os.Stat(dirPath)
-				if err != nil {
-					continue
-				}
-
-				// Check transcript.jsonl modification time if it exists, otherwise use directory time
-				checkPath := filepath.Join(dirPath, ".system_generated", "logs", "transcript.jsonl")
-				checkInfo, err := os.Stat(checkPath)
-				mTime := info.ModTime()
-				if err == nil {
-					mTime = checkInfo.ModTime()
-				}
-
-				if mTime.After(latestTime) {
-					latestTime = mTime
-					latestProfile = p
-					latestConvID = entry.Name()
-				}
-			}
+		if mTime.After(latestTime) || (mTime.Equal(latestTime) && latestConvID == "") {
+			latestTime = mTime
+			latestProfile = p
+			latestConvID = convID
 		}
 	}
 
@@ -181,15 +163,31 @@ func FindProfileByLatestConversation() (string, error) {
 	return p, err
 }
 
-// GetLatestConversationFileInfo returns the ID and modification time of the latest conversation in a profile.
-func GetLatestConversationFileInfo(profileName string) (string, time.Time, error) {
-	profileDir, err := profile.GetProfileDir(profileName)
-	if err != nil {
-		return "", time.Time{}, err
-	}
+type convActivity struct {
+	convID         string
+	modTime        time.Time
+	transcriptPath string
+	history        historyEntry
+}
 
-	var latestID string
-	var latestTime time.Time
+func collectProfileConversationActivities(profileDir string) map[string]*convActivity {
+	activities := make(map[string]*convActivity)
+	record := func(convID string, t time.Time, transcriptPath string) {
+		if convID == "" {
+			return
+		}
+		act, exists := activities[convID]
+		if !exists {
+			act = &convActivity{convID: convID}
+			activities[convID] = act
+		}
+		if t.After(act.modTime) {
+			act.modTime = t
+		}
+		if transcriptPath != "" && act.transcriptPath == "" {
+			act.transcriptPath = transcriptPath
+		}
+	}
 
 	// 1. Scan brain directories
 	for _, brainDir := range profile.GetProfileBrainDirs(profileDir) {
@@ -197,71 +195,186 @@ func GetLatestConversationFileInfo(profileName string) (string, time.Time, error
 		if err != nil {
 			continue
 		}
-
 		for _, entry := range entries {
 			if !entry.IsDir() {
 				continue
 			}
-
 			dirPath := filepath.Join(brainDir, entry.Name())
 			info, err := os.Stat(dirPath)
 			if err != nil {
 				continue
 			}
-
 			checkPath := filepath.Join(dirPath, ".system_generated", "logs", "transcript.jsonl")
-			checkInfo, err := os.Stat(checkPath)
 			mTime := info.ModTime()
-			if err == nil {
+			tp := ""
+			if checkInfo, tErr := os.Stat(checkPath); tErr == nil {
 				mTime = checkInfo.ModTime()
+				tp = checkPath
 			}
-
-			if mTime.After(latestTime) {
-				latestTime = mTime
-				latestID = entry.Name()
-			}
+			record(entry.Name(), mTime, tp)
 		}
 	}
 
-	// 2. Check history.jsonl for exact prompt timestamp confirmation
-	historyPaths := []string{
-		filepath.Join(profileDir, ".gemini", "antigravity-cli", "history.jsonl"),
-		filepath.Join(profileDir, ".gemini", "antigravity", "history.jsonl"),
-	}
-
-	for _, hp := range historyPaths {
-		data, err := os.ReadFile(hp)
-		if err != nil || len(data) == 0 {
+	// 2. Scan conversations/*.db and .db-wal files
+	for _, sub := range []string{
+		filepath.Join(".gemini", "antigravity-cli", "conversations"),
+		filepath.Join(".gemini", "antigravity", "conversations"),
+	} {
+		convDir := filepath.Join(profileDir, sub)
+		entries, err := os.ReadDir(convDir)
+		if err != nil {
 			continue
 		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			var convID string
+			switch {
+			case strings.HasSuffix(name, ".db"):
+				convID = strings.TrimSuffix(name, ".db")
+			case strings.HasSuffix(name, ".db-wal"):
+				convID = strings.TrimSuffix(name, ".db-wal")
+			default:
+				continue
+			}
+			if info, statErr := entry.Info(); statErr == nil && convID != "" {
+				record(convID, info.ModTime(), "")
+			}
+		}
+	}
 
-		lines := strings.Split(string(data), "\n")
-		for i := len(lines) - 1; i >= 0; i-- {
-			line := strings.TrimSpace(lines[i])
-			if line == "" || !strings.Contains(line, "conversationId") {
+	// 3. Scan history.jsonl entries (attach workspace/display and max timestamp)
+	histMap := loadProfileHistory(profileDir)
+	for convID, hist := range histMap {
+		var t time.Time
+		if hist.timestamp > 0 {
+			t = time.UnixMilli(hist.timestamp)
+		}
+		record(convID, t, "")
+		if act := activities[convID]; act != nil {
+			act.history = hist
+		}
+	}
+
+	return activities
+}
+
+// GetLatestConversationFileInfo returns the ID and modification time of the latest conversation in a profile.
+func GetLatestConversationFileInfo(profileName string) (string, time.Time, error) {
+	profileDir, err := profile.GetProfileDir(profileName)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+
+	activities := collectProfileConversationActivities(profileDir)
+	var latestID string
+	var latestTime time.Time
+	for _, act := range activities {
+		if IsInternalAutomatedSession(act.history.display) {
+			continue
+		}
+		if act.modTime.After(latestTime) || (act.modTime.Equal(latestTime) && latestID == "") {
+			latestTime = act.modTime
+			latestID = act.convID
+		}
+	}
+	return latestID, latestTime, nil
+}
+
+// ResolveExitedConversationID determines the exact conversation ID that was active in an agy run
+// that just exited. It prioritizes live per-pane/session context updated during the run, then
+// workspace-matched conversations modified after runStartedAt, and finally resumedConvID.
+// Returns empty string when no conversation was active or created during the run.
+func ResolveExitedConversationID(profileName, workspaceDir, resumedConvID string, runStartedAt time.Time) string {
+	profileDir, err := profile.GetProfileDir(profileName)
+	if err != nil {
+		return resumedConvID
+	}
+
+	cutoff := time.Time{}
+	if !runStartedAt.IsZero() {
+		cutoff = runStartedAt.Add(-2 * time.Second)
+	}
+
+	// 1. Live statusline session context (exact conversation_id reported by agy for this pane/session)
+	if state, ok := profile.GetSessionContextState(profileDir); ok && state != nil && state.ConversationID != "" {
+		if cutoff.IsZero() || !state.UpdatedAt.Before(cutoff) {
+			return state.ConversationID
+		}
+	}
+
+	// 2. Filesystem/DB/history activity during this run
+	if !cutoff.IsZero() {
+		activities := collectProfileConversationActivities(profileDir)
+		var (
+			bestMatchedID   string
+			bestMatchedTime time.Time
+			bestUnknownID   string
+			bestUnknownTime time.Time
+			bestAnyID       string
+			bestAnyTime     time.Time
+		)
+
+		for _, act := range activities {
+			if act.modTime.Before(cutoff) {
+				continue
+			}
+			if IsInternalAutomatedSession(act.history.display) {
 				continue
 			}
 
-			var item struct {
-				ConversationID string `json:"conversationId"`
-				Timestamp      int64  `json:"timestamp"`
+			sess := parseSessionInfo(profileName, act.convID, act.transcriptPath, act.modTime, act.history)
+			if IsInternalAutomatedSession(sess.UserPrompt) {
+				continue
 			}
-			if json.Unmarshal([]byte(line), &item) == nil && item.ConversationID != "" {
-				if item.Timestamp > 0 {
-					t := time.UnixMilli(item.Timestamp)
-					if t.After(latestTime) {
-						latestTime = t
-						latestID = item.ConversationID
-					}
-				} else if latestID == "" {
-					latestID = item.ConversationID
+
+			if act.modTime.After(bestAnyTime) {
+				bestAnyTime = act.modTime
+				bestAnyID = act.convID
+			}
+
+			if workspaceDir == "" {
+				continue
+			}
+
+			if MatchProject(workspaceDir, sess) {
+				if act.modTime.After(bestMatchedTime) {
+					bestMatchedTime = act.modTime
+					bestMatchedID = act.convID
 				}
-				break
+			} else if sess.ProjectPath == "" && (sess.ProjectName == "" || sess.ProjectName == "(Global)") {
+				if act.modTime.After(bestUnknownTime) {
+					bestUnknownTime = act.modTime
+					bestUnknownID = act.convID
+				}
 			}
+		}
+
+		if bestMatchedID != "" {
+			return bestMatchedID
+		}
+		if resumedConvID != "" {
+			return resumedConvID
+		}
+		if bestUnknownID != "" {
+			return bestUnknownID
+		}
+		if workspaceDir == "" && bestAnyID != "" {
+			return bestAnyID
+		}
+		if bestAnyID != "" && len(activities) == 1 {
+			return bestAnyID
 		}
 	}
 
-	return latestID, latestTime, nil
+	// 3. Preserve resumed conversation ID if user exited without creating/updating another
+	if resumedConvID != "" {
+		return resumedConvID
+	}
+
+	return ""
 }
 
 // SaveSessionFlags saves preserved CLI flags associated with a conversation ID.

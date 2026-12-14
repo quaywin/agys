@@ -298,6 +298,9 @@ func loadProfileHistory(profileDir string) map[string]historyEntry {
 					if (existing.display == "" || strings.HasPrefix(existing.display, "/")) && item.Display != "" && !strings.HasPrefix(item.Display, "/") {
 						existing.display = item.Display
 					}
+					if item.Timestamp > existing.timestamp {
+						existing.timestamp = item.Timestamp
+					}
 					res[item.ConversationID] = existing
 				}
 			}

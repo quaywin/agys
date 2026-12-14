@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -181,62 +182,209 @@ func FormatCost(cost float64) string {
 	return "$" + s
 }
 
-// ResolveActiveEffort determines the active reasoning effort for a profile and model.
-// Precedence: explicitEffort > embedded effort in modelName > embedded effort in settings.json/.active_model (for matching model) > .active_effort > settings.json["effort"|"reasoning_effort"] > default high.
+var transcriptModelSelectionRegex = regexp.MustCompile("The user changed setting `Model Selection` from .+? to ([^.\n\r]+)\\.")
+
+func transcriptModelMatches(transcriptBase, activeBase string) bool {
+	if transcriptBase == "" || activeBase == "" {
+		return false
+	}
+	if transcriptBase == activeBase {
+		return true
+	}
+	if !IsOrchestratorModel(activeBase) {
+		return false
+	}
+	tier := strings.TrimPrefix(activeBase, "orchestrator")
+	tier = strings.TrimLeft(tier, "- ")
+	if tier == "" {
+		return IsGeminiModel(transcriptBase) || IsOrchestratorModel(transcriptBase)
+	}
+	return strings.Contains(transcriptBase, tier)
+}
+
+func modelAllowsEffortDisplay(model string) bool {
+	return ModelSupportsEffort(model) || IsOrchestratorModel(model)
+}
+
+func clampEffortForDisplay(baseModel, effort string) string {
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	if eff == "" || !modelAllowsEffortDisplay(baseModel) {
+		return ""
+	}
+	if IsOrchestratorModel(baseModel) {
+		tier := strings.TrimLeft(strings.TrimPrefix(strings.ToLower(baseModel), "orchestrator"), "- ")
+		if tier != "" {
+			return ClampEffortForModel("gemini-4-"+tier, eff)
+		}
+		if IsValidEffort(eff) {
+			return eff
+		}
+		return DefaultGeminiEffort
+	}
+	return ClampEffortForModel(baseModel, eff)
+}
+
+// ResolveEffortFromTranscript scans a conversation's transcript.jsonl for the latest
+// USER_SETTINGS_CHANGE Model Selection entry compatible with activeModel and returns its effort.
+func ResolveEffortFromTranscript(profileDir, convID, activeModel string) string {
+	if profileDir == "" || convID == "" || !modelAllowsEffortDisplay(activeModel) {
+		return ""
+	}
+	activeBase, _ := SplitModelAndEffort(activeModel)
+
+	for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
+		tPath := filepath.Join(profileDir, ".gemini", subDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+		f, err := os.Open(tPath)
+		if err != nil {
+			continue
+		}
+
+		var latestEffort string
+		reader := bufio.NewReaderSize(f, 64*1024)
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 && bytes.Contains(line, []byte("Model Selection")) {
+				var item struct {
+					Content string `json:"content"`
+				}
+				text := string(line)
+				if json.Unmarshal(line, &item) == nil && item.Content != "" {
+					text = item.Content
+				}
+				if matches := transcriptModelSelectionRegex.FindAllStringSubmatch(text, -1); len(matches) > 0 {
+					for _, m := range matches {
+						if len(m) < 2 {
+							continue
+						}
+						tBase, tEff := SplitModelAndEffort(strings.TrimSpace(m[1]))
+						if tEff != "" && transcriptModelMatches(tBase, activeBase) {
+							latestEffort = clampEffortForDisplay(activeBase, tEff)
+						}
+					}
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+		if latestEffort != "" {
+			return latestEffort
+		}
+	}
+	return ""
+}
+
+func readOrchestratorSettingsEffort(settings map[string]interface{}, baseModel string) string {
+	if !IsOrchestratorModel(baseModel) {
+		return ""
+	}
+	orchRaw, ok := settings["orchestrator"].(map[string]interface{})
+	if !ok || len(orchRaw) == 0 {
+		return ""
+	}
+	// Check planner first (primary reasoning model for Orchestrator), then other sub-roles.
+	for _, key := range []string{"planner", "architect", "executor", "model"} {
+		if val, ok := orchRaw[key].(string); ok && strings.TrimSpace(val) != "" {
+			if _, eff := SplitModelAndEffort(val); eff != "" {
+				return clampEffortForDisplay(baseModel, eff)
+			}
+		}
+	}
+	return ""
+}
+
+func readProfileOrchestratorEffort(profileDir, baseModel string) string {
+	if profileDir == "" || !IsOrchestratorModel(baseModel) {
+		return ""
+	}
+	for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
+		sPath := filepath.Join(profileDir, ".gemini", subDir, "settings.json")
+		if sData, err := os.ReadFile(sPath); err == nil {
+			var settings map[string]interface{}
+			if json.Unmarshal(sData, &settings) == nil {
+				if orchEff := readOrchestratorSettingsEffort(settings, baseModel); orchEff != "" {
+					return orchEff
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ResolveActiveEffort resolves the active reasoning effort for a profile and model.
+// Precedence: explicitEffort > embedded effort in modelName > matching settings.json["model"] / orchestrator.planner > matching .active_model > settings.json["effort"|"reasoning_effort"] > model-consistent .active_effort > default high.
 func ResolveActiveEffort(profileDir, modelName, explicitEffort string) string {
 	if eff := strings.ToLower(strings.TrimSpace(explicitEffort)); eff != "" {
 		return eff
 	}
 
 	baseModel, embeddedFromArg := SplitModelAndEffort(modelName)
-	if !ModelSupportsEffort(baseModel) {
+	if !modelAllowsEffortDisplay(baseModel) {
 		return ""
 	}
 	if embeddedFromArg != "" {
-		return ClampEffortForModel(baseModel, embeddedFromArg)
+		return clampEffortForDisplay(baseModel, embeddedFromArg)
 	}
 
 	if profileDir != "" {
-		// Check settings.json["model"] and .active_model for an embedded variant (e.g. "Gemini 4 Hydrogen (XHigh)")
-		// matching the active base model before trusting a potentially stale .active_effort cache.
+		var settingsEffort string
+		var settingsModelBase string
 		if sModel := ReadSettingsModel(profileDir); sModel != "" {
 			sBase, sEff := SplitModelAndEffort(sModel)
+			settingsModelBase = sBase
 			if sEff != "" && (baseModel == "" || sBase == baseModel) {
-				return ClampEffortForModel(baseModel, sEff)
-			}
-		}
-		if data, err := os.ReadFile(filepath.Join(profileDir, ".active_model")); err == nil {
-			mBase, mEff := SplitModelAndEffort(string(data))
-			if mEff != "" && (baseModel == "" || mBase == baseModel) {
-				return ClampEffortForModel(baseModel, mEff)
+				return clampEffortForDisplay(baseModel, sEff)
 			}
 		}
 
-		// Check .active_effort cache
-		if data, err := os.ReadFile(filepath.Join(profileDir, ".active_effort")); err == nil {
-			if eff := strings.ToLower(strings.TrimSpace(string(data))); eff != "" {
-				return ClampEffortForModel(baseModel, eff)
-			}
-		}
-
-		// Check explicit effort keys in settings.json
+		// Read settings.json for orchestrator role config (e.g. orchestrator.planner = "Gemini 4 Neon (High)")
+		// and explicit effort keys before falling back to untagged .active_effort cache.
 		for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
 			sPath := filepath.Join(profileDir, ".gemini", subDir, "settings.json")
 			if sData, err := os.ReadFile(sPath); err == nil {
 				var settings map[string]interface{}
 				if json.Unmarshal(sData, &settings) == nil {
-					if eff, ok := settings["effort"].(string); ok && eff != "" {
-						return ClampEffortForModel(baseModel, eff)
+					if orchEff := readOrchestratorSettingsEffort(settings, baseModel); orchEff != "" {
+						return orchEff
 					}
-					if eff, ok := settings["reasoning_effort"].(string); ok && eff != "" {
-						return ClampEffortForModel(baseModel, eff)
+					if settingsEffort == "" {
+						if eff, ok := settings["effort"].(string); ok && eff != "" {
+							settingsEffort = clampEffortForDisplay(baseModel, eff)
+						} else if eff, ok := settings["reasoning_effort"].(string); ok && eff != "" {
+							settingsEffort = clampEffortForDisplay(baseModel, eff)
+						}
 					}
+				}
+			}
+		}
+
+		var activeModelBase string
+		if data, err := os.ReadFile(filepath.Join(profileDir, ".active_model")); err == nil {
+			mBase, mEff := SplitModelAndEffort(string(data))
+			activeModelBase = mBase
+			if mEff != "" && (baseModel == "" || mBase == baseModel) {
+				return clampEffortForDisplay(baseModel, mEff)
+			}
+		}
+
+		if settingsEffort != "" {
+			return settingsEffort
+		}
+
+		// Only trust .active_effort when it belongs to the same base model (not stale from another model).
+		modelMatchesCache := (activeModelBase == "" || activeModelBase == baseModel) &&
+			(settingsModelBase == "" || activeModelBase != "" || settingsModelBase == baseModel)
+		if modelMatchesCache {
+			if data, err := os.ReadFile(filepath.Join(profileDir, ".active_effort")); err == nil {
+				if eff := strings.ToLower(strings.TrimSpace(string(data))); eff != "" {
+					return clampEffortForDisplay(baseModel, eff)
 				}
 			}
 		}
 	}
 
-	return ClampEffortForModel(baseModel, DefaultGeminiEffort)
+	return clampEffortForDisplay(baseModel, DefaultGeminiEffort)
 }
 
 // HandleStatusLine processes the statusLine input from Antigravity CLI, updates local session cache,
@@ -295,27 +443,56 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 		existingState, _ = GetSessionContextState(profileDir)
 	}
 
-	costVal := payload.Cost
-	effortVal := strings.ToLower(strings.TrimSpace(payload.Effort))
-	if effortVal == "" {
-		effortVal = strings.ToLower(strings.TrimSpace(payload.ReasoningEffort))
-	}
-	if effortVal == "" && embeddedEffort != "" && ModelSupportsEffort(activeModel) {
-		effortVal = embeddedEffort
-	}
-	if effortVal == "" {
-		if profileDir != "" {
-			effortVal = ResolveActiveEffort(profileDir, activeModel, "")
-		} else if ModelSupportsEffort(activeModel) {
-			effortVal = DefaultGeminiEffort
-		}
-	}
 	convID := payload.ConversationID
 	if convID == "" {
 		convID = payload.SessionID
 	}
 	if convID == "" && existingState != nil && existingState.ConversationID != "" {
 		convID = existingState.ConversationID
+	}
+
+	costVal := payload.Cost
+	payloadEffort := strings.ToLower(strings.TrimSpace(payload.Effort))
+	if payloadEffort == "" {
+		payloadEffort = strings.ToLower(strings.TrimSpace(payload.ReasoningEffort))
+	}
+	var effortVal string
+	if IsOrchestratorModel(activeModel) {
+		if embeddedEffort != "" {
+			effortVal = clampEffortForDisplay(activeModel, embeddedEffort)
+		}
+		if effortVal == "" && profileDir != "" && convID != "" {
+			effortVal = ResolveEffortFromTranscript(profileDir, convID, activeModel)
+		}
+		if effortVal == "" && profileDir != "" {
+			// Check orchestrator.planner / explicit settings before falling back to payloadEffort
+			effortVal = readProfileOrchestratorEffort(profileDir, activeModel)
+		}
+		if effortVal == "" && payloadEffort != "" {
+			effortVal = clampEffortForDisplay(activeModel, payloadEffort)
+		}
+		if effortVal == "" {
+			if profileDir != "" {
+				effortVal = ResolveActiveEffort(profileDir, activeModel, "")
+			} else {
+				effortVal = DefaultGeminiEffort
+			}
+		}
+	} else {
+		effortVal = payloadEffort
+		if effortVal == "" && embeddedEffort != "" && ModelSupportsEffort(activeModel) {
+			effortVal = embeddedEffort
+		}
+		if effortVal == "" && profileDir != "" && convID != "" {
+			effortVal = ResolveEffortFromTranscript(profileDir, convID, activeModel)
+		}
+		if effortVal == "" {
+			if profileDir != "" {
+				effortVal = ResolveActiveEffort(profileDir, activeModel, "")
+			} else if ModelSupportsEffort(activeModel) {
+				effortVal = DefaultGeminiEffort
+			}
+		}
 	}
 	convTitle := payload.ConversationTitle
 	if convTitle == "" {
@@ -384,7 +561,7 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 			if state.ModelDisplayName == "" {
 				state.ModelDisplayName = existingState.ModelDisplayName
 			}
-			if state.Effort == "" {
+			if state.Effort == "" && NormalizeModelName(existingState.ModelID) == activeModel {
 				state.Effort = existingState.Effort
 			}
 		}
@@ -404,7 +581,7 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 			_ = WriteFileAtomicNoSync(activeModelPath, []byte(payload.Model.ID+"\n"), 0600)
 		}
 		settingsTarget := payload.Model.ID
-		if effortVal != "" && ModelSupportsEffort(activeModel) {
+		if effortVal != "" && ModelSupportsEffort(activeModel) && !IsOrchestratorModel(activeModel) {
 			if _, idEff := SplitModelAndEffort(payload.Model.ID); idEff == "" {
 				settingsTarget = FormatModelWithEffort(activeModel, effortVal)
 			}

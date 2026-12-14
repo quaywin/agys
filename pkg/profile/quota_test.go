@@ -139,6 +139,21 @@ func TestRenderQuotaTable(t *testing.T) {
 							},
 						},
 					},
+					{
+						DisplayName: "Claude and GPT models",
+						Buckets: []QuotaBucket{
+							{
+								Window:            "5h",
+								RemainingFraction: 0.996,
+								ResetTime:         resetIn2h,
+							},
+							{
+								Window:            "weekly",
+								RemainingFraction: 1.0,
+								ResetTime:         resetIn3d,
+							},
+						},
+					},
 				},
 			},
 		},
@@ -146,7 +161,7 @@ func TestRenderQuotaTable(t *testing.T) {
 			ProfileName: "personal",
 			Email:       "personal@example.com",
 			Active:      false,
-			Error:       "not logged in",
+			Error:       "not logged in with a very long error detail that should not stretch quota columns",
 		},
 		{
 			ProfileName: "newaccount",
@@ -176,8 +191,15 @@ func TestRenderQuotaTable(t *testing.T) {
 	out := buf.String()
 	t.Logf("Rendered table output:\n%s", out)
 
-	if !strings.Contains(out, "PROFILE") || !strings.Contains(out, "TIER") || !strings.Contains(out, "CONFIG") || !strings.Contains(out, "RESET (5H)") || !strings.Contains(out, "RESET (WEEKLY)") {
-		t.Errorf("expected headers in table output, got:\n%s", out)
+	for _, want := range []string{"PROFILE", "TIER", "GEMINI 5H", "GEMINI WK", "CLAUDE/GPT 5H", "CLAUDE/GPT WK"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected header %q in table output, got:\n%s", want, out)
+		}
+	}
+	for _, unwanted := range []string{"EMAIL", "CONFIG", "PRIO", "RESET (5H)", "RESET (WEEKLY)", "work@example.com"} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("expected verbose column/value %q to be omitted from compact table, got:\n%s", unwanted, out)
+		}
 	}
 	if !strings.Contains(out, "Pro Trial") {
 		t.Errorf("expected 'Pro Trial' tier in table output, got:\n%s", out)
@@ -187,24 +209,45 @@ func TestRenderQuotaTable(t *testing.T) {
 		t.Errorf("expected 'work (default)' in output, got:\n%s", out)
 	}
 
-	if !strings.Contains(out, "in 2h 30m") && !strings.Contains(out, "in 2h 29m") {
-		t.Errorf("expected remaining reset time 'in 2h 30m' for 5h bucket in output, got:\n%s", out)
+	if !strings.Contains(out, "50% (2h30m)") && !strings.Contains(out, "50% (2h29m)") {
+		t.Errorf("expected compact 5h cell '50%% (2h30m)' in output, got:\n%s", out)
 	}
 
-	if !strings.Contains(out, "in 3d 5h") && !strings.Contains(out, "in 3d 4h") {
-		t.Errorf("expected remaining reset time 'in 3d 5h' for weekly bucket in output, got:\n%s", out)
+	if !strings.Contains(out, "80% (3d5h)") && !strings.Contains(out, "80% (3d4h)") {
+		t.Errorf("expected compact weekly cell '80%% (3d5h)' in output, got:\n%s", out)
+	}
+
+	// Non-full 99.6% must clamp to 99% rather than misleadingly displaying 100% with a reset time.
+	if !strings.Contains(out, "99% (2h30m)") && !strings.Contains(out, "99% (2h29m)") {
+		t.Errorf("expected clamped '99%%' cell for 0.996 fraction, got:\n%s", out)
 	}
 
 	if !strings.Contains(out, "[!] Error: not logged in") {
 		t.Errorf("expected error message in output for inactive profile, got:\n%s", out)
 	}
 
-	if !strings.Contains(out, "newaccount") || !strings.Contains(out, "100.0% [██████████]") {
-		t.Errorf("expected newaccount to show full 100.0%% quota, got:\n%s", out)
+	// Verify long error row did not stretch or break GEMINI WK column alignment for rows before and after it.
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 4 {
+		t.Errorf("expected 4 compact lines (header + 3 profiles), got %d:\n%s", len(lines), out)
+	} else {
+		headerIdx := strings.Index(lines[0], "GEMINI WK")
+		workIdx := strings.Index(lines[1], "80%")
+		newIdx := strings.Index(lines[3], "100%")
+		// newaccount has 100% in GEMINI 5H and 100% in GEMINI WK; check the second 100% matches headerIdx
+		newWkIdx := strings.LastIndex(lines[3], "100%")
+		if headerIdx <= 0 || headerIdx != workIdx || newIdx < 0 || headerIdx != newWkIdx {
+			t.Errorf("expected GEMINI WK column alignment unaffected by long error row (header=%d, work=%d, newWk=%d):\n%s", headerIdx, workIdx, newWkIdx, out)
+		}
 	}
 
-	// Verify partial weekly-only group (< 1.0) does NOT mirror weekly into 5H QUOTA
-	partialWeeklyOnly := []ProfileQuotaInfo{
+	if !strings.Contains(out, "newaccount") || !strings.Contains(out, "100%") {
+		t.Errorf("expected newaccount to show full 100%% quota, got:\n%s", out)
+	}
+
+	// Verify partial weekly-only group (< 1.0) does NOT mirror weekly into GEMINI 5H,
+	// and sub-1% values render as <1%, and extra groups render on an indented sub-row.
+	partialAndExtra := []ProfileQuotaInfo{
 		{
 			ProfileName: "partial",
 			Email:       "partial@example.com",
@@ -221,15 +264,33 @@ func TestRenderQuotaTable(t *testing.T) {
 							},
 						},
 					},
+					{
+						DisplayName: "Gemini 4 Hydrogen",
+						Buckets: []QuotaBucket{
+							{
+								Window:            "5h",
+								RemainingFraction: 0.003,
+								ResetTime:         resetIn2h,
+							},
+							{
+								Window:            "weekly",
+								RemainingFraction: 0.72,
+								ResetTime:         resetIn3d,
+							},
+						},
+					},
 				},
 			},
 		},
 	}
 	var pBuf bytes.Buffer
-	RenderQuotaTable(&pBuf, partialWeeklyOnly, "", nil)
+	RenderQuotaTable(&pBuf, partialAndExtra, "", nil)
 	pOut := pBuf.String()
-	if !strings.Contains(pOut, "N/A") || !strings.Contains(pOut, "56.0%") {
-		t.Errorf("expected N/A for missing 5h when weekly is 56.0%%, got:\n%s", pOut)
+	if !strings.Contains(pOut, "N/A") || !strings.Contains(pOut, "56% (3d") {
+		t.Errorf("expected N/A for missing 5h when weekly is 56%%, got:\n%s", pOut)
+	}
+	if !strings.Contains(pOut, "└ Gemini 4 Hydrogen") || !strings.Contains(pOut, "<1% (2h") {
+		t.Errorf("expected extra group sub-row with <1%% cell, got:\n%s", pOut)
 	}
 }
 

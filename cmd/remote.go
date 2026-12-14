@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
@@ -90,16 +92,16 @@ func runRemoteStart(cmd *cobra.Command, profileName string) error {
 		return nil
 	}
 
-	fmt.Printf("\n[agys] Remote Control daemon started for profile %q (PID: %d)\n", info.Profile, info.PID)
+	urls := []string{"https://antigravity.google"}
 	if info.Port > 0 {
-		fmt.Printf("  ➜ Local Web UI:    http://localhost:%d\n", info.Port)
+		urls = append([]string{fmt.Sprintf("http://localhost:%d", info.Port)}, urls...)
 	}
-	fmt.Printf("  ➜ Cloud Portal:    https://antigravity.google\n")
+	nameNote := ""
 	if info.Name != "" {
-		fmt.Printf("  ➜ Instance Name:   %s\n", info.Name)
+		nameNote = fmt.Sprintf(", name: %s", info.Name)
 	}
-	fmt.Printf("  ➜ View logs:       agys remote logs %s -f\n", info.Profile)
-	fmt.Printf("  ➜ Stop daemon:     agys remote stop %s\n\n", info.Profile)
+	fmt.Printf("[agys] Remote started for %q (PID %d%s) · %s\n", info.Profile, info.PID, nameNote, strings.Join(urls, " · "))
+	fmt.Printf("  Logs: agys remote logs %s -f · Stop: agys remote stop %s\n", info.Profile, info.Profile)
 
 	return nil
 }
@@ -179,7 +181,8 @@ var remoteStatusCmd = &cobra.Command{
 			return nil
 		}
 
-		fmt.Printf("%-20s %-8s %-7s %-6s %-25s %-10s %s\n", "PROFILE", "STATUS", "PID", "PORT", "LOCAL URL", "UPTIME", "INSTANCE NAME")
+		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		fmt.Fprintln(tw, "PROFILE\tPID\tLOCAL URL\tUPTIME\tNAME")
 		for _, d := range daemons {
 			uptime := time.Since(d.StartedAt).Round(time.Second).String()
 			localURL := "-"
@@ -190,12 +193,9 @@ var remoteStatusCmd = &cobra.Command{
 			if instName == "" {
 				instName = "-"
 			}
-			portStr := "-"
-			if d.Port > 0 {
-				portStr = fmt.Sprintf("%d", d.Port)
-			}
-			fmt.Printf("%-20s %-8s %-7d %-6s %-25s %-10s %s\n", d.Profile, "Running", d.PID, portStr, localURL, uptime, instName)
+			fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\n", d.Profile, d.PID, localURL, uptime, instName)
 		}
+		_ = tw.Flush()
 		return nil
 	},
 }

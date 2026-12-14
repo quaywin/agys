@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
@@ -32,20 +33,17 @@ func init() {
 }
 
 func runDoctor(ctx context.Context) error {
-	fmt.Printf("\n\033[1;36m[agys]\033[0m \033[1;37mRunning Antigravity & Herdr Environment Health Check...\033[0m\n\n")
+	fmt.Printf("\n\033[1;36m[agys]\033[0m \033[1;37mHealth Check\033[0m\n\n")
 
 	issues := 0
 	warnings := 0
 
-	// 1. agys Binary Info
-	fmt.Printf("\033[1;34m● agys Switcher\033[0m\n")
-	fmt.Printf("  \033[1;32m✓\033[0m Version: v%s (%s/%s, %s)\n", updater.CleanVersion(version.Version), runtime.GOOS, runtime.GOARCH, runtime.Version())
+	// 1. Binaries (agys + agy)
+	fmt.Printf("\033[1;34m● Binaries\033[0m\n")
+	fmt.Printf("  \033[1;32m✓\033[0m agys  v%s (%s/%s)\n", updater.CleanVersion(version.Version), runtime.GOOS, runtime.GOARCH)
 
-	// 2. agy Binary Check
-	fmt.Printf("\n\033[1;34m● Antigravity CLI (agy)\033[0m\n")
 	agyPath, err := exec.LookPath("agy")
 	if err != nil {
-		// Fallback check common locations
 		home, _ := profile.GetRealUserHome()
 		candidates := []string{
 			filepath.Join(home, ".local", "bin", "agy"),
@@ -61,36 +59,37 @@ func runDoctor(ctx context.Context) error {
 	}
 
 	if agyPath == "" {
-		fmt.Printf("  \033[1;31m✗\033[0m agy binary: Not found in PATH or standard locations (~/.local/bin, /opt/homebrew/bin)\n")
+		fmt.Printf("  \033[1;31m✗\033[0m agy   not found in PATH or ~/.local/bin, /opt/homebrew/bin\n")
 		issues++
 	} else {
-		fmt.Printf("  \033[1;32m✓\033[0m Binary found: %s\n", agyPath)
 		verCmd := exec.CommandContext(ctx, agyPath, "--version")
 		verCmd.Env = profile.SanitizeAgyEnv(os.Environ(), map[string]string{"AGYS_INTERNAL_EXEC": "1"})
 		verOut, verErr := verCmd.Output()
 		if verErr == nil {
 			installedAgyVer := strings.TrimSpace(string(verOut))
-			fmt.Printf("  \033[1;32m✓\033[0m Installed version: %s\n", installedAgyVer)
-
-			// Check GitHub latest release
+			statusNote := agyPath
 			rel, relErr := updater.FetchLatestRelease("google-antigravity", "antigravity-cli")
 			if relErr == nil && rel != nil {
 				latestVer := updater.CleanVersion(rel.TagName)
 				cleanInstalled := updater.CleanVersion(installedAgyVer)
 				if updater.IsNewer(cleanInstalled, latestVer) {
-					fmt.Printf("  \033[1;33m!\033[0m New agy release available: v%s (run 'agy update' to upgrade)\n", latestVer)
+					fmt.Printf("  \033[1;33m!\033[0m agy   %s (v%s available via 'agy update') · %s\n", installedAgyVer, latestVer, agyPath)
 					warnings++
+					statusNote = ""
 				} else {
-					fmt.Printf("  \033[1;32m✓\033[0m Status: Up to date with latest release (v%s)\n", latestVer)
+					statusNote = "up to date · " + agyPath
 				}
 			}
+			if statusNote != "" {
+				fmt.Printf("  \033[1;32m✓\033[0m agy   %s (%s)\n", installedAgyVer, statusNote)
+			}
 		} else {
-			fmt.Printf("  \033[1;33m!\033[0m Failed to execute 'agy --version': %v\n", verErr)
+			fmt.Printf("  \033[1;33m!\033[0m agy   %s ('agy --version' failed: %v)\n", agyPath, verErr)
 			warnings++
 		}
 	}
 
-	// 3. Multi-Account Profiles Check
+	// 2. Multi-Account Profiles Check
 	profiles, err := profile.List()
 	if err != nil {
 		fmt.Printf("\n\033[1;31m✗ Failed to list profiles: %v\033[0m\n", err)
@@ -99,163 +98,174 @@ func runDoctor(ctx context.Context) error {
 		_ = profile.SyncAllProfilesGitConfig()
 		_ = profile.SyncAllProfilesGlobalSkills()
 		currentProf, _ := profile.GetCurrent()
-		fmt.Printf("\n\033[1;34m● Sandboxed Profiles (%d configured)\033[0m\n", len(profiles))
+		fmt.Printf("\n\033[1;34m● Profiles (%d)\033[0m\n", len(profiles))
 
 		if len(profiles) == 0 {
-			fmt.Printf("  \033[1;33m!\033[0m No profiles found. Create one using 'agys add <name>'\n")
+			fmt.Printf("  \033[1;33m!\033[0m No profiles found. Run 'agys add <name>'\n")
 			warnings++
-		}
-
-		for _, p := range profiles {
-			isDefault := (p == currentProf)
-			suffix := ""
-			if isDefault {
-				suffix = " \033[1;36m(default)\033[0m"
+		} else {
+			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+			for _, p := range profiles {
+				warnings += renderDoctorProfileRow(ctx, tw, p, currentProf)
 			}
-			if profile.IsDisabled(p) {
-				fmt.Printf("  \033[1;90m-\033[0m Profile '%s': Disabled (skipped in auto/run-all; run 'agys enable %s' to re-enable)\n", p, p)
-				continue
-			}
-
-			pDir, _ := profile.GetProfileDir(p)
-			token, tokenErr := profile.ReadToken(p)
-			email, _ := profile.GetCachedEmail(p)
-
-			if tokenErr != nil || token == nil {
-				fmt.Printf("  \033[1;33m!\033[0m Profile '%s'%s: Not authenticated or token missing\n", p, suffix)
-				fmt.Printf("    - Sandbox: %s\n", pDir)
-				fmt.Printf("    - Tip: Run 'agys add %s' or 'agys run %s' to authenticate\n", p, p)
-				warnings++
-				continue
-			}
-
-			// Token status
-			emailDisplay := email
-			if emailDisplay == "" {
-				emailDisplay = "(Email not cached yet)"
-			}
-
-			fmt.Printf("  \033[1;32m✓\033[0m Profile '%s'%s\n", p, suffix)
-			fmt.Printf("    - Google Account: %s\n", emailDisplay)
-			if tierLabel, ok := profile.GetCachedTier(p, 0); ok && tierLabel != "" {
-				fmt.Printf("    - Plan / Tier:    %s\n", tierLabel)
-			}
-
-			// Expiry check
-			if !token.Token.Expiry.IsZero() {
-				rem := time.Until(token.Token.Expiry)
-				if rem > 0 {
-					fmt.Printf("    - OAuth Token: Valid (expires in %s, auto-refresh armed)\n", formatRemainingTime(rem))
-				} else {
-					fmt.Printf("    - OAuth Token: Expired (auto-refresh armed via refresh_token)\n")
-				}
-			} else {
-				fmt.Printf("    - OAuth Token: Present\n")
-			}
-
-			// Quota status
-			if summary, ok := profile.GetCachedQuota(p, 24*time.Hour); ok && summary != nil {
-				details, _ := profile.GetProfileFullQuotaDetailsForModel(ctx, p, "")
-				if details != nil {
-					pct5h := "N/A"
-					if details.Fraction5H >= 0 {
-						pct5h = fmt.Sprintf("%.1f%% (%s)", details.Fraction5H*100, details.ResetStr5H)
-					}
-					pctWk := "N/A"
-					if details.FractionWeekly >= 0 {
-						pctWk = fmt.Sprintf("%.1f%% (%s)", details.FractionWeekly*100, details.ResetStrWeekly)
-					}
-					fmt.Printf("    - Quota HUD: 5H: %s • Weekly: %s\n", pct5h, pctWk)
-				}
-			}
-
-			// Keychain check on macOS
-			if runtime.GOOS == "darwin" {
-				profileKeychainsDir := filepath.Join(pDir, "Library", "Keychains")
-				if info, lErr := os.Lstat(profileKeychainsDir); lErr == nil && (info.Mode()&os.ModeSymlink != 0) {
-					fmt.Printf("    - macOS Keychain: Linked and isolated\n")
-				}
-			}
-
-			// Git configuration check
-			pGitConfig := filepath.Join(pDir, ".gitconfig")
-			if info, lErr := os.Lstat(pGitConfig); lErr == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					fmt.Printf("    - Git Config: Linked (~/.gitconfig)\n")
-				} else {
-					fmt.Printf("    - Git Config: Present (isolated)\n")
-				}
-			}
-
-			// Global cross-tool skills (~/.agents/skills) check
-			pGlobalSkills := filepath.Join(pDir, ".agents", "skills")
-			if info, lErr := os.Lstat(pGlobalSkills); lErr == nil {
-				if info.Mode()&os.ModeSymlink != 0 {
-					fmt.Printf("    - Global Skills: Linked (~/.agents/skills)\n")
-				} else {
-					fmt.Printf("    - Global Skills: Present (isolated)\n")
-				}
-			}
+			_ = tw.Flush()
 		}
 	}
 
-	// 4. Customizations & Model Discovery Check
-	fmt.Printf("\n\033[1;34m● Model Catalog & Discovery\033[0m\n")
+	// 3. Model Discovery Check
+	fmt.Printf("\n\033[1;34m● Models\033[0m\n")
 	dm := profile.GetOrRefreshModels()
 	if dm != nil && (dm.LatestFlash != "" || dm.LatestHydrogen != "" || dm.LatestPro != "") {
+		var modelParts []string
 		if dm.LatestFlash != "" {
-			fmt.Printf("  \033[1;32m✓\033[0m Discovered Flash:    %s\n", dm.LatestFlash)
+			modelParts = append(modelParts, "flash: "+dm.LatestFlash)
 		}
 		if dm.LatestHydrogen != "" {
 			effSuffix := ""
 			if effs := dm.ModelEfforts[dm.LatestHydrogen]; len(effs) > 0 {
 				effSuffix = fmt.Sprintf(" [%s]", strings.Join(effs, ", "))
 			}
-			fmt.Printf("  \033[1;32m✓\033[0m Discovered Flagship: %s%s\n", dm.LatestHydrogen, effSuffix)
+			modelParts = append(modelParts, "flagship: "+dm.LatestHydrogen+effSuffix)
 		}
 		if dm.LatestPro != "" {
-			fmt.Printf("  \033[1;32m✓\033[0m Discovered Pro:      %s\n", dm.LatestPro)
+			modelParts = append(modelParts, "pro: "+dm.LatestPro)
 		}
-		fmt.Printf("  \033[1;32m✓\033[0m Cache timestamp:     %s\n", dm.FetchedAt.Format(time.RFC3339))
+		fmt.Printf("  \033[1;32m✓\033[0m %s (%s)\n", strings.Join(modelParts, " · "), dm.FetchedAt.Format("2006-01-02 15:04"))
 	} else {
-		fmt.Printf("  \033[1;33m!\033[0m Model cache empty. Run 'agys models -r' to discover available models from agy.\n")
+		fmt.Printf("  \033[1;33m!\033[0m Model cache empty — run 'agys models -r'\n")
 		warnings++
 	}
 
-	// 5. Herdr Multi-Agent Environment Check
+	// 4. Herdr Integration Check
 	profile.CleanStaleHooksInProfiles()
 	_ = profile.CleanStaleHerdrAgentDetectionManifest()
-	fmt.Printf("\n\033[1;34m● Herdr Integration\033[0m\n")
+	fmt.Printf("\n\033[1;34m● Herdr\033[0m\n")
 	if profile.IsInHerdrEnvironment() {
 		paneID := os.Getenv("HERDR_PANE_ID")
 		sockPath := os.Getenv("HERDR_SOCKET_PATH")
-		fmt.Printf("  \033[1;32m✓\033[0m Running inside Herdr workspace\n")
-		fmt.Printf("    - Active Pane ID: %s\n", paneID)
 		if sockPath != "" {
 			conn, netErr := net.DialTimeout("unix", sockPath, 500*time.Millisecond)
 			if netErr == nil {
 				_ = conn.Close()
-				fmt.Printf("    - Socket RPC: Reachable (%s)\n", sockPath)
+				fmt.Printf("  \033[1;32m✓\033[0m pane %s · socket ok (%s)\n", paneID, sockPath)
 			} else {
-				fmt.Printf("    \033[1;33m!\033[0m Socket RPC: Unreachable (%v)\n", netErr)
+				fmt.Printf("  \033[1;33m!\033[0m pane %s · socket unreachable (%v)\n", paneID, netErr)
 				warnings++
 			}
+		} else {
+			fmt.Printf("  \033[1;32m✓\033[0m pane %s\n", paneID)
 		}
 	} else {
-		fmt.Printf("  - Environment: Standalone Terminal (not inside Herdr pane)\n")
+		fmt.Printf("  - standalone terminal\n")
 	}
 
-	// 6. Final Summary
+	// 5. Final Summary
 	fmt.Println()
 	if issues == 0 && warnings == 0 {
-		fmt.Printf("\033[1;32m✓ All system checks passed with zero issues!\033[0m\n\n")
+		fmt.Printf("\033[1;32m✓ All checks passed (0 issues, 0 warnings).\033[0m\n\n")
 	} else if issues == 0 {
-		fmt.Printf("\033[1;33m! Health check completed: 0 issues, %d warning(s).\033[0m\n\n", warnings)
+		fmt.Printf("\033[1;33m! Completed: 0 issues, %d warning(s).\033[0m\n\n", warnings)
 	} else {
-		fmt.Printf("\033[1;31m✗ Health check found %d issue(s) and %d warning(s).\033[0m\n\n", issues, warnings)
+		fmt.Printf("\033[1;31m✗ Found %d issue(s) and %d warning(s).\033[0m\n\n", issues, warnings)
 	}
 
 	return nil
+}
+
+func renderDoctorProfileRow(ctx context.Context, tw *tabwriter.Writer, p, currentProf string) int {
+	pLabel := p
+	if p == currentProf {
+		pLabel += " (default)"
+	}
+
+	if profile.IsDisabled(p) {
+		fmt.Fprintf(tw, "  - %s\tdisabled\t\t\t\n", pLabel)
+		return 0
+	}
+
+	pDir, _ := profile.GetProfileDir(p)
+	token, tokenErr := profile.ReadToken(p)
+	if tokenErr != nil || token == nil {
+		fmt.Fprintf(tw, "  ! %s\tno token\t\t\trun 'agys add %s'\n", pLabel, p)
+		return 1
+	}
+
+	tierLabel := "-"
+	if t, ok := profile.GetCachedTier(p, 0); ok && t != "" {
+		tierLabel = t
+	}
+
+	tokenStr := "token ok"
+	if !token.Token.Expiry.IsZero() {
+		rem := time.Until(token.Token.Expiry)
+		if rem > 0 {
+			tokenStr = "token " + formatRemainingTime(rem)
+		} else {
+			tokenStr = "auto-refresh"
+		}
+	}
+
+	quotaStr := "-"
+	if summary, ok := profile.GetCachedQuota(p, 24*time.Hour); ok && summary != nil {
+		if details, _ := profile.GetProfileFullQuotaDetailsForModel(ctx, p, ""); details != nil {
+			quotaStr = formatDoctorCompactQuota(details)
+		}
+	}
+
+	var links []string
+	if runtime.GOOS == "darwin" {
+		if info, lErr := os.Lstat(filepath.Join(pDir, "Library", "Keychains")); lErr == nil && (info.Mode()&os.ModeSymlink != 0) {
+			links = append(links, "keychain")
+		}
+	}
+	if info, lErr := os.Lstat(filepath.Join(pDir, ".gitconfig")); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			links = append(links, "git")
+		} else {
+			links = append(links, "git(isolated)")
+		}
+	}
+	if info, lErr := os.Lstat(filepath.Join(pDir, ".agents", "skills")); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			links = append(links, "skills")
+		} else {
+			links = append(links, "skills(isolated)")
+		}
+	}
+
+	var infoParts []string
+	if email, _ := profile.GetCachedEmail(p); email != "" {
+		infoParts = append(infoParts, email)
+	}
+	if len(links) > 0 {
+		infoParts = append(infoParts, strings.Join(links, ", "))
+	}
+
+	fmt.Fprintf(tw, "  ✓ %s\t%s\t%s\t%s\t%s\n",
+		pLabel, tierLabel, tokenStr, quotaStr, strings.Join(infoParts, " · "))
+	return 0
+}
+
+func formatDoctorCompactQuota(details *profile.ModelQuotaDetails) string {
+	var parts []string
+	if details.Fraction5H >= 0 {
+		s := fmt.Sprintf("5h %d%%", int(details.Fraction5H*100+0.5))
+		if details.CompactReset5H != "" {
+			s += " (" + details.CompactReset5H + ")"
+		}
+		parts = append(parts, s)
+	}
+	if details.FractionWeekly >= 0 {
+		s := fmt.Sprintf("wk %d%%", int(details.FractionWeekly*100+0.5))
+		if details.CompactResetWeekly != "" {
+			s += " (" + details.CompactResetWeekly + ")"
+		}
+		parts = append(parts, s)
+	}
+	if len(parts) == 0 {
+		return "-"
+	}
+	return strings.Join(parts, " · ")
 }
 
 func formatRemainingTime(d time.Duration) string {
