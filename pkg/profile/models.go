@@ -416,7 +416,10 @@ func DiscoverLatestModels() (*DiscoveredModels, error) {
 
 	agyPath := GetAgyPath()
 	cmd := exec.CommandContext(ctx, agyPath, "models")
-	cmd.Env = SanitizeAgyEnv(os.Environ(), map[string]string{"AGYS_INTERNAL_EXEC": "1"})
+	cmd.Env = SanitizeAgyEnv(os.Environ(), map[string]string{
+		"AGYS_INTERNAL_EXEC":               "1",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+	})
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

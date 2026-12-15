@@ -171,19 +171,20 @@ func fetchQuotaViaAgyUsage(ctx context.Context, profileName string) (*QuotaSumma
 	cmd.Stderr = &stderr
 
 	envMap := map[string]string{
-		"AGYS_PROFILE":      profileName,
-		"AGYS_REAL_HOME":    realUserHome,
-		"AGYS_NO_KEEPALIVE": "1",
-		"HOME":              profileDir,
-		"USERPROFILE":       profileDir,
-		"GEMINI_DIR":        filepath.Join(profileDir, ".gemini"),
-		"GEMINI_CLI_DIR":    filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"ANTIGRAVITY_DIR":   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"XDG_CONFIG_HOME":   filepath.Join(profileDir, ".config"),
-		"XDG_DATA_HOME":     filepath.Join(profileDir, ".local", "share"),
-		"XDG_CACHE_HOME":    filepath.Join(profileDir, ".cache"),
-		"NO_COLOR":          "1",
-		"PATH":              SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir),
+		"AGYS_PROFILE":                     profileName,
+		"AGYS_REAL_HOME":                   realUserHome,
+		"AGYS_NO_KEEPALIVE":                "1",
+		"HOME":                             profileDir,
+		"USERPROFILE":                      profileDir,
+		"GEMINI_DIR":                       filepath.Join(profileDir, ".gemini"),
+		"GEMINI_CLI_DIR":                   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"ANTIGRAVITY_DIR":                  filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"XDG_CONFIG_HOME":                  filepath.Join(profileDir, ".config"),
+		"XDG_DATA_HOME":                    filepath.Join(profileDir, ".local", "share"),
+		"XDG_CACHE_HOME":                   filepath.Join(profileDir, ".cache"),
+		"NO_COLOR":                         "1",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+		"PATH":                             SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir),
 	}
 	cmd.Env = SanitizeAgyEnv(os.Environ(), envMap)
 

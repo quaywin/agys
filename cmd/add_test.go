@@ -178,6 +178,7 @@ func TestAddCmd_UnifiedAuthSavesProfile(t *testing.T) {
 	fakeAgyPath := filepath.Join(fakeBinDir, "agy")
 	fakeScript := `#!/bin/sh
 set -e
+[ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = "true" ]
 mkdir -p "$HOME/.gemini/antigravity-cli"
 cat > "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified" <<'EOF'
 {"token":{"access_token":"uni-access","token_type":"Bearer","refresh_token":"uni-refresh","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"tammy@example.com"}
@@ -205,6 +206,20 @@ exit 0
 	}
 	if !profile.HasProfileToken(profName) {
 		t.Errorf("expected HasProfileToken(%q) to be true after unified auth", profName)
+	}
+	profiles, err := profile.List()
+	if err != nil {
+		t.Fatalf("profile.List failed: %v", err)
+	}
+	foundInList := false
+	for _, p := range profiles {
+		if p == profName {
+			foundInList = true
+			break
+		}
+	}
+	if !foundInList {
+		t.Errorf("expected %q to appear in profile.List(), got %v", profName, profiles)
 	}
 	for _, p := range profile.GetUnifiedTokenFilePaths(pDir) {
 		data, err := os.ReadFile(p)

@@ -2,6 +2,7 @@ package profile
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1048,9 +1049,99 @@ func TestBuildACPCmdContext_SetsIsolatedEnvAndSanitizesSSH(t *testing.T) {
 	if envLookup["TERM_PROGRAM"] == "" {
 		t.Errorf("expected non-empty TERM_PROGRAM")
 	}
+	if envLookup["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] != "true" {
+		t.Errorf("expected AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true, got %q", envLookup["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"])
+	}
 	for _, stripped := range []string{"SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY"} {
 		if _, ok := envLookup[stripped]; ok {
 			t.Errorf("expected %s to be stripped from cmd.Env", stripped)
 		}
+	}
+}
+
+func TestKeychainSync_UnifiedAndLegacyAccounts(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("Skipping Keychain test on non-macOS")
+	}
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "")
+
+	store := make(map[string]string)
+	origDel := keychainDeleteAccountFn
+	origFind := keychainFindAccountFn
+	origSet := keychainSetAccountFn
+	t.Cleanup(func() {
+		keychainDeleteAccountFn = origDel
+		keychainFindAccountFn = origFind
+		keychainSetAccountFn = origSet
+	})
+
+	keychainDeleteAccountFn = func(ctx context.Context, account string) {
+		delete(store, account)
+	}
+	keychainFindAccountFn = func(ctx context.Context, account string) ([]byte, error) {
+		val, ok := store[account]
+		if !ok {
+			return nil, errors.New("not found")
+		}
+		return []byte(val), nil
+	}
+	keychainSetAccountFn = func(ctx context.Context, account, value string) {
+		store[account] = value
+	}
+
+	// 1. Fresh unified login stored only in Keychain (antigravity-unified) must sync to disk.
+	freshDir := filepath.Join(tempHome, ".agys", "profiles", "fresh-uni")
+	if err := os.MkdirAll(freshDir, 0700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	uniJSON := `{"token":{"access_token":"uni-kc-acc","refresh_token":"uni-kc-ref","expiry":"2099-01-01T00:00:00Z"},"auth_method":"consumer","unified":true,"id_token_email":"uni@example.com"}`
+	store[keychainUnifiedAccountName] = "go-keyring-base64:" + base64.StdEncoding.EncodeToString([]byte(uniJSON))
+
+	SyncKeychainTokenToDisk(freshDir, "")
+
+	if len(store) != 0 {
+		t.Errorf("expected Keychain store to be cleared after SyncKeychainTokenToDisk, got %v", store)
+	}
+	gotTok, err := ReadTokenFromDir(freshDir)
+	if err != nil || gotTok.Token.AccessToken != "uni-kc-acc" || !gotTok.Unified {
+		t.Fatalf("expected unified token synced to disk, got %+v (err=%v)", gotTok, err)
+	}
+	if _, err := os.Stat(GetUnifiedSessionMarkerPath(freshDir)); err != nil {
+		t.Errorf("expected unified session marker to exist: %v", err)
+	}
+
+	// 2. SyncDiskTokenToKeychain for unified profile seeds antigravity-unified and clears legacy slot.
+	store[keychainLegacyAccountName] = "stale-legacy"
+	SyncDiskTokenToKeychain(freshDir)
+	if _, ok := store[keychainLegacyAccountName]; ok {
+		t.Errorf("expected legacy Keychain slot to be cleared when seeding unified profile")
+	}
+	if _, ok := store[keychainUnifiedAccountName]; !ok {
+		t.Errorf("expected unified Keychain slot %q to be seeded", keychainUnifiedAccountName)
+	}
+
+	// 3. SyncDiskTokenToKeychain for legacy profile seeds antigravity and clears unified slot.
+	legDir := filepath.Join(tempHome, ".agys", "profiles", "leg-prof")
+	legJSON := `{"token":{"access_token":"leg-acc","refresh_token":"leg-ref"}}`
+	if err := WriteTokenToProfile(legDir, legJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile legacy failed: %v", err)
+	}
+	SyncDiskTokenToKeychain(legDir)
+	if _, ok := store[keychainUnifiedAccountName]; ok {
+		t.Errorf("expected unified Keychain slot to be cleared when seeding legacy profile")
+	}
+	if _, ok := store[keychainLegacyAccountName]; !ok {
+		t.Errorf("expected legacy Keychain slot %q to be seeded", keychainLegacyAccountName)
+	}
+
+	// 4. ClearKeychainToken removes both slots.
+	store[keychainUnifiedAccountName] = "extra-unified"
+	ClearKeychainToken()
+	if len(store) != 0 {
+		t.Errorf("expected ClearKeychainToken to clear all slots, remaining: %v", store)
 	}
 }

@@ -399,17 +399,18 @@ func buildIsolatedAgyCmd(ctx context.Context, profileDir string, args ...string)
 	realUserHome, _ := GetRealUserHome()
 
 	envMap := map[string]string{
-		"AGYS_PROFILE":      filepath.Base(profileDir),
-		"AGYS_REAL_HOME":    realUserHome,
-		"HOME":              profileDir,
-		"USERPROFILE":       profileDir,
-		"GEMINI_DIR":        filepath.Join(profileDir, ".gemini"),
-		"GEMINI_CLI_DIR":    filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"ANTIGRAVITY_DIR":   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"XDG_CONFIG_HOME":   filepath.Join(profileDir, ".config"),
-		"XDG_DATA_HOME":     filepath.Join(profileDir, ".local", "share"),
-		"XDG_CACHE_HOME":    filepath.Join(profileDir, ".cache"),
-		"HERDR_CONFIG_PATH": GetHerdrConfigPath(),
+		"AGYS_PROFILE":                     filepath.Base(profileDir),
+		"AGYS_REAL_HOME":                   realUserHome,
+		"HOME":                             profileDir,
+		"USERPROFILE":                      profileDir,
+		"GEMINI_DIR":                       filepath.Join(profileDir, ".gemini"),
+		"GEMINI_CLI_DIR":                   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"ANTIGRAVITY_DIR":                  filepath.Join(profileDir, ".gemini", "antigravity-cli"),
+		"XDG_CONFIG_HOME":                  filepath.Join(profileDir, ".config"),
+		"XDG_DATA_HOME":                    filepath.Join(profileDir, ".local", "share"),
+		"XDG_CACHE_HOME":                   filepath.Join(profileDir, ".cache"),
+		"HERDR_CONFIG_PATH":                GetHerdrConfigPath(),
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
 	}
 
 	if os.Getenv("GIT_CONFIG_GLOBAL") == "" {
@@ -735,13 +736,84 @@ func SyncAllTokenLocations(profileDir string) error {
 	return WriteTokenToProfile(profileDir, string(data))
 }
 
-// ClearKeychainToken removes the cached generic password item from macOS Keychain.
+const (
+	keychainServiceName        = "gemini"
+	keychainLegacyAccountName  = "antigravity"
+	keychainUnifiedAccountName = "antigravity-unified"
+)
+
+var (
+	keychainDeleteAccountFn = func(ctx context.Context, account string) {
+		_ = exec.CommandContext(ctx, "security", "delete-generic-password", "-s", keychainServiceName, "-a", account).Run()
+	}
+	keychainFindAccountFn = func(ctx context.Context, account string) ([]byte, error) {
+		return exec.CommandContext(ctx, "security", "find-generic-password", "-s", keychainServiceName, "-a", account, "-w").Output()
+	}
+	keychainSetAccountFn = func(ctx context.Context, account, value string) {
+		_ = exec.CommandContext(ctx, "security", "add-generic-password", "-s", keychainServiceName, "-a", account, "-w", value, "-U").Run()
+	}
+)
+
+func hasUnifiedSessionMarker(profileDir string) bool {
+	if fi, err := os.Stat(GetUnifiedSessionMarkerPath(profileDir)); err == nil && !fi.IsDir() {
+		return true
+	}
+	return false
+}
+
+func decodeKeychainTokenPayload(out []byte) (rawJSON string, accessToken string, refreshToken string, ok bool) {
+	tokenStr := strings.TrimSpace(string(out))
+	if tokenStr == "" {
+		return "", "", "", false
+	}
+	rawJSON = tokenStr
+	if strings.HasPrefix(tokenStr, "go-keyring-base64:") {
+		b64Part := strings.TrimPrefix(tokenStr, "go-keyring-base64:")
+		decoded, decodeErr := base64.StdEncoding.DecodeString(b64Part)
+		if decodeErr == nil {
+			rawJSON = string(decoded)
+		}
+	}
+
+	var keyTok struct {
+		Token struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+		} `json:"token"`
+	}
+	if json.Unmarshal([]byte(rawJSON), &keyTok) != nil || keyTok.Token.AccessToken == "" {
+		return "", "", "", false
+	}
+	return rawJSON, keyTok.Token.AccessToken, keyTok.Token.RefreshToken, true
+}
+
+func readKeychainToken(ctx context.Context, preferUnified bool) (account string, rawJSON string, accessToken string, refreshToken string, found bool) {
+	accounts := []string{keychainLegacyAccountName, keychainUnifiedAccountName}
+	if preferUnified {
+		accounts = []string{keychainUnifiedAccountName, keychainLegacyAccountName}
+	}
+	for _, acct := range accounts {
+		secCtx, secCancel := context.WithTimeout(ctx, 3*time.Second)
+		out, err := keychainFindAccountFn(secCtx, acct)
+		secCancel()
+		if err != nil || len(bytes.TrimSpace(out)) == 0 {
+			continue
+		}
+		if raw, acc, ref, ok := decodeKeychainTokenPayload(out); ok {
+			return acct, raw, acc, ref, true
+		}
+	}
+	return "", "", "", "", false
+}
+
+// ClearKeychainToken removes the cached generic password items from macOS Keychain.
 // This forces `agy` to load the profile-isolated token file from disk instead of using a stale token from another profile.
 func ClearKeychainToken() {
 	if runtime.GOOS == "darwin" && os.Getenv("AGYS_SKIP_KEYCHAIN") != "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		_ = exec.CommandContext(ctx, "security", "delete-generic-password", "-s", "gemini", "-a", "antigravity").Run()
+		keychainDeleteAccountFn(ctx, keychainLegacyAccountName)
+		keychainDeleteAccountFn(ctx, keychainUnifiedAccountName)
 	}
 }
 
@@ -770,10 +842,18 @@ func SyncDiskTokenToKeychain(profileDir string) {
 			return nil
 		}
 
+		account := keychainLegacyAccountName
+		otherAccount := keychainUnifiedAccountName
+		if isUnifiedTokenJSON(string(data)) || hasUnifiedTokenFile(profileDir) {
+			account = keychainUnifiedAccountName
+			otherAccount = keychainLegacyAccountName
+		}
+
 		b64Val := "go-keyring-base64:" + base64.StdEncoding.EncodeToString(bytes.TrimSpace(data))
 		secCtx, secCancel := context.WithTimeout(ctx, 3*time.Second)
 		defer secCancel()
-		_ = exec.CommandContext(secCtx, "security", "add-generic-password", "-s", "gemini", "-a", "antigravity", "-w", b64Val, "-U").Run()
+		keychainDeleteAccountFn(secCtx, otherAccount)
+		keychainSetAccountFn(secCtx, account, b64Val)
 		return nil
 	})
 }
@@ -808,10 +888,9 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 		// Read disk token AFTER agy execution
 		diskTok, readDiskErr := ReadTokenFromDir(profileDir)
 
-		secCtx, secCancel := context.WithTimeout(ctx, 3*time.Second)
-		defer secCancel()
-		out, err := exec.CommandContext(secCtx, "security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w").Output()
-		if err != nil || len(bytes.TrimSpace(out)) == 0 {
+		preferUnified := hasUnifiedTokenFile(profileDir) || hasUnifiedSessionMarker(profileDir)
+		acct, rawJSON, keyAccessToken, keyRefreshToken, found := readKeychainToken(ctx, preferUnified)
+		if !found {
 			// Keychain is empty
 			if initialRefreshToken != "" && readDiskErr != nil {
 				// Token was present before execution, but disk token was deleted during execution (e.g. user typed /logout)
@@ -822,44 +901,24 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 			return nil
 		}
 
-		tokenStr := strings.TrimSpace(string(out))
-		rawJSON := tokenStr
-		if strings.HasPrefix(tokenStr, "go-keyring-base64:") {
-			b64Part := strings.TrimPrefix(tokenStr, "go-keyring-base64:")
-			decoded, decodeErr := base64.StdEncoding.DecodeString(b64Part)
-			if decodeErr == nil {
-				rawJSON = string(decoded)
-			}
-		}
-
-		var keyTok struct {
-			Token struct {
-				AccessToken  string `json:"access_token"`
-				RefreshToken string `json:"refresh_token"`
-			} `json:"token"`
-		}
-		if json.Unmarshal([]byte(rawJSON), &keyTok) != nil || keyTok.Token.AccessToken == "" {
-			return nil
-		}
-
 		// Case 1: Disk token exists after agy run (agy wrote token to disk during run or updated it)
 		if readDiskErr == nil && diskTok != nil && diskTok.Token.AccessToken != "" {
 			// If initialRefreshToken was recorded and keyTok's refresh token differs from initialRefreshToken,
 			// keyTok MUST belong to another profile that ran concurrently and wrote to macOS Keychain.
 			// We must reject keyTok and keep diskTok intact.
-			if initialRefreshToken != "" && keyTok.Token.RefreshToken != "" && keyTok.Token.RefreshToken != initialRefreshToken {
+			if initialRefreshToken != "" && keyRefreshToken != "" && keyRefreshToken != initialRefreshToken {
 				fmt.Fprintf(os.Stderr, "[agys] Warning: Keychain token belongs to another profile (refresh token mismatch). Keeping isolated profile token on disk.\n")
 				return nil
 			}
 
 			// If disk token already has a refresh token and keyTok has a different refresh token, reject it
-			if diskTok.Token.RefreshToken != "" && keyTok.Token.RefreshToken != "" && keyTok.Token.RefreshToken != diskTok.Token.RefreshToken {
+			if diskTok.Token.RefreshToken != "" && keyRefreshToken != "" && keyRefreshToken != diskTok.Token.RefreshToken {
 				fmt.Fprintf(os.Stderr, "[agys] Warning: Keychain token mismatch detected. Keeping isolated profile token on disk.\n")
 				return nil
 			}
 
 			// If Keychain token has a refreshed access token (same account/refresh token), persist to disk
-			if keyTok.Token.AccessToken != diskTok.Token.AccessToken {
+			if keyAccessToken != diskTok.Token.AccessToken {
 				cachePath := filepath.Join(profileDir, emailFilename)
 				_ = os.Remove(cachePath) // Force email re-fetch for updated token
 
@@ -870,8 +929,8 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 
 		// Case 2: Disk token does NOT exist after agy run (e.g. user typed /logout, or fresh profile)
 		// Check if Keychain contains a NEW token from a fresh login during the session
-		if keyTok.Token.AccessToken != "" {
-			if initialRefreshToken != "" && keyTok.Token.RefreshToken == initialRefreshToken {
+		if keyAccessToken != "" {
+			if initialRefreshToken != "" && keyRefreshToken == initialRefreshToken {
 				// Keychain still contains the OLD token from before /logout, but user logged out without logging in to a new account.
 				// Do NOT restore the old token. Clean up email cache.
 				cachePath := filepath.Join(profileDir, emailFilename)
@@ -883,6 +942,13 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 			cachePath := filepath.Join(profileDir, emailFilename)
 			_ = os.Remove(cachePath) // Force email re-fetch for new token
 
+			if acct == keychainUnifiedAccountName && !isUnifiedTokenJSON(rawJSON) {
+				// Ensure unified Keychain items persist to unified token paths even if the JSON omitted "unified":true.
+				for _, p := range GetUnifiedTokenFilePaths(profileDir) {
+					_ = os.MkdirAll(filepath.Dir(p), 0700)
+					_ = WriteFileAtomic(p, []byte(strings.TrimSpace(rawJSON)+"\n"), 0600)
+				}
+			}
 			_ = WriteTokenToProfile(profileDir, rawJSON)
 			return nil
 		}
