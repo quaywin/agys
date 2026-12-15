@@ -145,11 +145,11 @@ func syncProfileToRemote(ctx context.Context, server string, profileName string)
 		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("chmod 600 %s/*token* 2>/dev/null || true", remoteCliDir)).Run()
 	}
 
-	// Sync unified session marker if present locally
-	localUnifiedMarker := profile.GetUnifiedSessionMarkerPath(localProfileDir)
-	if _, err := os.Stat(localUnifiedMarker); err == nil {
+	// Sync unified session markers if present locally
+	if profile.HasUnifiedSessionMarker(localProfileDir) {
 		remoteUnifiedMarker := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-unified-session", profileName)
-		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("touch %s && chmod 600 %s", remoteUnifiedMarker, remoteUnifiedMarker)).Run()
+		remoteCliUnifiedMarker := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-cli/antigravity-oauth-token-unified-session", profileName)
+		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("touch %s %s && chmod 600 %s %s", remoteUnifiedMarker, remoteCliUnifiedMarker, remoteUnifiedMarker, remoteCliUnifiedMarker)).Run()
 	}
 
 	return nil

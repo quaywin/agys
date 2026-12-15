@@ -613,9 +613,19 @@ func SanitizeProfilePath(pathEnv string, realUserHome string, profileDir string)
 	return strings.Join(result, string(os.PathListSeparator))
 }
 
-// GetUnifiedSessionMarkerPath returns the marker file path created by agy unified auth sessions.
+// GetUnifiedSessionMarkerPath returns the legacy top-level marker file path for agy unified auth sessions.
 func GetUnifiedSessionMarkerPath(profileDir string) string {
 	return filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
+}
+
+// GetUnifiedSessionMarkerPaths returns all unified auth session marker file paths checked by agy CLI/IDE.
+func GetUnifiedSessionMarkerPaths(profileDir string) []string {
+	return []string{
+		filepath.Join(profileDir, ".gemini", "antigravity-unified-session"),
+		filepath.Join(profileDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"),
+		filepath.Join(profileDir, ".gemini", "antigravity", "antigravity-oauth-token-unified-session"),
+		filepath.Join(profileDir, ".gemini", "antigravity-ide", "antigravity-oauth-token-unified-session"),
+	}
 }
 
 // GetUnifiedTokenFilePaths returns all candidate unified OAuth token file paths for a profile directory.
@@ -718,10 +728,11 @@ func WriteTokenToProfile(profileDir string, rawJSON string) error {
 	}
 
 	if unified {
-		markerPath := GetUnifiedSessionMarkerPath(profileDir)
-		if _, err := os.Stat(markerPath); os.IsNotExist(err) {
-			_ = os.MkdirAll(filepath.Dir(markerPath), 0700)
-			_ = WriteFileAtomic(markerPath, []byte{}, 0600)
+		for _, markerPath := range GetUnifiedSessionMarkerPaths(profileDir) {
+			if _, err := os.Stat(markerPath); os.IsNotExist(err) {
+				_ = os.MkdirAll(filepath.Dir(markerPath), 0700)
+				_ = WriteFileAtomic(markerPath, []byte{}, 0600)
+			}
 		}
 	}
 	return nil
@@ -754,11 +765,18 @@ var (
 	}
 )
 
-func hasUnifiedSessionMarker(profileDir string) bool {
-	if fi, err := os.Stat(GetUnifiedSessionMarkerPath(profileDir)); err == nil && !fi.IsDir() {
-		return true
+// HasUnifiedSessionMarker reports whether any unified session marker file exists in profileDir.
+func HasUnifiedSessionMarker(profileDir string) bool {
+	for _, markerPath := range GetUnifiedSessionMarkerPaths(profileDir) {
+		if fi, err := os.Stat(markerPath); err == nil && !fi.IsDir() {
+			return true
+		}
 	}
 	return false
+}
+
+func hasUnifiedSessionMarker(profileDir string) bool {
+	return HasUnifiedSessionMarker(profileDir)
 }
 
 func decodeKeychainTokenPayload(out []byte) (rawJSON string, accessToken string, refreshToken string, ok bool) {
@@ -872,9 +890,20 @@ func ReadTokenFromDir(profileDir string) (*OAuthToken, error) {
 	return &oauthToken, nil
 }
 
+// InvalidateAccountCaches removes cached account metadata (email, tier, quota, project ID)
+// so re-authenticating or switching accounts in a profile does not serve stale data.
+func InvalidateAccountCaches(profileDir string) {
+	if profileDir == "" {
+		return
+	}
+	for _, name := range []string{emailFilename, tierCacheFilename, quotaCacheFilename, projectIDFilename, noProjectCacheFilename} {
+		_ = os.Remove(filepath.Join(profileDir, name))
+	}
+}
+
 // SyncKeychainTokenToDisk captures any new token saved to macOS Keychain (e.g. after login) and persists it to the profile directory.
 // If initialRefreshToken was non-empty before agy ran, but the disk token is missing after agy ran (e.g. user logged out),
-// it invalidates email cache and refrains from restoring stale Keychain tokens.
+// it invalidates account caches and refrains from restoring stale Keychain tokens.
 func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 	if runtime.GOOS != "darwin" || os.Getenv("AGYS_SKIP_KEYCHAIN") == "1" {
 		return
@@ -894,9 +923,7 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 			// Keychain is empty
 			if initialRefreshToken != "" && readDiskErr != nil {
 				// Token was present before execution, but disk token was deleted during execution (e.g. user typed /logout)
-				// Clean up email cache
-				cachePath := filepath.Join(profileDir, emailFilename)
-				_ = os.Remove(cachePath)
+				InvalidateAccountCaches(profileDir)
 			}
 			return nil
 		}
@@ -932,15 +959,13 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 		if keyAccessToken != "" {
 			if initialRefreshToken != "" && keyRefreshToken == initialRefreshToken {
 				// Keychain still contains the OLD token from before /logout, but user logged out without logging in to a new account.
-				// Do NOT restore the old token. Clean up email cache.
-				cachePath := filepath.Join(profileDir, emailFilename)
-				_ = os.Remove(cachePath)
+				// Do NOT restore the old token. Clean up account caches.
+				InvalidateAccountCaches(profileDir)
 				return nil
 			}
 
 			// User logged in to a new account (or fresh login on empty profile)! Save new token from Keychain to disk.
-			cachePath := filepath.Join(profileDir, emailFilename)
-			_ = os.Remove(cachePath) // Force email re-fetch for new token
+			InvalidateAccountCaches(profileDir)
 
 			if acct == keychainUnifiedAccountName && !isUnifiedTokenJSON(rawJSON) {
 				// Ensure unified Keychain items persist to unified token paths even if the JSON omitted "unified":true.
@@ -956,8 +981,7 @@ func SyncKeychainTokenToDisk(profileDir string, initialRefreshToken string) {
 		// Case 3: Disk token does not exist AND Keychain is empty
 		if initialRefreshToken != "" {
 			// Profile had a token before, but user logged out and did not log back in
-			cachePath := filepath.Join(profileDir, emailFilename)
-			_ = os.Remove(cachePath)
+			InvalidateAccountCaches(profileDir)
 		}
 
 		return nil

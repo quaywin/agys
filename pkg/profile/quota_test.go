@@ -1579,6 +1579,118 @@ func TestRefreshToken_UnifiedAndLegacyCredentials(t *testing.T) {
 	}
 }
 
+func TestCollectProfileQuotaInfoFresh_BypassesCache(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profName := "fresh-collect"
+	profDir, err := Create(profName)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"acc-fc","refresh_token":"ref-fc","expiry":%q},"unified":true,"id_token_email":"fc@example.com"}`,
+		time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	_ = SaveCachedProjectID(profName, "proj-fc")
+	_ = SaveCachedTier(profName, &ProfileTierInfo{Label: "Pro"})
+	_ = SaveCachedEmail(profName, "fc@example.com")
+
+	// Seed a very recent quota_cache.json (< 45s) with stale fraction 0.80
+	if err := SaveCachedQuota(profName, &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets: []QuotaBucket{
+				{Window: "5h", RemainingFraction: 0.80, ResetTime: time.Now().Add(2 * time.Hour)},
+			},
+		}},
+	}); err != nil {
+		t.Fatalf("SaveCachedQuota failed: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"groups":[{"displayName":"Gemini Models","buckets":[{"window":"5h","remainingFraction":0.35,"resetTime":"` + time.Now().Add(2*time.Hour).UTC().Format(time.RFC3339) + `"}]}]}`))
+	}))
+	defer srv.Close()
+
+	origURL := retrieveUserQuotaSummaryURL
+	retrieveUserQuotaSummaryURL = srv.URL
+	t.Cleanup(func() { retrieveUserQuotaSummaryURL = origURL })
+
+	// Non-fresh CollectProfileQuotaInfo hits 45s cache (0.80)
+	cachedInfo := CollectProfileQuotaInfo(context.Background(), profName, false)
+	if cachedInfo.Quota == nil || len(cachedInfo.Quota.Groups) == 0 || cachedInfo.Quota.Groups[0].Buckets[0].RemainingFraction != 0.80 {
+		t.Fatalf("expected cached quota 0.80, got %+v", cachedInfo.Quota)
+	}
+
+	// Fresh CollectProfileQuotaInfoFresh bypasses 45s cache and retrieves live 0.35
+	freshInfo := CollectProfileQuotaInfoFresh(context.Background(), profName, false)
+	if !freshInfo.Active || freshInfo.Quota == nil || len(freshInfo.Quota.Groups) == 0 {
+		t.Fatalf("expected active fresh quota, got %+v", freshInfo)
+	}
+	if got := freshInfo.Quota.Groups[0].Buckets[0].RemainingFraction; got != 0.35 {
+		t.Errorf("expected fresh remainingFraction 0.35, got %v", got)
+	}
+}
+
+func TestFetchQuotaFresh_DoesNotMaskUnauthenticatedWithStaleCache(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profName := "unauth-stale"
+	profDir, err := Create(profName)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	tokJSON := fmt.Sprintf(`{"token":{"access_token":"bad-acc","refresh_token":"bad-ref","expiry":%q},"unified":true}`,
+		time.Now().Add(1*time.Hour).Format(time.RFC3339))
+	if err := WriteTokenToProfile(profDir, tokJSON); err != nil {
+		t.Fatalf("WriteTokenToProfile failed: %v", err)
+	}
+	_ = SaveCachedProjectID(profName, "proj-401")
+	_ = SaveCachedTier(profName, &ProfileTierInfo{Label: "Pro"})
+	_ = SaveCachedQuota(profName, &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets:     []QuotaBucket{{Window: "5h", RemainingFraction: 0.90, ResetTime: time.Now().Add(2 * time.Hour)}},
+		}},
+	})
+
+	quotaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`))
+	}))
+	defer quotaSrv.Close()
+
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":401,"status":"UNAUTHENTICATED"}}`))
+	}))
+	defer loadSrv.Close()
+
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+	}))
+	defer oauthSrv.Close()
+
+	origQ, origL, origO := retrieveUserQuotaSummaryURL, loadCodeAssistURL, oauthTokenURL
+	retrieveUserQuotaSummaryURL, loadCodeAssistURL, oauthTokenURL = quotaSrv.URL, loadSrv.URL, oauthSrv.URL
+	t.Cleanup(func() {
+		retrieveUserQuotaSummaryURL, loadCodeAssistURL, oauthTokenURL = origQ, origL, origO
+	})
+
+	if _, err := FetchQuotaFresh(context.Background(), profName); err == nil || !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("expected ErrUnauthenticated when upstream returns 401/invalid_grant despite stale cache, got %v", err)
+	}
+}
+
 // BenchmarkNormalizeQuotaSummary measures the quota staleness pass on a
 // two-bucket summary (the shape every cached profile carries).
 func BenchmarkNormalizeQuotaSummary(b *testing.B) {

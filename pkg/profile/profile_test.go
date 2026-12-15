@@ -915,10 +915,11 @@ func TestWriteTokenToProfile_Unified(t *testing.T) {
 		modTimes[p] = info.ModTime()
 	}
 
-	// Unified session marker must be created
-	markerPath := filepath.Join(profileDir, ".gemini", "antigravity-unified-session")
-	if _, err := os.Stat(markerPath); err != nil {
-		t.Fatalf("expected unified session marker %s to exist: %v", markerPath, err)
+	// All unified session markers must be created (including CLI's antigravity-oauth-token-unified-session)
+	for _, markerPath := range GetUnifiedSessionMarkerPaths(profileDir) {
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("expected unified session marker %s to exist: %v", markerPath, err)
+		}
 	}
 
 	// Legacy paths must NOT be created
@@ -1005,7 +1006,6 @@ func TestUnifiedTokenDiscoveryAndPriority(t *testing.T) {
 		t.Errorf("expected SyncAllTokenLocations not to create %s for unified profile", otherLegacy)
 	}
 }
-
 
 func TestBuildACPCmdContext_SetsIsolatedEnvAndSanitizesSSH(t *testing.T) {
 	tempHome := t.TempDir()

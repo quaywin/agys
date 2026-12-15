@@ -77,7 +77,7 @@ var quotaCmd = &cobra.Command{
 				semaphore <- struct{}{}
 				defer func() { <-semaphore }()
 
-				results[index] = profile.CollectProfileQuotaInfo(ctx, name, false)
+				results[index] = profile.CollectProfileQuotaInfoFresh(ctx, name, false)
 			}(i, pName)
 		}
 

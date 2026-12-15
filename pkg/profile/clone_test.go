@@ -71,8 +71,10 @@ func TestClone(t *testing.T) {
 	_ = os.WriteFile(tokPath, []byte(`{"token":{"access_token":"src_acc"}}`), 0600)
 	unifiedTokPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
 	_ = os.WriteFile(unifiedTokPath, []byte(`{"token":{"access_token":"src_uni"},"unified":true}`), 0600)
-	unifiedMarkerPath := filepath.Join(srcDir, ".gemini", "antigravity-unified-session")
-	_ = os.WriteFile(unifiedMarkerPath, []byte{}, 0600)
+	for _, markerPath := range GetUnifiedSessionMarkerPaths(srcDir) {
+		_ = os.MkdirAll(filepath.Dir(markerPath), 0700)
+		_ = os.WriteFile(markerPath, []byte{}, 0600)
+	}
 
 	dst3Name := "dest3-profile"
 	if err := Clone(srcName, dst3Name); err != nil {
@@ -87,8 +89,9 @@ func TestClone(t *testing.T) {
 	if _, err := os.Stat(dst3UnifiedTokPath); !os.IsNotExist(err) {
 		t.Errorf("Expected destination profile unified token file to be deleted on clone, but it exists")
 	}
-	dst3UnifiedMarkerPath := filepath.Join(dst3Dir, ".gemini", "antigravity-unified-session")
-	if _, err := os.Stat(dst3UnifiedMarkerPath); !os.IsNotExist(err) {
-		t.Errorf("Expected destination profile unified session marker to be deleted on clone, but it exists")
+	for _, dst3MarkerPath := range GetUnifiedSessionMarkerPaths(dst3Dir) {
+		if _, err := os.Stat(dst3MarkerPath); !os.IsNotExist(err) {
+			t.Errorf("Expected destination profile unified session marker %s to be deleted on clone, but it exists", dst3MarkerPath)
+		}
 	}
 }

@@ -40,7 +40,9 @@ func Clone(srcName, dstName string) error {
 	for _, p := range GetTokenFilePaths(dstDir) {
 		_ = os.Remove(p)
 	}
-	_ = os.Remove(GetUnifiedSessionMarkerPath(dstDir))
+	for _, markerPath := range GetUnifiedSessionMarkerPaths(dstDir) {
+		_ = os.Remove(markerPath)
+	}
 	_ = os.Remove(filepath.Join(dstDir, emailFilename))
 	_ = os.Remove(filepath.Join(dstDir, projectIDFilename))
 	_ = SyncHerdrIntegration(dstDir)

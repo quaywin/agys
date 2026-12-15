@@ -33,6 +33,7 @@ var addCmd = &cobra.Command{
 			}
 			fmt.Printf("Profile %q exists but is not authenticated (%s).\n", profileName, profileDir)
 			createdDir = profileDir
+			profile.InvalidateAccountCaches(createdDir)
 			_ = profile.EnsureKeychain(createdDir)
 			_ = profile.SyncStatusLineSettings(createdDir)
 			_ = profile.SyncHerdrIntegration(createdDir)

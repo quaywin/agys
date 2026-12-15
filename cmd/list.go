@@ -183,7 +183,7 @@ var listCmd = &cobra.Command{
 				semaphore <- struct{}{}
 				defer func() { <-semaphore }()
 
-				results[index] = profile.CollectProfileQuotaInfo(ctx, name, true)
+				results[index] = profile.CollectProfileQuotaInfoFresh(ctx, name, true)
 			}(i, pName)
 		}
 

@@ -32,7 +32,7 @@ const (
 	tierCacheFilename            = "tier_cache.json"
 	quotaCacheFilename           = "quota_cache.json"
 	minAntigravityQuotaClientVer = "2.35.0"
-	cliUsageReuseTTL = 3 * time.Minute
+	cliUsageReuseTTL             = 3 * time.Minute
 	// TierCacheTTL defines how long cached profile subscription tier metadata stays fresh.
 	TierCacheTTL = 6 * time.Hour
 )
@@ -1089,8 +1089,10 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 	}
 
 	// 5. Fallback to stale cached quota if API network request failed (< 4 hours)
-	if stale, ok := GetCachedQuota(profileName, 4*time.Hour); ok && stale != nil {
-		return stale, nil
+	if err == nil || !isUnauthenticatedError(err) {
+		if stale, ok := GetCachedQuota(profileName, 4*time.Hour); ok && stale != nil {
+			return stale, nil
+		}
 	}
 
 	if err != nil {
@@ -1103,6 +1105,15 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 // CollectProfileQuotaInfo gathers email, subscription tier, config status, and quota summary for a profile.
 // When skipDisabled is true and the profile is disabled, no remote API calls are issued.
 func CollectProfileQuotaInfo(ctx context.Context, name string, skipDisabled bool) ProfileQuotaInfo {
+	return collectProfileQuotaInfo(ctx, name, skipDisabled, false)
+}
+
+// CollectProfileQuotaInfoFresh gathers profile metadata and live quota summary, bypassing fresh cache TTLs.
+func CollectProfileQuotaInfoFresh(ctx context.Context, name string, skipDisabled bool) ProfileQuotaInfo {
+	return collectProfileQuotaInfo(ctx, name, skipDisabled, true)
+}
+
+func collectProfileQuotaInfo(ctx context.Context, name string, skipDisabled, fresh bool) ProfileQuotaInfo {
 	cliCfg := IsCLIConfigured(name)
 	ideCfg := IsIDEConfigured(name)
 	cfgSum := GetConfigSummary(name)
@@ -1122,7 +1133,15 @@ func CollectProfileQuotaInfo(ctx context.Context, name string, skipDisabled bool
 		}
 	}
 
-	summary, err := FetchQuota(ctx, name)
+	var (
+		summary *QuotaSummary
+		err     error
+	)
+	if fresh {
+		summary, err = FetchQuotaFresh(ctx, name)
+	} else {
+		summary, err = FetchQuota(ctx, name)
+	}
 	var email, tier string
 	if err != nil && isUnauthenticatedError(err) {
 		email, _ = GetCachedEmail(name)

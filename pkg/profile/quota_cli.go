@@ -160,6 +160,7 @@ func fetchQuotaViaAgyUsage(ctx context.Context, profileName string) (*QuotaSumma
 	if err != nil {
 		return nil, err
 	}
+	_ = SyncAllTokenLocations(profileDir)
 	realUserHome, _ := GetRealUserHome()
 
 	agyPath := GetAgyPath()
