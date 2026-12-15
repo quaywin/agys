@@ -335,9 +335,9 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 		f5, fw := q.Fraction5H, q.FractionWeekly
 		ok := false
 		if f5 >= 0 {
-			ok = f5 > 0.02
+			ok = f5 > profile.QuotaThresholdUsableMin && (fw < 0 || fw > profile.QuotaThresholdUsableMin)
 		} else if fw >= 0 {
-			ok = fw > 0.02
+			ok = fw > profile.QuotaThresholdUsableMin
 		}
 		if !ok {
 			continue
@@ -351,6 +351,17 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 	}
 	if len(viable) == 0 {
 		return ""
+	}
+
+	// Skip candidates with weekly quota < 20% unless all viable candidates are below 20%.
+	var healthyWeekly []rankedCandidate
+	for _, c := range viable {
+		if c.fracWk < 0 || c.fracWk >= profile.QuotaThresholdWeeklyMin-1e-6 {
+			healthyWeekly = append(healthyWeekly, c)
+		}
+	}
+	if len(healthyWeekly) > 0 {
+		viable = healthyWeekly
 	}
 
 	sort.SliceStable(viable, func(i, j int) bool {

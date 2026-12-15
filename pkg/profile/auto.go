@@ -19,6 +19,15 @@ const QuotaThresholdPreferred = 0.50
 // When candidate profiles both have >= 90% 5h quota, weekly quota is prioritized to avoid exhausting weekly limits.
 const QuotaThresholdAbundant = 0.90
 
+// QuotaThresholdWeeklyMin is the minimum weekly quota fraction (20%) required before
+// a profile is skipped in favor of profiles with healthier weekly quota.
+// When all usable profiles are below this threshold, auto-selection falls back to them.
+const QuotaThresholdWeeklyMin = 0.20
+
+// QuotaThresholdUsableMin is the minimum quota fraction (2%) required for a
+// 5h or weekly window to be considered usable instead of practically exhausted.
+const QuotaThresholdUsableMin = 0.02
+
 // IsAuto checks if a profile name corresponds to the auto profile keyword.
 func IsAuto(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), AutoProfileKeyword)
@@ -137,6 +146,22 @@ func isQuotaAbundant(fraction float64) bool {
 	return fraction >= QuotaThresholdAbundant-1e-6
 }
 
+// hasUsableQuota returns true if the profile still has usable (> 2%) 5h and weekly quota.
+func hasUsableQuota(p ProfileScore) bool {
+	if p.Score <= QuotaThresholdUsableMin {
+		return false
+	}
+	if p.WeeklyScore >= 0 && p.WeeklyScore <= QuotaThresholdUsableMin {
+		return false
+	}
+	return true
+}
+
+// hasHealthyWeeklyQuota returns true if weekly quota is >= 20% (or not reported separately).
+func hasHealthyWeeklyQuota(p ProfileScore) bool {
+	return p.WeeklyScore < 0 || p.WeeklyScore >= QuotaThresholdWeeklyMin-1e-6
+}
+
 // effectiveWeeklyScore returns the weekly quota fraction if available,
 // falling back to the 5h quota fraction if no weekly bucket was reported.
 func effectiveWeeklyScore(p ProfileScore) float64 {
@@ -147,9 +172,17 @@ func effectiveWeeklyScore(p ProfileScore) float64 {
 }
 
 // compareProfileScores determines if candidate a should be ranked before candidate b.
-// When both candidates have abundant 5h quota (>= 90%), weekly quota is prioritized
+// Profiles with usable quota and weekly quota >= 20% are prioritized first;
+// when both candidates have abundant 5h quota (>= 90%), weekly quota is prioritized
 // so that profiles with healthier weekly limits are preferred to run.
 func compareProfileScores(a, b ProfileScore, currentDefault string) bool {
+	if aUsable, bUsable := hasUsableQuota(a), hasUsableQuota(b); aUsable != bUsable {
+		return aUsable
+	}
+	if aHealthyWk, bHealthyWk := hasHealthyWeeklyQuota(a), hasHealthyWeeklyQuota(b); aHealthyWk != bHealthyWk {
+		return aHealthyWk
+	}
+
 	aAbundant := isQuotaAbundant(a.Score)
 	bAbundant := isQuotaAbundant(b.Score)
 
@@ -385,10 +418,34 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 }
 
 func selectWinningProfileScore(validScores []ProfileScore, currentDefault string) *ProfileScore {
-	// 1. Group valid profiles by Priority tier
+	// 0. Prefer profiles with non-exhausted 5h & weekly quota, and skip profiles
+	// with weekly quota < 20% unless all usable profiles are below 20%.
+	var usable []ProfileScore
+	for _, s := range validScores {
+		if hasUsableQuota(s) {
+			usable = append(usable, s)
+		}
+	}
+	pool := validScores
+	if len(usable) > 0 {
+		pool = usable
+	}
+
+	var healthyWeekly []ProfileScore
+	for _, s := range pool {
+		if hasHealthyWeeklyQuota(s) {
+			healthyWeekly = append(healthyWeekly, s)
+		}
+	}
+	candidatesPool := pool
+	if len(healthyWeekly) > 0 {
+		candidatesPool = healthyWeekly
+	}
+
+	// 1. Group eligible profiles by Priority tier
 	priorityMap := make(map[int][]ProfileScore)
 	var priorityTiers []int
-	for _, s := range validScores {
+	for _, s := range candidatesPool {
 		if _, exists := priorityMap[s.Priority]; !exists {
 			priorityTiers = append(priorityTiers, s.Priority)
 		}
@@ -421,28 +478,34 @@ func selectWinningProfileScore(validScores []ProfileScore, currentDefault string
 	}
 
 	// 3. Fallback: If no profile has >= 50% quota, pick the profile with highest quota overall
-	sort.SliceStable(validScores, func(i, j int) bool {
-		if validScores[i].Score != validScores[j].Score {
-			return validScores[i].Score > validScores[j].Score
+	sort.SliceStable(candidatesPool, func(i, j int) bool {
+		if aUsable, bUsable := hasUsableQuota(candidatesPool[i]), hasUsableQuota(candidatesPool[j]); aUsable != bUsable {
+			return aUsable
 		}
-		iW := effectiveWeeklyScore(validScores[i])
-		jW := effectiveWeeklyScore(validScores[j])
+		if aHealthyWk, bHealthyWk := hasHealthyWeeklyQuota(candidatesPool[i]), hasHealthyWeeklyQuota(candidatesPool[j]); aHealthyWk != bHealthyWk {
+			return aHealthyWk
+		}
+		if candidatesPool[i].Score != candidatesPool[j].Score {
+			return candidatesPool[i].Score > candidatesPool[j].Score
+		}
+		iW := effectiveWeeklyScore(candidatesPool[i])
+		jW := effectiveWeeklyScore(candidatesPool[j])
 		if iW != jW {
 			return iW > jW
 		}
-		if validScores[i].Priority != validScores[j].Priority {
-			return validScores[i].Priority > validScores[j].Priority
+		if candidatesPool[i].Priority != candidatesPool[j].Priority {
+			return candidatesPool[i].Priority > candidatesPool[j].Priority
 		}
-		if validScores[i].ProfileName == currentDefault {
+		if candidatesPool[i].ProfileName == currentDefault {
 			return true
 		}
-		if validScores[j].ProfileName == currentDefault {
+		if candidatesPool[j].ProfileName == currentDefault {
 			return false
 		}
-		return validScores[i].ProfileName < validScores[j].ProfileName
+		return candidatesPool[i].ProfileName < candidatesPool[j].ProfileName
 	})
 
-	winner := validScores[0]
+	winner := candidatesPool[0]
 	return &winner
 }
 

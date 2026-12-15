@@ -429,6 +429,30 @@ func TestCompareProfileScores(t *testing.T) {
 			t.Errorf("expected prof2 NOT to beat prof1")
 		}
 	})
+
+	t.Run("weekly >= 20% beats weekly < 20% regardless of 5h", func(t *testing.T) {
+		pLowWk := ProfileScore{ProfileName: "low-wk", Score: 0.98, WeeklyScore: 0.15}
+		pHealthyWk := ProfileScore{ProfileName: "healthy-wk", Score: 0.70, WeeklyScore: 0.80}
+
+		if !compareProfileScores(pHealthyWk, pLowWk, "") {
+			t.Errorf("expected healthy-wk (5h 70%%, wk 80%%) to beat low-wk (5h 98%%, wk 15%%)")
+		}
+		if compareProfileScores(pLowWk, pHealthyWk, "") {
+			t.Errorf("expected low-wk NOT to beat healthy-wk")
+		}
+	})
+
+	t.Run("usable quota beats exhausted 0% weekly even when both < 20%", func(t *testing.T) {
+		pExhaustedWk := ProfileScore{ProfileName: "exhausted-wk", Score: 0.95, WeeklyScore: 0.0}
+		pUsableWk := ProfileScore{ProfileName: "usable-wk", Score: 0.75, WeeklyScore: 0.15}
+
+		if !compareProfileScores(pUsableWk, pExhaustedWk, "") {
+			t.Errorf("expected usable-wk (wk 15%%) to beat exhausted-wk (wk 0%%)")
+		}
+		if compareProfileScores(pExhaustedWk, pUsableWk, "") {
+			t.Errorf("expected exhausted-wk NOT to beat usable-wk")
+		}
+	})
 }
 
 func TestSelectBestProfileWeeklyPreference(t *testing.T) {
@@ -545,5 +569,143 @@ func TestSelectBestProfileFast(t *testing.T) {
 	}
 	if best.ProfileName != "fast-high" {
 		t.Errorf("expected 'fast-high', got %q", best.ProfileName)
+	}
+}
+
+func TestSelectWinningProfileScore_WeeklyThreshold(t *testing.T) {
+	t.Run("skips high-priority profile with weekly < 20% when healthy alternative exists", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "high-prio-low-wk", Priority: 10, Score: 1.0, WeeklyScore: 0.19, Active: true},
+			{ProfileName: "low-prio-healthy", Priority: 1, Score: 0.60, WeeklyScore: 0.50, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "low-prio-healthy" {
+			t.Fatalf("expected 'low-prio-healthy', got %+v", winner)
+		}
+	})
+
+	t.Run("skips weekly < 20% even when all profiles have 5h < 50%", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "low-wk", Priority: 10, Score: 0.45, WeeklyScore: 0.10, Active: true},
+			{ProfileName: "healthy-wk", Priority: 1, Score: 0.30, WeeklyScore: 0.80, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "healthy-wk" {
+			t.Fatalf("expected 'healthy-wk', got %+v", winner)
+		}
+	})
+
+	t.Run("does not pick <= 2% 5h profile just because its weekly is >= 20%", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "exhausted-5h", Priority: 10, Score: 0.0, WeeklyScore: 0.90, Active: true},
+			{ProfileName: "near-empty-5h", Priority: 10, Score: 0.02, WeeklyScore: 0.95, Active: true},
+			{ProfileName: "usable-low-wk", Priority: 1, Score: 0.80, WeeklyScore: 0.15, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "usable-low-wk" {
+			t.Fatalf("expected 'usable-low-wk', got %+v", winner)
+		}
+	})
+
+	t.Run("skips <= 2% weekly profile in < 20% fallback", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "near-empty-wk", Priority: 10, Score: 0.95, WeeklyScore: 0.02, Active: true},
+			{ProfileName: "usable-low-wk", Priority: 1, Score: 0.80, WeeklyScore: 0.15, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "usable-low-wk" {
+			t.Fatalf("expected 'usable-low-wk', got %+v", winner)
+		}
+	})
+
+	t.Run("falls back to weekly < 20% profiles when all usable profiles are < 20%", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "exhausted-wk", Priority: 10, Score: 0.95, WeeklyScore: 0.0, Active: true},
+			{ProfileName: "low-wk-1", Priority: 1, Score: 0.92, WeeklyScore: 0.10, Active: true},
+			{ProfileName: "low-wk-2", Priority: 1, Score: 0.95, WeeklyScore: 0.18, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "low-wk-2" {
+			t.Fatalf("expected 'low-wk-2' (usable, wk 18%%), got %+v", winner)
+		}
+	})
+
+	t.Run("boundary 20% weekly is treated as healthy", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "below-20", Priority: 10, Score: 0.95, WeeklyScore: 0.19, Active: true},
+			{ProfileName: "at-20", Priority: 1, Score: 0.70, WeeklyScore: 0.20, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "at-20" {
+			t.Fatalf("expected 'at-20', got %+v", winner)
+		}
+	})
+}
+
+func TestSelectBestProfileFast_WeeklyThresholdFallback(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	p1Dir, err := Create("high5h-lowwk")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	p2Dir, err := Create("mid5h-highwk")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	tokenData := []byte(`{"token":{"access_token":"mock-token","expiry":"2030-01-01T00:00:00Z"}}`)
+	for _, dir := range []string{p1Dir, p2Dir} {
+		tokPath := filepath.Join(dir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+		_ = os.MkdirAll(filepath.Dir(tokPath), 0700)
+		_ = os.WriteFile(tokPath, tokenData, 0600)
+	}
+
+	_ = SaveCachedQuota("high5h-lowwk", &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets: []QuotaBucket{
+				{Window: "5h", RemainingFraction: 0.98},
+				{Window: "weekly", RemainingFraction: 0.12},
+			},
+		}},
+	})
+	_ = SaveCachedQuota("mid5h-highwk", &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets: []QuotaBucket{
+				{Window: "5h", RemainingFraction: 0.75},
+				{Window: "weekly", RemainingFraction: 0.80},
+			},
+		}},
+	})
+
+	best, ok, fastErr := SelectBestProfileFast(15 * time.Minute)
+	if fastErr != nil || !ok || best == nil {
+		t.Fatalf("expected fast cache hit, got (%+v, %v, %v)", best, ok, fastErr)
+	}
+	if best.ProfileName != "mid5h-highwk" {
+		t.Errorf("expected 'mid5h-highwk' when 'high5h-lowwk' has weekly < 20%%, got %q", best.ProfileName)
+	}
+
+	// Now update mid5h-highwk to also have < 20% weekly -> should fall back to picking among them.
+	_ = SaveCachedQuota("mid5h-highwk", &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets: []QuotaBucket{
+				{Window: "5h", RemainingFraction: 0.75},
+				{Window: "weekly", RemainingFraction: 0.18},
+			},
+		}},
+	})
+
+	bestFallback, ok, fastErr := SelectBestProfileFast(15 * time.Minute)
+	if fastErr != nil || !ok || bestFallback == nil {
+		t.Fatalf("expected fast cache fallback hit when all < 20%% weekly, got (%+v, %v, %v)", bestFallback, ok, fastErr)
+	}
+	if bestFallback.ProfileName != "high5h-lowwk" {
+		t.Errorf("expected 'high5h-lowwk' in fallback when all weekly < 20%%, got %q", bestFallback.ProfileName)
 	}
 }

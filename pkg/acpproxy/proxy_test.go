@@ -3309,6 +3309,38 @@ func TestProxy_QuotaFallbackMigratesAndRetriesOnQuotaError(t *testing.T) {
 		if got := p2.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "profC" {
 			t.Errorf("expected profC (5h=92%% >=90%% and wk=96%%), got %q", got)
 		}
+
+		// Skip candidate with weekly < 20% when a healthy >= 20% weekly candidate exists.
+		cat3 := &fakeCatalog{
+			profiles: []string{"work", "lowWk", "healthyWk"},
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"lowWk":     {Fraction5H: 0.95, FractionWeekly: 0.15},
+					"healthyWk": {Fraction5H: 0.80, FractionWeekly: 0.80},
+				},
+			},
+		}
+		p3 := New(Config{Catalog: cat3})
+		if got := p3.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "healthyWk" {
+			t.Errorf("expected healthyWk (wk=80%%) over lowWk (wk=15%%), got %q", got)
+		}
+
+		// Fall back to < 20% weekly candidates when all viable candidates are < 20%,
+		// while still rejecting exhausted 0% weekly candidates.
+		cat4 := &fakeCatalog{
+			profiles: []string{"work", "exhaustedWk", "lowWkA", "lowWkB"},
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"exhaustedWk": {Fraction5H: 0.99, FractionWeekly: 0.00},
+					"lowWkA":      {Fraction5H: 0.95, FractionWeekly: 0.10},
+					"lowWkB":      {Fraction5H: 0.92, FractionWeekly: 0.18},
+				},
+			},
+		}
+		p4 := New(Config{Catalog: cat4})
+		if got := p4.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "lowWkB" {
+			t.Errorf("expected lowWkB (wk=18%%) in <20%% fallback while skipping exhaustedWk, got %q", got)
+		}
 	})
 
 	t.Run("PartialFailureClearsStaleBackendSessionIDAndOmitsRetryNotice", func(t *testing.T) {
