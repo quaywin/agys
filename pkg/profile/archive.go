@@ -6,9 +6,33 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 )
+
+var allowedGlobalImportFiles = map[string]bool{
+	"mcp_shared.json": true,
+	"priorities.json": true,
+	"disabled.json":   true,
+	"current":         true,
+}
+
+// AgysImportOptions configures archive restoration behavior.
+type AgysImportOptions struct {
+	Overwrite bool
+	NoHistory bool
+	Mirror    bool
+}
+
+// AgysImportResult summarizes profiles and global configuration files restored by ImportAgysState.
+type AgysImportResult struct {
+	Profiles          []string
+	GlobalFiles       []string
+	PrunedProfiles    []string
+	PrunedGlobalFiles []string
+}
 
 var ignoredDirNames = map[string]bool{
 	".cache":             true,
@@ -34,49 +58,87 @@ var ignoredDirNames = map[string]bool{
 	"crashes":            true,
 }
 
-// ShouldSkipArchiveEntry determines whether a file or directory inside a profile should be excluded from export/cloning.
-func ShouldSkipArchiveEntry(relPathInsideProfile string, info os.FileInfo) (skip bool, isDir bool) {
+func isHistoryPath(relSlash string) bool {
+	return relSlash == ".gemini/antigravity-cli/conversations" ||
+		strings.HasPrefix(relSlash, ".gemini/antigravity-cli/conversations/") ||
+		relSlash == ".gemini/antigravity-cli/brain" ||
+		strings.HasPrefix(relSlash, ".gemini/antigravity-cli/brain/") ||
+		relSlash == ".gemini/antigravity/conversations" ||
+		strings.HasPrefix(relSlash, ".gemini/antigravity/conversations/") ||
+		relSlash == ".gemini/antigravity/brain" ||
+		strings.HasPrefix(relSlash, ".gemini/antigravity/brain/")
+}
+
+func shouldSkipArchivePath(relPathInsideProfile string, isSymlink, isDir, isSpecial, noHistory bool) (bool, bool) {
 	if relPathInsideProfile == "." || relPathInsideProfile == "" {
 		return false, false
 	}
 
-	if info == nil {
+	if isSpecial {
+		return true, isDir
+	}
+
+	relSlash := strings.TrimPrefix(filepath.ToSlash(relPathInsideProfile), "./")
+	if relSlash == "" || relSlash == "." {
 		return false, false
 	}
 
-	// Skip special non-regular files (sockets, fifos, devices)
-	if info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0 {
-		return true, info.IsDir()
+	base := path.Base(relSlash)
+	if base == ".agys.lock" || base == ".keychain.lock" || base == ".DS_Store" ||
+		strings.HasPrefix(base, "._") || strings.HasPrefix(base, ".agys-tmp-") ||
+		(strings.HasPrefix(base, ".quota_watcher") && strings.HasSuffix(base, ".lock")) {
+		return true, isDir
 	}
 
-	base := info.Name()
-	if base == ".agys.lock" || base == ".keychain.lock" || base == ".DS_Store" {
-		return true, info.IsDir()
-	}
-	// Skip host symlinked .gitconfig and .agents/skills to avoid baking host-specific paths into export archive
-	relSlash := filepath.ToSlash(relPathInsideProfile)
-	if (base == ".gitconfig" || relSlash == ".agents/skills") && (info.Mode()&os.ModeSymlink != 0) {
+	// Skip host symlinked .gitconfig and .agents/skills to avoid baking host-specific paths into archive
+	if (base == ".gitconfig" || relSlash == ".agents/skills") && isSymlink {
 		return true, false
 	}
 
-	parts := strings.Split(filepath.ToSlash(relPathInsideProfile), "/")
+	parts := strings.Split(relSlash, "/")
 	for i, part := range parts {
 		if ignoredDirNames[part] {
-			return true, info.IsDir()
+			return true, isDir
 		}
 		// Profile root specific skips
 		if i == 0 && (part == "go" || part == ".npm" || part == ".cache" || part == ".rustup" || part == ".cargo" || part == ".docker") {
-			return true, info.IsDir()
+			return true, isDir
 		}
 	}
 
 	// ide-data temporary logs or blob storage
-	if strings.HasPrefix(relPathInsideProfile, "ide-data/logs") ||
-		strings.HasPrefix(relPathInsideProfile, "ide-data/blob_storage") {
-		return true, info.IsDir()
+	if strings.HasPrefix(relSlash, "ide-data/logs") ||
+		strings.HasPrefix(relSlash, "ide-data/blob_storage") {
+		return true, isDir
+	}
+
+	if noHistory && isHistoryPath(relSlash) {
+		return true, isDir
 	}
 
 	return false, false
+}
+
+// ShouldSkipArchiveEntry determines whether a file or directory inside a profile should be excluded from export/cloning.
+func ShouldSkipArchiveEntry(relPathInsideProfile string, info os.FileInfo) (skip bool, isDir bool) {
+	if info == nil {
+		return false, false
+	}
+	isSpecial := info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0
+	isSymlink := info.Mode()&os.ModeSymlink != 0
+	return shouldSkipArchivePath(relPathInsideProfile, isSymlink, info.IsDir(), isSpecial, false)
+}
+
+// ShouldSkipArchiveHeader determines whether a tar archive entry inside a profile should be skipped on import.
+func ShouldSkipArchiveHeader(relPathInsideProfile string, header *tar.Header, noHistory bool) bool {
+	if header == nil {
+		return true
+	}
+	isDir := header.Typeflag == tar.TypeDir
+	isSymlink := header.Typeflag == tar.TypeSymlink
+	isSpecial := header.Typeflag != tar.TypeDir && header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeSymlink
+	skip, _ := shouldSkipArchivePath(relPathInsideProfile, isSymlink, isDir, isSpecial, noHistory)
+	return skip
 }
 
 // ExportProfile packages a profile directory into a gzipped tar archive.
@@ -164,29 +226,117 @@ func ExportProfile(profileName string, writer io.Writer) error {
 	return gw.Close()
 }
 
-// ImportProfile extracts a gzipped tar archive into the profiles base directory under the target profile name.
-func ImportProfile(reader io.Reader, targetProfileName string, overwrite bool) error {
-	if err := ValidateName(targetProfileName); err != nil {
-		return fmt.Errorf("invalid target profile name: %w", err)
-	}
+func extractTarEntry(tr *tar.Reader, header *tar.Header, targetPath string) error {
+	switch header.Typeflag {
+	case tar.TypeDir:
+		dirMode := header.FileInfo().Mode().Perm() | 0700
+		if err := os.MkdirAll(targetPath, dirMode); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
+		}
+	case tar.TypeReg:
+		parentDir := filepath.Dir(targetPath)
+		if err := os.MkdirAll(parentDir, 0700); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
+		}
 
-	exists, profileDir, err := Exists(targetProfileName)
+		if info, lerr := os.Lstat(targetPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(targetPath)
+		}
+
+		file, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
+		if err != nil && os.IsPermission(err) {
+			_ = os.Remove(targetPath)
+			file, err = os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
+		}
+		if err != nil {
+			return fmt.Errorf("failed to create file %s: %w", targetPath, err)
+		}
+
+		if _, err := io.Copy(file, tr); err != nil {
+			file.Close()
+			return fmt.Errorf("failed to write file %s: %w", targetPath, err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("failed to close file %s: %w", targetPath, err)
+		}
+	case tar.TypeSymlink:
+		parentDir := filepath.Dir(targetPath)
+		if err := os.MkdirAll(parentDir, 0700); err != nil {
+			return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
+		}
+		_ = os.Remove(targetPath)
+		if err := os.Symlink(header.Linkname, targetPath); err != nil {
+			return fmt.Errorf("failed to create symlink %s: %w", targetPath, err)
+		}
+	}
+	return nil
+}
+
+func checkTargetWithinDir(rootDir, targetPath, rawHeaderName string) error {
+	cleanRoot := filepath.Clean(rootDir)
+	cleanTarget := filepath.Clean(targetPath)
+	if !strings.HasPrefix(cleanTarget, cleanRoot+string(filepath.Separator)) && cleanTarget != cleanRoot {
+		return fmt.Errorf("tar entry attempts directory traversal: %s", rawHeaderName)
+	}
+	return nil
+}
+
+func isActiveProfileDir(profileDir string) bool {
+	cleanProf := filepath.Clean(profileDir)
+	if home := os.Getenv("HOME"); home != "" {
+		cleanHome := filepath.Clean(home)
+		if cleanHome == cleanProf || strings.HasPrefix(cleanHome, cleanProf+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func prepareProfileImportDir(baseDir, profileName string, overwrite, preserveExisting bool, cleared map[string]bool) error {
+	if cleared[profileName] {
+		return nil
+	}
+	profileDir := filepath.Join(baseDir, profileName)
+	exists, _, err := Exists(profileName)
 	if err != nil {
 		return err
 	}
 	if exists {
 		if !overwrite {
-			return fmt.Errorf("profile %q already exists", targetProfileName)
+			return fmt.Errorf("profile %q already exists; use --force to overwrite", profileName)
 		}
-		if err := os.RemoveAll(profileDir); err != nil {
-			return fmt.Errorf("failed to remove existing profile directory: %w", err)
+		if !preserveExisting && !isActiveProfileDir(profileDir) {
+			if err := os.RemoveAll(profileDir); err != nil {
+				return fmt.Errorf("failed to remove existing profile directory %s: %w", profileDir, err)
+			}
 		}
 	}
+	if err := os.MkdirAll(profileDir, 0700); err != nil {
+		return fmt.Errorf("failed to create profile directory %s: %w", profileDir, err)
+	}
+	cleared[profileName] = true
+	return nil
+}
 
-	targetDir, err := GetProfileDir(targetProfileName)
+// ImportProfile extracts a gzipped tar archive into the profiles base directory under the target profile name.
+func ImportProfile(reader io.Reader, targetProfileName string, overwrite bool) error {
+	return ImportProfileWithOptions(reader, targetProfileName, AgysImportOptions{Overwrite: overwrite})
+}
+
+// ImportProfileWithOptions extracts a gzipped tar archive into the profiles base directory with additional options.
+func ImportProfileWithOptions(reader io.Reader, targetProfileName string, opts AgysImportOptions) error {
+	if err := ValidateName(targetProfileName); err != nil {
+		return fmt.Errorf("invalid target profile name: %w", err)
+	}
+
+	baseDir, err := GetBaseDir()
 	if err != nil {
 		return err
 	}
+	if err := prepareProfileImportDir(baseDir, targetProfileName, opts.Overwrite, opts.NoHistory, make(map[string]bool)); err != nil {
+		return err
+	}
+	targetDir := filepath.Join(baseDir, targetProfileName)
 
 	gr, err := gzip.NewReader(reader)
 	if err != nil {
@@ -195,11 +345,6 @@ func ImportProfile(reader io.Reader, targetProfileName string, overwrite bool) e
 	defer gr.Close()
 
 	tr := tar.NewReader(gr)
-
-	if err := os.MkdirAll(targetDir, 0700); err != nil {
-		return fmt.Errorf("failed to create target profile directory: %w", err)
-	}
-
 	var rootPrefix string
 
 	for {
@@ -211,21 +356,21 @@ func ImportProfile(reader io.Reader, targetProfileName string, overwrite bool) e
 			return fmt.Errorf("error reading tar archive: %w", err)
 		}
 
-		parts := strings.Split(filepath.ToSlash(filepath.Clean(header.Name)), "/")
+		parts, err := splitAndValidateArchivePath(header.Name)
+		if err != nil {
+			return err
+		}
 		if len(parts) == 0 {
 			continue
 		}
 
-		if rootPrefix == "" {
-			if validProfileNameRegex.MatchString(parts[0]) {
-				rootPrefix = parts[0]
-			}
+		if rootPrefix == "" && validProfileNameRegex.MatchString(parts[0]) {
+			rootPrefix = parts[0]
 		}
 
 		var relPath string
 		if rootPrefix != "" && parts[0] == rootPrefix {
 			if len(parts) == 1 {
-				// Skip the root folder entry itself
 				continue
 			}
 			relPath = filepath.Join(parts[1:]...)
@@ -234,44 +379,16 @@ func ImportProfile(reader io.Reader, targetProfileName string, overwrite bool) e
 		}
 
 		targetPath := filepath.Join(targetDir, relPath)
-
-		// Secure extraction check: prevent directory traversal
-		cleanTargetDir := filepath.Clean(targetDir)
-		cleanTargetPath := filepath.Clean(targetPath)
-		if !strings.HasPrefix(cleanTargetPath, cleanTargetDir+string(filepath.Separator)) && cleanTargetPath != cleanTargetDir {
-			return fmt.Errorf("tar entry attempts directory traversal: %s", header.Name)
+		if err := checkTargetWithinDir(targetDir, targetPath, header.Name); err != nil {
+			return err
 		}
 
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, header.FileInfo().Mode().Perm()); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
-			}
-		case tar.TypeReg:
-			parentDir := filepath.Dir(targetPath)
-			if err := os.MkdirAll(parentDir, 0700); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
-			}
+		if ShouldSkipArchiveHeader(filepath.ToSlash(relPath), header, opts.NoHistory) {
+			continue
+		}
 
-			file, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
-			if err != nil {
-				return fmt.Errorf("failed to create file %s: %w", targetPath, err)
-			}
-
-			if _, err := io.Copy(file, tr); err != nil {
-				file.Close()
-				return fmt.Errorf("failed to write file %s: %w", targetPath, err)
-			}
-			file.Close()
-		case tar.TypeSymlink:
-			parentDir := filepath.Dir(targetPath)
-			if err := os.MkdirAll(parentDir, 0700); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
-			}
-			_ = os.Remove(targetPath)
-			if err := os.Symlink(header.Linkname, targetPath); err != nil {
-				return fmt.Errorf("failed to create symlink %s: %w", targetPath, err)
-			}
+		if err := extractTarEntry(tr, header, targetPath); err != nil {
+			return err
 		}
 	}
 
@@ -370,6 +487,27 @@ func ExportAll(writer io.Writer) error {
 	return gw.Close()
 }
 
+func splitAndValidateArchivePath(rawName string) ([]string, error) {
+	slashName := filepath.ToSlash(rawName)
+	if strings.HasPrefix(slashName, "/") {
+		return nil, fmt.Errorf("tar entry attempts directory traversal: %s", rawName)
+	}
+	for _, seg := range strings.Split(slashName, "/") {
+		if seg == ".." {
+			return nil, fmt.Errorf("tar entry attempts directory traversal: %s", rawName)
+		}
+	}
+	cleaned := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rawName)), "./")
+	if cleaned == "" || cleaned == "." {
+		return nil, nil
+	}
+	parts := strings.Split(cleaned, "/")
+	if len(parts) == 0 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		return nil, nil
+	}
+	return parts, nil
+}
+
 // ImportAll restores all profiles from a gzipped tar archive.
 func ImportAll(reader io.Reader, overwrite bool) error {
 	baseDir, err := GetBaseDir()
@@ -396,8 +534,11 @@ func ImportAll(reader io.Reader, overwrite bool) error {
 			return fmt.Errorf("error reading tar archive: %w", err)
 		}
 
-		parts := strings.Split(filepath.ToSlash(filepath.Clean(header.Name)), "/")
-		if len(parts) == 0 || parts[0] == "" || parts[0] == "." || parts[0] == ".." {
+		parts, err := splitAndValidateArchivePath(header.Name)
+		if err != nil {
+			return err
+		}
+		if len(parts) == 0 {
 			continue
 		}
 
@@ -406,64 +547,179 @@ func ImportAll(reader io.Reader, overwrite bool) error {
 			return fmt.Errorf("archive contains invalid profile name: %s", pName)
 		}
 
-		if !clearedProfiles[pName] {
-			profileDir := filepath.Join(baseDir, pName)
-			exists, _, err := Exists(pName)
-			if err != nil {
-				return err
-			}
-			if exists {
-				if !overwrite {
-					return fmt.Errorf("profile %q already exists; use --force to overwrite", pName)
-				}
-				if err := os.RemoveAll(profileDir); err != nil {
-					return fmt.Errorf("failed to remove existing profile directory %s: %w", profileDir, err)
-				}
-			}
-			clearedProfiles[pName] = true
+		if err := prepareProfileImportDir(baseDir, pName, overwrite, false, clearedProfiles); err != nil {
+			return err
+		}
+
+		relInsideProfile := strings.Join(parts[1:], "/")
+		if ShouldSkipArchiveHeader(relInsideProfile, header, false) {
+			continue
 		}
 
 		targetPath := filepath.Join(baseDir, filepath.Join(parts...))
-
-		// Secure extraction check: prevent directory traversal
-		cleanBaseDir := filepath.Clean(baseDir)
-		cleanTargetPath := filepath.Clean(targetPath)
-		if !strings.HasPrefix(cleanTargetPath, cleanBaseDir+string(filepath.Separator)) {
-			return fmt.Errorf("tar entry attempts directory traversal: %s", header.Name)
+		if err := checkTargetWithinDir(baseDir, targetPath, header.Name); err != nil {
+			return err
 		}
 
-		switch header.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, header.FileInfo().Mode().Perm()); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", targetPath, err)
-			}
-		case tar.TypeReg:
-			parentDir := filepath.Dir(targetPath)
-			if err := os.MkdirAll(parentDir, 0700); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
-			}
-
-			file, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, header.FileInfo().Mode().Perm())
-			if err != nil {
-				return fmt.Errorf("failed to create file %s: %w", targetPath, err)
-			}
-
-			if _, err := io.Copy(file, tr); err != nil {
-				file.Close()
-				return fmt.Errorf("failed to write file %s: %w", targetPath, err)
-			}
-			file.Close()
-		case tar.TypeSymlink:
-			parentDir := filepath.Dir(targetPath)
-			if err := os.MkdirAll(parentDir, 0700); err != nil {
-				return fmt.Errorf("failed to create directory %s: %w", parentDir, err)
-			}
-			_ = os.Remove(targetPath)
-			if err := os.Symlink(header.Linkname, targetPath); err != nil {
-				return fmt.Errorf("failed to create symlink %s: %w", targetPath, err)
-			}
+		if err := extractTarEntry(tr, header, targetPath); err != nil {
+			return err
 		}
 	}
 
+	return nil
+}
+
+// ImportAgysState restores profiles and allowlisted global configuration files
+// (mcp_shared.json, priorities.json, disabled.json, current) from a gzipped tar stream rooted at ~/.agys.
+func ImportAgysState(reader io.Reader, opts AgysImportOptions) (*AgysImportResult, error) {
+	if opts.Mirror && !opts.Overwrite {
+		return nil, fmt.Errorf("mirror mode requires overwrite (--force)")
+	}
+
+	agysDir, err := GetAgysDir()
+	if err != nil {
+		return nil, err
+	}
+	baseDir, err := GetBaseDir()
+	if err != nil {
+		return nil, err
+	}
+
+	if err := os.MkdirAll(agysDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create agys directory: %w", err)
+	}
+	if err := os.MkdirAll(baseDir, 0700); err != nil {
+		return nil, fmt.Errorf("failed to create profiles directory: %w", err)
+	}
+
+	gr, err := gzip.NewReader(reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create gzip reader: %w", err)
+	}
+	defer gr.Close()
+
+	tr := tar.NewReader(gr)
+	clearedProfiles := make(map[string]bool)
+	importedGlobalSet := make(map[string]bool)
+	result := &AgysImportResult{}
+
+	for {
+		header, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("error reading tar archive: %w", err)
+		}
+
+		parts, err := splitAndValidateArchivePath(header.Name)
+		if err != nil {
+			return nil, err
+		}
+		if len(parts) == 0 {
+			continue
+		}
+
+		if parts[0] == "profiles" {
+			if len(parts) == 1 {
+				continue
+			}
+			pName := parts[1]
+			if !validProfileNameRegex.MatchString(pName) {
+				return nil, fmt.Errorf("archive contains invalid profile name: %s", pName)
+			}
+
+			if !clearedProfiles[pName] {
+				if err := prepareProfileImportDir(baseDir, pName, opts.Overwrite, opts.NoHistory, clearedProfiles); err != nil {
+					return nil, err
+				}
+				result.Profiles = append(result.Profiles, pName)
+			}
+
+			if len(parts) == 2 {
+				continue
+			}
+
+			relInsideProfile := strings.Join(parts[2:], "/")
+			if ShouldSkipArchiveHeader(relInsideProfile, header, opts.NoHistory) {
+				continue
+			}
+
+			profileDir := filepath.Join(baseDir, pName)
+			targetPath := filepath.Join(profileDir, filepath.Join(parts[2:]...))
+			if err := checkTargetWithinDir(profileDir, targetPath, header.Name); err != nil {
+				return nil, err
+			}
+			if err := extractTarEntry(tr, header, targetPath); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		if len(parts) == 1 && allowedGlobalImportFiles[parts[0]] && header.Typeflag == tar.TypeReg {
+			targetPath := filepath.Join(agysDir, parts[0])
+			if !opts.Overwrite {
+				if _, statErr := os.Stat(targetPath); statErr == nil {
+					continue
+				}
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, 10<<20))
+			if err != nil {
+				return nil, fmt.Errorf("failed to read global config %s: %w", parts[0], err)
+			}
+			if err := WriteFileAtomic(targetPath, data, 0600); err != nil {
+				return nil, fmt.Errorf("failed to write global config %s: %w", parts[0], err)
+			}
+			importedGlobalSet[parts[0]] = true
+			result.GlobalFiles = append(result.GlobalFiles, parts[0])
+		}
+	}
+
+	if opts.Mirror {
+		if err := pruneMirrorTargets(agysDir, baseDir, clearedProfiles, importedGlobalSet, result); err != nil {
+			return nil, err
+		}
+	}
+
+	return result, nil
+}
+
+func pruneMirrorTargets(agysDir, baseDir string, importedProfiles, importedGlobals map[string]bool, result *AgysImportResult) error {
+	if len(importedProfiles) == 0 {
+		return fmt.Errorf("refusing to mirror: archive contained no profiles")
+	}
+
+	localProfiles, err := List()
+	if err != nil {
+		return fmt.Errorf("failed to list local profiles for mirror pruning: %w", err)
+	}
+	for _, p := range localProfiles {
+		if importedProfiles[p] {
+			continue
+		}
+		profileDir := filepath.Join(baseDir, p)
+		if isActiveProfileDir(profileDir) {
+			continue
+		}
+		if err := os.RemoveAll(profileDir); err != nil {
+			return fmt.Errorf("failed to prune profile %q: %w", p, err)
+		}
+		result.PrunedProfiles = append(result.PrunedProfiles, p)
+	}
+	sort.Strings(result.PrunedProfiles)
+
+	for name := range allowedGlobalImportFiles {
+		if importedGlobals[name] {
+			continue
+		}
+		targetPath := filepath.Join(agysDir, name)
+		if _, statErr := os.Stat(targetPath); statErr == nil {
+			if err := os.Remove(targetPath); err != nil {
+				return fmt.Errorf("failed to prune global config %q: %w", name, err)
+			}
+			result.PrunedGlobalFiles = append(result.PrunedGlobalFiles, name)
+		}
+	}
+	sort.Strings(result.PrunedGlobalFiles)
 	return nil
 }

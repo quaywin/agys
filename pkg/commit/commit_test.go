@@ -436,7 +436,14 @@ func TestRunAgyCommitCheck_EffortFallbackAndModelFallback(t *testing.T) {
 	}
 
 	origExec := execAgyPromptFunc
-	t.Cleanup(func() { execAgyPromptFunc = origExec })
+	origDiscover := discoverCommitModelsFunc
+	discoverCommitModelsFunc = func() (*profile.DiscoveredModels, error) {
+		return nil, fmt.Errorf("discovery disabled in unit test")
+	}
+	t.Cleanup(func() {
+		execAgyPromptFunc = origExec
+		discoverCommitModelsFunc = origDiscover
+	})
 
 	t.Run("retries without --effort when agy rejects auto-injected effort", func(t *testing.T) {
 		var calls [][]string
@@ -586,6 +593,62 @@ func TestRunAgyCommitCheck_EffortFallbackAndModelFallback(t *testing.T) {
 			t.Errorf("expected single call when --effort is explicitly provided, got %d", calls)
 		}
 	})
+
+	t.Run("refreshes stale valid-TTL cache on unrecognized model error and falls back to newly discovered model", func(t *testing.T) {
+		if err := profile.SaveCachedDiscoveredModels(&profile.DiscoveredModels{
+			SchemaVersion: profile.ModelCacheSchemaVersion,
+			FetchedAt:     time.Now(),
+			LatestFlash:   "gemini-3.8-flash",
+			AllModels:     []string{"gpt-oss-120b", "gemini-3.8-flash"},
+			ModelEfforts: map[string][]string{
+				"gpt-oss-120b":     {"medium"},
+				"gemini-3.8-flash": {"low", "medium", "high"},
+			},
+		}); err != nil {
+			t.Fatalf("failed to seed stale valid-TTL cache: %v", err)
+		}
+
+		discoverCommitModelsFunc = func() (*profile.DiscoveredModels, error) {
+			fresh := &profile.DiscoveredModels{
+				SchemaVersion:  profile.ModelCacheSchemaVersion,
+				FetchedAt:      time.Now(),
+				LatestFlash:    "gemini-4-hydrogen",
+				LatestHydrogen: "gemini-4-hydrogen",
+				AllModels:      []string{"gemini-4-hydrogen"},
+				ModelEfforts: map[string][]string{
+					"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"},
+				},
+			}
+			_ = profile.SaveCachedDiscoveredModels(fresh)
+			return fresh, nil
+		}
+
+		var seenModels []string
+		execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+			modelVal := ""
+			for i := 0; i < len(extraArgs)-1; i++ {
+				if extraArgs[i] == "--model" {
+					modelVal = extraArgs[i+1]
+				}
+			}
+			seenModels = append(seenModels, modelVal)
+			if modelVal == DefaultCommitModel || modelVal == "gemini-3.8-flash" {
+				return "", fmt.Errorf(`agy execution failed: exit status 1 (error: invalid model selection (--model %q --effort ""): model %s is not recognized as a known model or custom model in settings)`, modelVal, modelVal)
+			}
+			return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nfix: refresh models on invalid selection\n", nil
+		}
+
+		res, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "", "", "")
+		if err != nil {
+			t.Fatalf("expected refreshed fallback to succeed, got error: %v", err)
+		}
+		if res.CommitMessage != "fix: refresh models on invalid selection" {
+			t.Errorf("unexpected commit message: %q", res.CommitMessage)
+		}
+		if len(seenModels) != 2 || seenModels[0] != DefaultCommitModel || seenModels[1] != "gemini-4-hydrogen" {
+			t.Errorf("expected calls [%s, gemini-4-hydrogen] without trying removed gemini-3.8-flash, got %v", DefaultCommitModel, seenModels)
+		}
+	})
 }
 
 func TestExtractAgyLogFailureHint(t *testing.T) {
@@ -608,5 +671,68 @@ W1207 14:03:16.302830 1 poll.go:182] Print mode: print timeout after 45s
 
 	if stale := extractAgyLogFailureHint(profDir, time.Now().Add(1*time.Minute)); stale != "" {
 		t.Errorf("expected empty hint for stale cli.log, got %q", stale)
+	}
+}
+
+func TestResolveDefaultCommitModel_RefreshesExpiredCache(t *testing.T) {
+	t.Setenv("AGYS_DIR", t.TempDir())
+	t.Cleanup(profile.ResetDiscoveredModelsCacheForTest)
+
+	// Seed an expired legacy cache still listing removed gpt-oss-120b and gemini-3.8-flash.
+	if err := profile.SaveCachedDiscoveredModels(&profile.DiscoveredModels{
+		FetchedAt:   time.Now().Add(-72 * time.Hour),
+		LatestFlash: "gemini-3.8-flash",
+		AllModels:   []string{"gemini-3.8-flash", "gpt-oss-120b"},
+	}); err != nil {
+		t.Fatalf("failed to seed expired cache: %v", err)
+	}
+
+	binDir := t.TempDir()
+	countFile := filepath.Join(binDir, "agy_models_calls")
+	agyScript := filepath.Join(binDir, "agy")
+	scriptBody := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "models" ]; then
+  printf "x\n" >> %q
+  printf "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\ngemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n"
+  exit 0
+fi
+exit 1
+`, countFile)
+	if err := os.WriteFile(agyScript, []byte(scriptBody), 0755); err != nil {
+		t.Fatalf("failed to write fake agy script: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	got := ResolveDefaultCommitModel()
+	if got != "gemini-4-hydrogen" {
+		t.Fatalf("expected ResolveDefaultCommitModel() to refresh expired cache and return 'gemini-4-hydrogen', got %q", got)
+	}
+
+	// Verify RunAgyCommitCheck reuses primaryArgs for idx == 0 without redundant discovery when cache was refreshed or failing.
+	origExec := execAgyPromptFunc
+	t.Cleanup(func() { execAgyPromptFunc = origExec })
+	var seenModels []string
+	execAgyPromptFunc = func(ctx context.Context, profileDir string, prompt string, extraArgs ...string) (string, error) {
+		for i := 0; i < len(extraArgs)-1; i++ {
+			if extraArgs[i] == "--model" {
+				seenModels = append(seenModels, extraArgs[i+1])
+			}
+		}
+		return "CHECK_SUMMARY:\n- Clean\n\nCOMMIT_MESSAGE:\nfix: refreshed default model\n", nil
+	}
+
+	if _, err := RunAgyCommitCheck(context.Background(), t.TempDir(), []string{"a.go"}, "diff", "1 file", "", false, "", "", ""); err != nil {
+		t.Fatalf("RunAgyCommitCheck failed: %v", err)
+	}
+	if len(seenModels) != 1 || seenModels[0] != "gemini-4-hydrogen" {
+		t.Errorf("expected single call [gemini-4-hydrogen], got %v", seenModels)
+	}
+
+	data, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatalf("expected fake agy models to be called, read error: %v", err)
+	}
+	if lines := strings.Count(string(data), "\n"); lines != 1 {
+		t.Errorf("expected exactly 1 `agy models` call across ResolveDefaultCommitModel + RunAgyCommitCheck, got %d", lines)
 	}
 }

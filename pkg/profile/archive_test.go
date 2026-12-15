@@ -312,4 +312,222 @@ func TestExportProfile_GitConfigExclusion(t *testing.T) {
 	}
 }
 
+func buildTestTarGz(t *testing.T, entries []struct {
+	name     string
+	typeflag byte
+	body     string
+	linkname string
+	mode     int64
+}) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for _, e := range entries {
+		mode := e.mode
+		if mode == 0 {
+			if e.typeflag == tar.TypeDir {
+				mode = 0700
+			} else {
+				mode = 0600
+			}
+		}
+		hdr := &tar.Header{
+			Name:     e.name,
+			Typeflag: e.typeflag,
+			Mode:     mode,
+			Size:     int64(len(e.body)),
+			Linkname: e.linkname,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("WriteHeader(%s) failed: %v", e.name, err)
+		}
+		if e.typeflag == tar.TypeReg && len(e.body) > 0 {
+			if _, err := tw.Write([]byte(e.body)); err != nil {
+				t.Fatalf("Write(%s) failed: %v", e.name, err)
+			}
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar Close failed: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip Close failed: %v", err)
+	}
+	return &buf
+}
+
+func TestImportAgysState(t *testing.T) {
+	tempHome := t.TempDir()
+	agysDir := filepath.Join(tempHome, ".agys")
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", agysDir)
+
+	entries := []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}{
+		{name: "profiles/", typeflag: tar.TypeDir},
+		{name: "profiles/work/", typeflag: tar.TypeDir},
+		{name: "profiles/work/.gemini/antigravity-cli/settings.json", typeflag: tar.TypeReg, body: `{"model":"gemini-4"}`},
+		{name: "profiles/work/.gemini/antigravity-cli/conversations/c1.pb", typeflag: tar.TypeReg, body: "hist"},
+		{name: "profiles/work/.gemini/antigravity-cli/brain/b1/note.md", typeflag: tar.TypeReg, body: "brain"},
+		{name: "profiles/work/custom-tools/brain/guide.md", typeflag: tar.TypeReg, body: "tool-brain"},
+		{name: "profiles/work/Cargo.lock", typeflag: tar.TypeReg, body: "cargo-lock"},
+		{name: "profiles/work/.cache/junk.bin", typeflag: tar.TypeReg, body: "cache"},
+		{name: "profiles/work/.agys.lock", typeflag: tar.TypeReg, body: ""},
+		{name: "profiles/work/._settings.json", typeflag: tar.TypeReg, body: "appledouble"},
+		{name: "profiles/work/.gitconfig", typeflag: tar.TypeSymlink, linkname: "/Users/remote/.gitconfig"},
+		{name: "profiles/work/.agents/skills", typeflag: tar.TypeSymlink, linkname: "/Users/remote/.agents/skills"},
+		{name: "mcp_shared.json", typeflag: tar.TypeReg, body: `{"mcpServers":{"ctx7":{}}}`},
+		{name: "priorities.json", typeflag: tar.TypeReg, body: `{"work":10}`},
+		{name: "disabled.json", typeflag: tar.TypeReg, body: `{"old":true}`},
+		{name: "current", typeflag: tar.TypeReg, body: "work\n"},
+		{name: "evil_unlisted.txt", typeflag: tar.TypeReg, body: "ignore-me"},
+	}
+
+	// Test with NoHistory: true
+	res, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: false, NoHistory: true})
+	if err != nil {
+		t.Fatalf("ImportAgysState failed: %v", err)
+	}
+	if len(res.Profiles) != 1 || res.Profiles[0] != "work" {
+		t.Fatalf("expected [work] profile imported, got %v", res.Profiles)
+	}
+	if len(res.GlobalFiles) != 4 {
+		t.Fatalf("expected 4 global files imported, got %v", res.GlobalFiles)
+	}
+
+	workDir := filepath.Join(agysDir, "profiles", "work")
+	if data, err := os.ReadFile(filepath.Join(workDir, ".gemini", "antigravity-cli", "settings.json")); err != nil || string(data) != `{"model":"gemini-4"}` {
+		t.Fatalf("settings.json mismatch: %v %q", err, string(data))
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "custom-tools", "brain", "guide.md")); err != nil {
+		t.Errorf("expected non-history brain file under custom-tools to be preserved: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "Cargo.lock")); err != nil {
+		t.Errorf("expected non-agys Cargo.lock file to be preserved: %v", err)
+	}
+	for _, shouldNotExist := range []string{
+		filepath.Join(workDir, ".gemini", "antigravity-cli", "conversations", "c1.pb"),
+		filepath.Join(workDir, ".gemini", "antigravity-cli", "brain", "b1", "note.md"),
+		filepath.Join(workDir, ".cache", "junk.bin"),
+		filepath.Join(workDir, ".agys.lock"),
+		filepath.Join(workDir, "._settings.json"),
+		filepath.Join(workDir, ".gitconfig"),
+		filepath.Join(workDir, ".agents", "skills"),
+		filepath.Join(agysDir, "evil_unlisted.txt"),
+	} {
+		if _, err := os.Lstat(shouldNotExist); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be skipped, but it exists", shouldNotExist)
+		}
+	}
+
+	if data, err := os.ReadFile(filepath.Join(agysDir, "mcp_shared.json")); err != nil || !strings.Contains(string(data), "ctx7") {
+		t.Errorf("expected mcp_shared.json restored, got err=%v data=%q", err, string(data))
+	}
+
+	// Overwrite=false should fail when profile already exists
+	if _, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: false}); err == nil {
+		t.Errorf("expected ImportAgysState with Overwrite=false to fail on existing profile")
+	}
+
+	// Overwrite=true and NoHistory=false should restore conversations and brain
+	if _, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: true, NoHistory: false}); err != nil {
+		t.Fatalf("ImportAgysState overwrite failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".gemini", "antigravity-cli", "conversations", "c1.pb")); err != nil {
+		t.Errorf("expected conversation file restored when NoHistory=false: %v", err)
+	}
+}
+
+func TestImportAgysState_MirrorPruning(t *testing.T) {
+	tempHome := t.TempDir()
+	agysDir := filepath.Join(tempHome, ".agys")
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", agysDir)
+
+	if _, err := Create("stale-prof"); err != nil {
+		t.Fatalf("Create stale-prof failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(agysDir, "mcp_shared.json"), []byte(`{"mcpServers":{"old":{}}}`), 0600); err != nil {
+		t.Fatalf("write mcp_shared.json failed: %v", err)
+	}
+
+	entries := []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}{
+		{name: "profiles/", typeflag: tar.TypeDir},
+		{name: "profiles/remote-only/", typeflag: tar.TypeDir},
+		{name: "profiles/remote-only/.gemini/antigravity-cli/settings.json", typeflag: tar.TypeReg, body: `{}`},
+		{name: "current", typeflag: tar.TypeReg, body: "remote-only\n"},
+	}
+
+	// Mirror without Overwrite must fail
+	if _, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: false, Mirror: true}); err == nil {
+		t.Fatalf("expected mirror without Overwrite to fail")
+	}
+
+	// Mirror with an empty profile list must refuse to wipe local profiles
+	emptyEntries := []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}{
+		{name: "current", typeflag: tar.TypeReg, body: "stale-prof\n"},
+	}
+	if _, err := ImportAgysState(buildTestTarGz(t, emptyEntries), AgysImportOptions{Overwrite: true, Mirror: true}); err == nil {
+		t.Fatalf("expected mirror with zero imported profiles to fail safely")
+	}
+	if exists, _, _ := Exists("stale-prof"); !exists {
+		t.Fatalf("expected stale-prof to remain untouched after refused empty mirror")
+	}
+
+	res, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: true, Mirror: true})
+	if err != nil {
+		t.Fatalf("ImportAgysState mirror failed: %v", err)
+	}
+
+	if len(res.PrunedProfiles) != 1 || res.PrunedProfiles[0] != "stale-prof" {
+		t.Errorf("expected PrunedProfiles=[stale-prof], got %v", res.PrunedProfiles)
+	}
+	if len(res.PrunedGlobalFiles) != 1 || res.PrunedGlobalFiles[0] != "mcp_shared.json" {
+		t.Errorf("expected PrunedGlobalFiles=[mcp_shared.json], got %v", res.PrunedGlobalFiles)
+	}
+	if exists, _, _ := Exists("stale-prof"); exists {
+		t.Errorf("expected stale-prof directory to be removed in mirror mode")
+	}
+	if _, err := os.Stat(filepath.Join(agysDir, "mcp_shared.json")); !os.IsNotExist(err) {
+		t.Errorf("expected stale mcp_shared.json to be removed in mirror mode")
+	}
+}
+
+func TestImportAgysState_DirectoryTraversal(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	entries := []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}{
+		{name: "profiles/work/../../escaped.txt", typeflag: tar.TypeReg, body: "pwn"},
+	}
+
+	if _, err := ImportAgysState(buildTestTarGz(t, entries), AgysImportOptions{Overwrite: true}); err == nil {
+		t.Fatalf("expected directory traversal to be rejected")
+	}
+}
 

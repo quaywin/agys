@@ -170,3 +170,30 @@ func isKeepAliveRunning(agysDir, profileName string) bool {
 func writeKeepAlivePIDFile(agysDir, profileName string, pid int) {
 	_ = WriteFileAtomic(keepAlivePIDPath(agysDir, profileName), []byte(strconv.Itoa(pid)+"\n"), 0600)
 }
+
+// StopKeepAlive terminates a running keep-alive process for profileName if present and removes its PID file.
+func StopKeepAlive(profileName string) bool {
+	if profileName == "" {
+		return false
+	}
+	agysDir, err := GetAgysDir()
+	if err != nil {
+		return false
+	}
+	pidPath := keepAlivePIDPath(agysDir, profileName)
+	data, err := os.ReadFile(pidPath)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	_ = os.Remove(pidPath)
+	if err != nil || pid <= 0 || !IsProcessAlive(pid) {
+		return false
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil || proc == nil {
+		return false
+	}
+	_ = proc.Kill()
+	return true
+}

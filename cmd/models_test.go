@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"github.com/quaywin/agys/pkg/profile"
 )
@@ -10,10 +11,12 @@ import (
 func TestModelsCommand(t *testing.T) {
 	tempDir := t.TempDir()
 	t.Setenv("AGYS_DIR", tempDir)
+	t.Cleanup(profile.ResetDiscoveredModelsCacheForTest)
 
 	// Populate cache with mock models
 	dm := &profile.DiscoveredModels{
 		SchemaVersion:  profile.ModelCacheSchemaVersion,
+		FetchedAt:      time.Now(),
 		LatestFlash:    "gemini-3.8-flash",
 		LatestHydrogen: "gemini-4-hydrogen",
 		LatestPro:      "gemini-3.1-pro",

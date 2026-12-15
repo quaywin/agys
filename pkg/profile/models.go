@@ -335,6 +335,23 @@ func ParseAgyModelsOutput(output string) *DiscoveredModels {
 	return res
 }
 
+var (
+	discoverLatestModelsFunc = DiscoverLatestModels
+	isAgyBinaryNewerFunc     = IsAgyBinaryNewerThan
+)
+
+func readDiskModelCache(cachePath string) *DiscoveredModels {
+	data, err := os.ReadFile(cachePath)
+	if err != nil {
+		return nil
+	}
+	var dm DiscoveredModels
+	if err := json.Unmarshal(data, &dm); err != nil {
+		return nil
+	}
+	return &dm
+}
+
 // ReadCachedDiscoveredModels reads the cached discovered models from disk.
 func ReadCachedDiscoveredModels() *DiscoveredModels {
 	cachePath := GetModelCachePath()
@@ -347,13 +364,8 @@ func ReadCachedDiscoveredModels() *DiscoveredModels {
 	}
 	modelCacheLock.RUnlock()
 
-	data, err := os.ReadFile(cachePath)
-	if err != nil {
-		return nil
-	}
-
-	var dm DiscoveredModels
-	if err := json.Unmarshal(data, &dm); err != nil {
+	dm := readDiskModelCache(cachePath)
+	if dm == nil {
 		return nil
 	}
 
@@ -362,11 +374,11 @@ func ReadCachedDiscoveredModels() *DiscoveredModels {
 	}
 
 	modelCacheLock.Lock()
-	cachedModels = &dm
+	cachedModels = dm
 	cachedModelsPath = cachePath
 	modelCacheLock.Unlock()
 
-	return &dm
+	return dm
 }
 
 // SaveCachedDiscoveredModels saves the discovered models to disk.
@@ -454,53 +466,26 @@ func IsHookProcess() bool {
 	return isHookProcess
 }
 
-// GetOrRefreshModels retrieves the latest model metadata, auto-refreshing if stale, schema-outdated, or agy was updated.
+// GetOrRefreshModels retrieves the latest model metadata, auto-refreshing synchronously outside hooks
+// whenever the cache is missing, expired beyond ModelCacheTTL, schema-outdated, or older than the agy binary.
 func GetOrRefreshModels() *DiscoveredModels {
 	cached := ReadCachedDiscoveredModels()
-
-	// Upgrade legacy caches synchronously outside short-lived hooks so `agys models` / `agys doctor`
-	// immediately populate Gemini 4 models and ModelEfforts without getting cut off on process exit.
-	if cached != nil && cached.SchemaVersion < ModelCacheSchemaVersion {
-		if !IsHookProcess() {
-			if fresh, err := DiscoverLatestModels(); err == nil && fresh != nil {
-				return fresh
-			}
-		}
+	if cached != nil && cached.SchemaVersion >= ModelCacheSchemaVersion && !isAgyBinaryNewerFunc(cached.FetchedAt) {
 		return cached
 	}
 
-	// Check if agy binary was updated after cache was generated
-	if cached != nil && IsAgyBinaryNewerThan(cached.FetchedAt) {
-		if !IsHookProcess() {
-			go func() {
-				_, _ = DiscoverLatestModels()
-			}()
+	// Short-lived hooks (herdr/statusline) must return immediately without spawning `agy models`.
+	if !IsHookProcess() {
+		if fresh, err := discoverLatestModelsFunc(); err == nil && fresh != nil {
+			return fresh
 		}
-		return cached
 	}
 
 	if cached != nil {
 		return cached
 	}
-
-	// No cache or expired: attempt discovery or fallback
-	// If disk cache exists (even if older than TTL), use it and refresh in background
-	cachePath := GetModelCachePath()
-	if data, err := os.ReadFile(cachePath); err == nil {
-		var dm DiscoveredModels
-		if json.Unmarshal(data, &dm) == nil && dm.LatestFlash != "" {
-			if !IsHookProcess() {
-				go func() {
-					_, _ = DiscoverLatestModels()
-				}()
-			}
-			return &dm
-		}
-	}
-
-	// Cold start with zero cache: discover synchronously
-	if dm, err := DiscoverLatestModels(); err == nil && dm != nil {
-		return dm
+	if disk := readDiskModelCache(GetModelCachePath()); disk != nil && disk.LatestFlash != "" {
+		return disk
 	}
 
 	return &DiscoveredModels{

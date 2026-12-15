@@ -635,11 +635,11 @@ func extractAgyLogFailureHint(profileDir string, startedAt time.Time) string {
 	return ""
 }
 
-// ResolveDefaultCommitModel returns DefaultCommitModel if gpt-oss-120b is available in cached discovered models,
+// ResolveDefaultCommitModel returns DefaultCommitModel if gpt-oss-120b is available in discovered models,
 // falling back immediately to the latest discovered Gemini model when gpt-oss-120b is absent in agy.
 func ResolveDefaultCommitModel() string {
 	defaultBase, _ := profile.SplitModelAndEffort(DefaultCommitModel)
-	if dm := profile.ReadCachedDiscoveredModels(); dm != nil && len(dm.AllModels) > 0 {
+	if dm := profile.GetOrRefreshModels(); dm != nil && len(dm.AllModels) > 0 {
 		if profile.ContainsModelCaseInsensitive(dm.AllModels, DefaultCommitModel) ||
 			(defaultBase != "" && profile.ContainsModelCaseInsensitive(dm.AllModels, defaultBase)) {
 			return DefaultCommitModel
@@ -657,8 +657,6 @@ func ResolveDefaultCommitModel() string {
 func BuildCommitCheckArgs(model string, effort string) []string {
 	if model == "" {
 		model = ResolveDefaultCommitModel()
-	} else if model == "latest" || model == "auto" {
-		model = profile.GetLatestGeminiModel()
 	} else if resolvedAlias := profile.ResolveModelAlias(model); resolvedAlias != "" {
 		model = resolvedAlias
 	}
@@ -680,7 +678,10 @@ func BuildCommitCheckArgs(model string, effort string) []string {
 	return extraArgs
 }
 
-var execAgyPromptFunc = ExecAgyPrompt
+var (
+	execAgyPromptFunc        = ExecAgyPrompt
+	discoverCommitModelsFunc = profile.DiscoverLatestModels
+)
 
 func isEffortUnsupportedError(err error) bool {
 	if err == nil {
@@ -688,6 +689,23 @@ func isEffortUnsupportedError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "--effort") && strings.Contains(msg, "is not supported for model")
+}
+
+func isInvalidModelSelectionError(err error) bool {
+	if err == nil || isEffortUnsupportedError(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "invalid model selection") ||
+		strings.Contains(msg, "is not recognized as a known model")
+}
+
+func appendModelAttempts(attempts []commitAttemptSpec, targetModel, explicitEffort string) []commitAttemptSpec {
+	attempts = append(attempts, commitAttemptSpec{model: targetModel, effort: explicitEffort})
+	for _, altEff := range buildEffortFallbackLevels(targetModel, explicitEffort) {
+		attempts = append(attempts, commitAttemptSpec{model: targetModel, effort: altEff, capacityOnly: true})
+	}
+	return attempts
 }
 
 func stripEffortArg(args []string) ([]string, bool) {
@@ -823,17 +841,10 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 	primaryArgs := BuildCommitCheckArgs(model, effort)
 	usedModel := extractModelFlagValue(primaryArgs)
 
-	attempts := []commitAttemptSpec{{model: model, effort: effort}}
-	for _, altEff := range buildEffortFallbackLevels(usedModel, effort) {
-		attempts = append(attempts, commitAttemptSpec{model: usedModel, effort: altEff, capacityOnly: true})
-	}
+	attempts := appendModelAttempts(nil, usedModel, effort)
 	if strings.TrimSpace(model) == "" {
-		fallbackModel := profile.GetLatestGeminiModel()
-		if fallbackModel != "" && fallbackModel != usedModel {
-			attempts = append(attempts, commitAttemptSpec{model: fallbackModel, effort: effort})
-			for _, altEff := range buildEffortFallbackLevels(fallbackModel, effort) {
-				attempts = append(attempts, commitAttemptSpec{model: fallbackModel, effort: altEff, capacityOnly: true})
-			}
+		if fallbackModel := profile.GetLatestGeminiModel(); fallbackModel != "" && fallbackModel != usedModel {
+			attempts = appendModelAttempts(attempts, fallbackModel, effort)
 		}
 	}
 
@@ -842,7 +853,8 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 	var lastOut string
 	var lastErr error
 
-	for idx, spec := range attempts {
+	for idx := 0; idx < len(attempts); idx++ {
+		spec := attempts[idx]
 		if idx > 0 {
 			if ctx.Err() != nil {
 				break
@@ -857,7 +869,12 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 			fmt.Fprintf(os.Stderr, "[agys] Commit check failed (%v); falling back to %s...\n", lastErr, label)
 		}
 
-		args := BuildCommitCheckArgs(spec.model, spec.effort)
+		var args []string
+		if idx == 0 {
+			args = append([]string(nil), primaryArgs...)
+		} else {
+			args = BuildCommitCheckArgs(spec.model, spec.effort)
+		}
 		if idx < len(attempts)-1 {
 			args = append(args, fmt.Sprintf("--print-timeout=%ds", int(fallbackAttemptTimeout.Seconds())))
 		}
@@ -872,6 +889,20 @@ func RunAgyCommitCheck(ctx context.Context, profileDir string, stagedFiles []str
 		}
 		lastErr = err
 		lastOut = outStr
+
+		// If the primary auto-selected model was rejected by agy (e.g., server-side model deprecation
+		// before local cache TTL expired), force-refresh discovered models and reroute fallback.
+		if idx == 0 && strings.TrimSpace(model) == "" && ctx.Err() == nil && isInvalidModelSelectionError(err) {
+			if fresh, refreshErr := discoverCommitModelsFunc(); refreshErr == nil && fresh != nil {
+				freshModel := ResolveDefaultCommitModel()
+				if freshModel == "" || freshModel == usedModel {
+					freshModel = profile.GetLatestGeminiModel()
+				}
+				if freshModel != "" && freshModel != usedModel {
+					attempts = appendModelAttempts(attempts[:1], freshModel, effort)
+				}
+			}
+		}
 	}
 
 	if firstErr != nil && lastErr != nil && firstErr != lastErr {

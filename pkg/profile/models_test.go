@@ -161,6 +161,15 @@ func TestHookProcess_DoesNotSpawnBackgroundRefresh(t *testing.T) {
 
 	tempDir := t.TempDir()
 	t.Setenv("AGYS_DIR", tempDir)
+	t.Cleanup(ResetDiscoveredModelsCacheForTest)
+
+	discoverCalls := 0
+	origDiscover := discoverLatestModelsFunc
+	discoverLatestModelsFunc = func() (*DiscoveredModels, error) {
+		discoverCalls++
+		return nil, os.ErrNotExist
+	}
+	t.Cleanup(func() { discoverLatestModelsFunc = origDiscover })
 
 	// Save stale model cache (older than 24 hours)
 	dm := &DiscoveredModels{
@@ -176,6 +185,121 @@ func TestHookProcess_DoesNotSpawnBackgroundRefresh(t *testing.T) {
 	if res == nil || res.LatestFlash != "gemini-3.8-flash" {
 		t.Errorf("expected GetOrRefreshModels in hook process to return cached models, got %+v", res)
 	}
+	if discoverCalls != 0 {
+		t.Errorf("expected hook process not to invoke discoverLatestModelsFunc, got %d calls", discoverCalls)
+	}
+}
+
+func TestGetOrRefreshModels_SyncRefreshOnExpiredAndBinaryUpdate(t *testing.T) {
+	t.Run("expired cache refreshes synchronously outside hooks", func(t *testing.T) {
+		t.Setenv("AGYS_DIR", t.TempDir())
+		t.Cleanup(ResetDiscoveredModelsCacheForTest)
+
+		stale := &DiscoveredModels{
+			FetchedAt:   time.Now().Add(-48 * time.Hour),
+			LatestFlash: "gemini-3.8-flash",
+			AllModels:   []string{"gemini-3.8-flash", "gpt-oss-120b"},
+		}
+		if err := SaveCachedDiscoveredModels(stale); err != nil {
+			t.Fatalf("SaveCachedDiscoveredModels failed: %v", err)
+		}
+
+		origDiscover := discoverLatestModelsFunc
+		t.Cleanup(func() { discoverLatestModelsFunc = origDiscover })
+		discoverCalls := 0
+		discoverLatestModelsFunc = func() (*DiscoveredModels, error) {
+			discoverCalls++
+			fresh := &DiscoveredModels{
+				SchemaVersion:  ModelCacheSchemaVersion,
+				FetchedAt:      time.Now(),
+				LatestFlash:    "gemini-4-hydrogen",
+				LatestHydrogen: "gemini-4-hydrogen",
+				AllModels:      []string{"gemini-4-hydrogen"},
+				ModelEfforts:   map[string][]string{"gemini-4-hydrogen": {"low", "medium", "high", "xhigh"}},
+			}
+			_ = SaveCachedDiscoveredModels(fresh)
+			return fresh, nil
+		}
+
+		res := GetOrRefreshModels()
+		if discoverCalls != 1 {
+			t.Fatalf("expected 1 synchronous discovery call, got %d", discoverCalls)
+		}
+		if res == nil || res.LatestFlash != "gemini-4-hydrogen" {
+			t.Fatalf("expected refreshed LatestFlash 'gemini-4-hydrogen', got %+v", res)
+		}
+	})
+
+	t.Run("newer agy binary refreshes fresh-TTL cache synchronously", func(t *testing.T) {
+		t.Setenv("AGYS_DIR", t.TempDir())
+		t.Cleanup(ResetDiscoveredModelsCacheForTest)
+
+		cached := &DiscoveredModels{
+			SchemaVersion: ModelCacheSchemaVersion,
+			FetchedAt:     time.Now().Add(-10 * time.Minute),
+			LatestFlash:   "gemini-3.8-flash",
+			AllModels:     []string{"gemini-3.8-flash", "gpt-oss-120b"},
+		}
+		if err := SaveCachedDiscoveredModels(cached); err != nil {
+			t.Fatalf("SaveCachedDiscoveredModels failed: %v", err)
+		}
+
+		origNewer := isAgyBinaryNewerFunc
+		origDiscover := discoverLatestModelsFunc
+		t.Cleanup(func() {
+			isAgyBinaryNewerFunc = origNewer
+			discoverLatestModelsFunc = origDiscover
+		})
+
+		isAgyBinaryNewerFunc = func(time.Time) bool { return true }
+		discoverCalls := 0
+		discoverLatestModelsFunc = func() (*DiscoveredModels, error) {
+			discoverCalls++
+			fresh := &DiscoveredModels{
+				SchemaVersion:  ModelCacheSchemaVersion,
+				FetchedAt:      time.Now(),
+				LatestFlash:    "gemini-4-hydrogen",
+				LatestHydrogen: "gemini-4-hydrogen",
+				AllModels:      []string{"gemini-4-hydrogen"},
+			}
+			_ = SaveCachedDiscoveredModels(fresh)
+			return fresh, nil
+		}
+
+		res := GetOrRefreshModels()
+		if discoverCalls != 1 {
+			t.Fatalf("expected 1 synchronous discovery call, got %d", discoverCalls)
+		}
+		if res == nil || res.LatestFlash != "gemini-4-hydrogen" {
+			t.Fatalf("expected refreshed LatestFlash 'gemini-4-hydrogen', got %+v", res)
+		}
+	})
+
+	t.Run("expired cache falls back to disk cache when discovery fails", func(t *testing.T) {
+		t.Setenv("AGYS_DIR", t.TempDir())
+		t.Cleanup(ResetDiscoveredModelsCacheForTest)
+
+		stale := &DiscoveredModels{
+			SchemaVersion: ModelCacheSchemaVersion,
+			FetchedAt:     time.Now().Add(-48 * time.Hour),
+			LatestFlash:   "gemini-3.8-flash",
+			AllModels:     []string{"gemini-3.8-flash"},
+		}
+		if err := SaveCachedDiscoveredModels(stale); err != nil {
+			t.Fatalf("SaveCachedDiscoveredModels failed: %v", err)
+		}
+
+		origDiscover := discoverLatestModelsFunc
+		t.Cleanup(func() { discoverLatestModelsFunc = origDiscover })
+		discoverLatestModelsFunc = func() (*DiscoveredModels, error) {
+			return nil, os.ErrNotExist
+		}
+
+		res := GetOrRefreshModels()
+		if res == nil || res.LatestFlash != "gemini-3.8-flash" {
+			t.Fatalf("expected fallback to disk cache 'gemini-3.8-flash', got %+v", res)
+		}
+	})
 }
 
 func TestSplitModelAndEffort(t *testing.T) {
