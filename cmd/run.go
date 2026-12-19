@@ -14,8 +14,9 @@ import (
 )
 
 var (
-	runAll          bool
-	runNoStatusLine bool
+	runAll             bool
+	runNoStatusLine    bool
+	runNoProfileSwitch bool
 )
 
 var runCmd = &cobra.Command{
@@ -187,6 +188,81 @@ func prepareRunModelAndEffortArgs(profileDir string, agyArgs []string) ([]string
 	return preparedArgs, activeModel
 }
 
+func filterSwitchPreservedFlags(args []string) []string {
+	var preserved []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			// Do not replay positional prompts/arguments after switching profiles.
+			break
+		}
+		if strings.HasPrefix(arg, "--conversation=") || strings.HasPrefix(arg, "--resume=") || strings.HasPrefix(arg, "-r=") ||
+			strings.HasPrefix(arg, "--prompt-interactive=") || strings.HasPrefix(arg, "-i=") {
+			continue
+		}
+		if arg == "--conversation" || arg == "--resume" || arg == "-r" ||
+			arg == "--prompt-interactive" || arg == "-i" {
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++ // skip value
+			}
+			continue
+		}
+		if arg == "-c" || arg == "--continue" {
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			preserved = append(preserved, arg)
+			if !strings.Contains(arg, "=") && !agyBoolFlags[arg] && i+1 < len(args) {
+				i++
+				preserved = append(preserved, args[i])
+			}
+			continue
+		}
+		// Drop bare positional prompt arguments so switching does not re-send them.
+	}
+	return preserved
+}
+
+func handleProfileSwitchTransition(currentProfile string, req *profile.SwitchRequest, sessionDir, resumeConvID string, runStartTime time.Time, originalUserArgs []string) (string, []string, error) {
+	if req == nil {
+		return "", nil, fmt.Errorf("missing switch request")
+	}
+	target := strings.TrimSpace(req.TargetProfile)
+	if err := profile.ValidateSwitchTarget(target, currentProfile); err != nil {
+		return "", nil, err
+	}
+
+	convID := strings.TrimSpace(req.SessionID)
+	if convID == "" {
+		convID = session.ResolveExitedConversationID(currentProfile, sessionDir, resumeConvID, runStartTime)
+	}
+
+	if convID != "" {
+		if migErr := session.MigrateConversation(convID, currentProfile, target); migErr != nil {
+			if strings.Contains(migErr.Error(), "not found in profile") {
+				// First-turn prompt was intercepted before agy persisted the conversation on disk.
+				// Switch cleanly to a fresh session on the target profile.
+				fmt.Fprintf(os.Stderr, "\n[agys] Switching profile %q -> %q...\n", currentProfile, target)
+				convID = ""
+			} else {
+				return "", nil, fmt.Errorf("failed to migrate conversation %s from %s to %s: %w", convID, currentProfile, target, migErr)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "\n[agys] Switching profile %q -> %q (migrated conversation %s)...\n", currentProfile, target, convID)
+		}
+	} else {
+		fmt.Fprintf(os.Stderr, "\n[agys] Switching profile %q -> %q...\n", currentProfile, target)
+	}
+
+	preservedFlags := filterSwitchPreservedFlags(originalUserArgs)
+	var nextArgs []string
+	if convID != "" {
+		nextArgs = append(nextArgs, "--conversation="+convID)
+	}
+	nextArgs = append(nextArgs, preservedFlags...)
+	return target, nextArgs, nil
+}
+
 func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []string, workingDir string) error {
 	// Normalize arguments (e.g. login, auth login, version) to canonical agy syntax
 	agyArgs = normalizeAgyArgs(agyArgs)
@@ -198,11 +274,24 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		return resumeErr
 	}
 
+	isSwitched := false
+	for {
+		switchReq, nextProfile, nextArgs, runErr := runProfileIteration(cmd, profileName, agyArgs, workingDir, isSwitched)
+		if switchReq == nil {
+			return runErr
+		}
+		profileName = nextProfile
+		agyArgs = nextArgs
+		isSwitched = true
+	}
+}
+
+func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []string, workingDir string, isSwitched bool) (*profile.SwitchRequest, string, []string, error) {
 	targetProfile, err := resolveTargetProfile(cmd.Context(), profileName, resolveProfileOpts{
 		autoLabel: "profile",
 	})
 	if err != nil {
-		return err
+		return nil, "", nil, err
 	}
 
 	_ = os.Setenv("AGYS_PROFILE", targetProfile)
@@ -210,13 +299,13 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 	profileDir, expectedRefreshToken, err := prepareProfileLaunch(targetProfile, launchPrepOpts{
 		syncTokens:        true,
 		ensureOnboarding:  true,
-		syncTrust:         true,
+		syncTrust:         !isSwitched,
 		mergeSharedMcp:    true,
 		armKeepAlive:      true,
 		readExpectedToken: true,
 	})
 	if err != nil {
-		return err
+		return nil, "", nil, err
 	}
 
 	// Keep copy of original user args before model/effort injection for flag preservation and session detection
@@ -225,9 +314,11 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 	// Resolve, apply, and persist active model and reasoning effort
 	agyArgs, activeModel := prepareRunModelAndEffortArgs(profileDir, agyArgs)
 
+	isInteractive := isInteractiveSession(originalUserArgs)
+
 	// Clean up stale session context on fresh new interactive session start (not a resume)
 	isResume, resumeConvID := extractResumeFlag(originalUserArgs)
-	if !isResume && isInteractiveSession(originalUserArgs) {
+	if !isResume && isInteractive {
 		_ = profile.ResetSessionContext(profileDir)
 	} else if isResume && resumeConvID != "" {
 		if existingState, ok := profile.GetSessionContextState(profileDir); ok && existingState != nil {
@@ -235,7 +326,7 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 				_ = profile.ResetSessionContext(profileDir)
 			}
 		}
-	} else if isResume && isInteractiveSession(originalUserArgs) {
+	} else if isResume && isInteractive {
 		_ = profile.ResetSessionContext(profileDir)
 	}
 
@@ -247,7 +338,24 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		_ = profile.SyncStatusLineSettings(profileDir)
 	}
 
+	// Sync managed agys-profile-switch plugin (Agent Plugins 1.1.0 UserPromptSubmit hook + /profile-* skills).
+	// When disabled for this launch (--no-profile-switch / AGYS_NO_PROFILE_SWITCH=1), simply omit
+	// AGYS_SWITCH_FILE so we do not remove the plugin out from under other concurrent panes.
+	var switchFile string
+	if isInteractive {
+		if runNoProfileSwitch || profile.IsProfileSwitchDisabled() {
+			_ = os.Setenv(profile.SwitchPluginDisabledEnvVar, "1")
+		} else {
+			_ = profile.SyncProfileSwitchPlugin(profileDir, targetProfile)
+			if sf, sfErr := profile.NewSwitchRequestFilePath(); sfErr == nil {
+				switchFile = sf
+				defer os.Remove(switchFile)
+			}
+		}
+	}
+
 	// Ensure Herdr integration hook and display metadata are active ONLY in Herdr environment
+	clearHerdrOnExit := true
 	if profile.IsInHerdrEnvironment() {
 		_ = profile.SyncHerdrIntegration(profileDir)
 		// Fast initial Herdr sidebar sync without blocking CLI startup
@@ -263,16 +371,19 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 			}()
 		}
 
-		// Start background watcher for reset timer / periodic refresh if running in Herdr
+		// Start background watcher for reset timer / periodic refresh if running in Herdr.
+		// Keep sidebar metadata intact during a mid-session profile switch so Herdr does not flicker.
 		stopWatcher := profile.StartHerdrQuotaWatcher(cmd.Context(), targetProfile, activeModel)
 		defer func() {
 			stopWatcher()
-			_ = profile.ClearHerdrMetadata(context.Background())
+			if clearHerdrOnExit {
+				_ = profile.ClearHerdrMetadata(context.Background())
+			}
 		}()
 	}
 
 	runStartTime := time.Now()
-	runErr := profile.RunCmdWithSignalsInDir(cmd.Context(), profileDir, workingDir, agyArgs...)
+	switchReq, runErr := profile.RunCmdWithSwitchSignalsInDir(cmd.Context(), profileDir, workingDir, switchFile, agyArgs...)
 
 	// Persist any token created in macOS Keychain during execution (e.g. login) to profile disk storage
 	profile.SyncKeychainTokenToDisk(profileDir, expectedRefreshToken)
@@ -282,9 +393,17 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 	if sessionDir == "" {
 		sessionDir, _ = os.Getwd()
 	}
-	idAfter := session.ResolveExitedConversationID(targetProfile, sessionDir, resumeConvID, runStartTime)
 
-	isInteractive := isInteractiveSession(originalUserArgs)
+	if switchReq != nil && isInteractive {
+		nextProfile, nextArgs, trErr := handleProfileSwitchTransition(targetProfile, switchReq, sessionDir, resumeConvID, runStartTime, originalUserArgs)
+		if trErr != nil {
+			return nil, "", nil, trErr
+		}
+		clearHerdrOnExit = false
+		return switchReq, nextProfile, nextArgs, nil
+	}
+
+	idAfter := session.ResolveExitedConversationID(targetProfile, sessionDir, resumeConvID, runStartTime)
 
 	if idAfter != "" && isInteractive {
 		// Save to cache for O(1) next-time startup
@@ -335,12 +454,13 @@ func runWithProfileAndDir(cmd *cobra.Command, profileName string, agyArgs []stri
 		}
 	}
 
-	return runErr
+	return nil, "", nil, runErr
 }
 
 func init() {
 	runCmd.Flags().BoolVarP(&runAll, "all", "a", false, "Execute agy command across all profiles sequentially")
 	runCmd.Flags().BoolVar(&runNoStatusLine, "no-statusline", false, "Disable statusline footer and hook in agy for maximum performance")
+	runCmd.Flags().BoolVar(&runNoProfileSwitch, "no-profile-switch", false, "Disable auto-injected /profile-* switcher plugin in agy")
 	// Disable flag parsing for arguments after `--` to pass raw flags directly to agy
 	runCmd.DisableFlagParsing = false
 	rootCmd.AddCommand(runCmd)

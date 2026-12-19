@@ -173,17 +173,16 @@ func migrateConversationSummary(convID, srcProfileDir, destProfileDir string) {
 
 		_ = os.MkdirAll(filepath.Dir(destDB), 0700)
 
-		// Check if source DB has this conversation
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		checkCmd := exec.CommandContext(ctx, sqlitePath, srcDB, fmt.Sprintf("SELECT count(*) FROM conversation_summaries WHERE conversation_id = '%s';", escapedConvID))
-		out, err := checkCmd.Output()
-		cancel()
-		if err != nil || strings.TrimSpace(string(out)) == "0" {
-			continue
-		}
-
-		// If destination DB doesn't exist yet, initialize schema from source
+		// If destination DB doesn't exist yet, verify source has the row before initializing schema.
 		if _, err := os.Stat(destDB); os.IsNotExist(err) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			checkCmd := exec.CommandContext(ctx, sqlitePath, srcDB, fmt.Sprintf("SELECT count(*) FROM conversation_summaries WHERE conversation_id = '%s';", escapedConvID))
+			out, err := checkCmd.Output()
+			cancel()
+			if err != nil || strings.TrimSpace(string(out)) == "0" {
+				continue
+			}
+
 			ctxSchema, cancelSchema := context.WithTimeout(context.Background(), 2*time.Second)
 			dumpCmd := exec.CommandContext(ctxSchema, sqlitePath, srcDB, ".schema")
 			schemaOut, schemaErr := dumpCmd.Output()
@@ -196,22 +195,17 @@ func migrateConversationSummary(convID, srcProfileDir, destProfileDir string) {
 			}
 		}
 
-		// Insert or replace row from source to destination
+		// Copy row to destination and delete from source in a single sqlite3 invocation.
+		// Using -bail prevents deleting the source row if INSERT OR REPLACE fails.
 		escapedSrcDB := strings.ReplaceAll(srcDB, "'", "''")
 		attachSQL := fmt.Sprintf(
-			"ATTACH DATABASE '%s' AS src; INSERT OR REPLACE INTO conversation_summaries SELECT * FROM src.conversation_summaries WHERE conversation_id = '%s'; DETACH DATABASE src;",
-			escapedSrcDB, escapedConvID,
+			"ATTACH DATABASE '%s' AS src; INSERT OR REPLACE INTO conversation_summaries SELECT * FROM src.conversation_summaries WHERE conversation_id = '%s'; DELETE FROM src.conversation_summaries WHERE conversation_id = '%s'; DETACH DATABASE src;",
+			escapedSrcDB, escapedConvID, escapedConvID,
 		)
 		ctxMigrate, cancelMigrate := context.WithTimeout(context.Background(), 2*time.Second)
-		migrateCmd := exec.CommandContext(ctxMigrate, sqlitePath, destDB, attachSQL)
+		migrateCmd := exec.CommandContext(ctxMigrate, sqlitePath, "-bail", destDB, attachSQL)
 		_ = migrateCmd.Run()
 		cancelMigrate()
-
-		// Delete row from source DB to keep it clean
-		ctxDel, cancelDel := context.WithTimeout(context.Background(), 2*time.Second)
-		delCmd := exec.CommandContext(ctxDel, sqlitePath, srcDB, fmt.Sprintf("DELETE FROM conversation_summaries WHERE conversation_id = '%s';", escapedConvID))
-		_ = delCmd.Run()
-		cancelDel()
 	}
 }
 

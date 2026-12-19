@@ -18,11 +18,24 @@ func RunCmdWithSignals(ctx context.Context, profileDir string, args ...string) e
 // RunCmdWithSignalsInDir executes `agy` with the specified profile environment in a specific working directory,
 // isolated in its own process group, and propagates termination signals.
 func RunCmdWithSignalsInDir(ctx context.Context, profileDir, workingDir string, args ...string) error {
+	_, err := RunCmdWithSwitchSignalsInDir(ctx, profileDir, workingDir, "", args...)
+	return err
+}
+
+// RunCmdWithSwitchSignalsInDir executes `agy` like RunCmdWithSignalsInDir and additionally watches
+// switchFile (when non-empty). When a valid SwitchRequest is written (e.g. by the UserPromptSubmit hook
+// or `agys switch`), it gracefully terminates the child `agy` process and returns the request.
+func RunCmdWithSwitchSignalsInDir(ctx context.Context, profileDir, workingDir, switchFile string, args ...string) (*SwitchRequest, error) {
 	execCmd := BuildCmd(profileDir, args...)
 	if workingDir != "" {
 		if info, err := os.Stat(workingDir); err == nil && info.IsDir() {
 			execCmd.Dir = workingDir
 		}
+	}
+	if switchFile != "" {
+		execCmd.Env = SanitizeAgyEnv(execCmd.Env, map[string]string{
+			SwitchFileEnvVar: switchFile,
+		})
 	}
 
 	setupProcessGroup(execCmd)
@@ -31,7 +44,7 @@ func RunCmdWithSignalsInDir(ctx context.Context, profileDir, workingDir string, 
 	defer stopSignal()
 
 	if err := execCmd.Start(); err != nil {
-		return err
+		return nil, err
 	}
 
 	done := make(chan error, 1)
@@ -39,22 +52,57 @@ func RunCmdWithSignalsInDir(ctx context.Context, profileDir, workingDir string, 
 		done <- execCmd.Wait()
 	}()
 
-	select {
-	case err := <-done:
-		return err
+	var switchCh <-chan *SwitchRequest
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
 
-	case <-sigCtx.Done():
-		// Send graceful termination signal to process group
+	if switchFile != "" {
+		ch := make(chan *SwitchRequest, 1)
+		switchCh = ch
+		go func() {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopWatch:
+					return
+				case <-ticker.C:
+					if req, err := ReadSwitchRequest(switchFile); err == nil && req != nil {
+						select {
+						case ch <- req:
+						default:
+						}
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	terminateAndWait := func() error {
 		terminateProcessGroup(execCmd, syscall.SIGTERM)
-
-		// Give the process group a grace period to exit gracefully
 		select {
 		case err := <-done:
 			return err
 		case <-time.After(2 * time.Second):
-			// Force kill process group if grace period expires
 			killProcessGroup(execCmd)
 			return <-done
 		}
+	}
+
+	select {
+	case err := <-done:
+		if switchFile != "" {
+			if req, readErr := ReadSwitchRequest(switchFile); readErr == nil && req != nil {
+				return req, err
+			}
+		}
+		return nil, err
+
+	case req := <-switchCh:
+		return req, terminateAndWait()
+
+	case <-sigCtx.Done():
+		return nil, terminateAndWait()
 	}
 }
