@@ -412,6 +412,7 @@ func buildIsolatedAgyCmd(ctx context.Context, profileDir string, args ...string)
 		"HERDR_CONFIG_PATH":                GetHerdrConfigPath(),
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
 	}
+	applySharedCacheEnv(envMap, realUserHome)
 
 	if os.Getenv("GIT_CONFIG_GLOBAL") == "" {
 		profileGitConfig := filepath.Join(profileDir, ".gitconfig")
@@ -430,6 +431,112 @@ func buildIsolatedAgyCmd(ctx context.Context, profileDir string, args ...string)
 
 	cmd.Env = SanitizeAgyEnv(os.Environ(), envMap)
 	return cmd
+}
+
+func isProfileLocalPath(p string) bool {
+	if p == "" {
+		return false
+	}
+	slashed := filepath.ToSlash(filepath.Clean(p))
+	if strings.Contains(slashed, "/.agys/profiles/") || strings.HasSuffix(slashed, "/.agys/profiles") {
+		return true
+	}
+	if baseDir, err := GetBaseDir(); err == nil && baseDir != "" {
+		baseSlashed := filepath.ToSlash(filepath.Clean(baseDir))
+		if slashed == baseSlashed || strings.HasPrefix(slashed, baseSlashed+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// applySharedCacheEnv redirects heavy tool caches, toolchains, and runtime managers to realUserHome
+// so multiple isolated profiles do not duplicate multi-gigabyte caches or SDKs on disk.
+// Existing user-configured environment variables outside .agys/profiles are preserved.
+func applySharedCacheEnv(envMap map[string]string, realUserHome string) {
+	if realUserHome == "" {
+		return
+	}
+
+	type envPathDefault struct {
+		key string
+		rel []string
+	}
+
+	sharedDirs := []envPathDefault{
+		// Core tool caches and toolchains
+		{"XDG_CACHE_HOME", []string{".cache"}},
+		{"RUSTUP_HOME", []string{".rustup"}},
+		{"CARGO_HOME", []string{".cargo"}},
+		{"GOPATH", []string{"go"}},
+		// Explicit overrides for tools that ignore XDG_CACHE_HOME (especially on macOS).
+		{"UV_CACHE_DIR", []string{".cache", "uv"}},
+		{"PIP_CACHE_DIR", []string{".cache", "pip"}},
+		{"HF_HOME", []string{".cache", "huggingface"}},
+		{"TORCH_HOME", []string{".cache", "torch"}},
+		{"YARN_CACHE_FOLDER", []string{".cache", "yarn"}},
+		{"BUN_INSTALL_CACHE_DIR", []string{".bun", "install", "cache"}},
+		{"PUPPETEER_CACHE_DIR", []string{".cache", "puppeteer"}},
+		// Shared runtime / version managers so SDKs and libraries aren't reinstalled per profile.
+		{"MISE_DATA_DIR", []string{".local", "share", "mise"}},
+		{"MISE_CACHE_DIR", []string{".cache", "mise"}},
+		{"UV_PYTHON_INSTALL_DIR", []string{".local", "share", "uv", "python"}},
+		{"UV_TOOL_DIR", []string{".local", "share", "uv", "tools"}},
+		{"HEX_HOME", []string{".hex"}},
+		{"MIX_HOME", []string{".mix"}},
+		{"NVM_DIR", []string{".nvm"}},
+		{"VOLTA_HOME", []string{".volta"}},
+		{"BUN_INSTALL", []string{".bun"}},
+		{"PYENV_ROOT", []string{".pyenv"}},
+		{"ASDF_DATA_DIR", []string{".asdf"}},
+	}
+
+	if runtime.GOOS == "darwin" {
+		sharedDirs = append(sharedDirs,
+			envPathDefault{"GOCACHE", []string{"Library", "Caches", "go-build"}},
+			envPathDefault{"PLAYWRIGHT_BROWSERS_PATH", []string{"Library", "Caches", "ms-playwright"}},
+			envPathDefault{"ELECTRON_CACHE", []string{"Library", "Caches", "electron"}},
+			envPathDefault{"FNM_DIR", []string{"Library", "Application Support", "fnm"}},
+			envPathDefault{"PNPM_HOME", []string{"Library", "pnpm"}},
+		)
+	} else {
+		sharedDirs = append(sharedDirs,
+			envPathDefault{"GOCACHE", []string{".cache", "go-build"}},
+			envPathDefault{"PLAYWRIGHT_BROWSERS_PATH", []string{".cache", "ms-playwright"}},
+			envPathDefault{"ELECTRON_CACHE", []string{".cache", "electron"}},
+			envPathDefault{"FNM_DIR", []string{".local", "share", "fnm"}},
+			envPathDefault{"PNPM_HOME", []string{".local", "share", "pnpm"}},
+		)
+	}
+
+	for _, item := range sharedDirs {
+		existing := os.Getenv(item.key)
+		if existing == "" || isProfileLocalPath(existing) {
+			parts := append([]string{realUserHome}, item.rel...)
+			envMap[item.key] = filepath.Join(parts...)
+		}
+	}
+
+	// Respect lowercase npm_config_cache if configured outside .agys/profiles, and
+	// override both casings if either points inside a profile directory.
+	npmCacheUpper := os.Getenv("NPM_CONFIG_CACHE")
+	npmCacheLower := os.Getenv("npm_config_cache")
+	sharedNpmCache := filepath.Join(realUserHome, ".npm")
+	if isProfileLocalPath(npmCacheLower) {
+		envMap["npm_config_cache"] = sharedNpmCache
+	}
+	if npmCacheUpper == "" && npmCacheLower == "" {
+		envMap["NPM_CONFIG_CACHE"] = sharedNpmCache
+	} else if isProfileLocalPath(npmCacheUpper) || (npmCacheUpper == "" && isProfileLocalPath(npmCacheLower)) {
+		envMap["NPM_CONFIG_CACHE"] = sharedNpmCache
+	}
+
+	// Only default GOMODCACHE when GOPATH is also defaulted to realUserHome/go,
+	// or when GOMODCACHE itself points inside a profile directory.
+	existingGoMod := os.Getenv("GOMODCACHE")
+	if isProfileLocalPath(existingGoMod) || (existingGoMod == "" && envMap["GOPATH"] == filepath.Join(realUserHome, "go")) {
+		envMap["GOMODCACHE"] = filepath.Join(realUserHome, "go", "pkg", "mod")
+	}
 }
 
 // BuildCmdContext constructs an exec.Cmd with context cancellation for running `agy` with isolated profile environment variables.

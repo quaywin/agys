@@ -1059,6 +1059,169 @@ func TestBuildACPCmdContext_SetsIsolatedEnvAndSanitizesSSH(t *testing.T) {
 	}
 }
 
+func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
+	tempHome := t.TempDir()
+	customAgys := filepath.Join(t.TempDir(), "custom-agys")
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", customAgys)
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("cache-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Simulate inherited profile-local XDG_CACHE_HOME and a user-customized GOPATH outside profiles.
+	customGoPath := filepath.Join(t.TempDir(), "my-go")
+	customUV := filepath.Join(t.TempDir(), "my-uv")
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(profDir, ".cache"))
+	t.Setenv("NPM_CONFIG_CACHE", "")
+	t.Setenv("npm_config_cache", "")
+	t.Setenv("RUSTUP_HOME", filepath.Join(profDir, ".rustup"))
+	t.Setenv("CARGO_HOME", "")
+	t.Setenv("GOCACHE", filepath.Join(profDir, "Library", "Caches", "go-build"))
+	t.Setenv("UV_CACHE_DIR", customUV)
+	t.Setenv("PIP_CACHE_DIR", "")
+	t.Setenv("HF_HOME", "")
+	t.Setenv("TORCH_HOME", "")
+	t.Setenv("YARN_CACHE_FOLDER", "")
+	t.Setenv("BUN_INSTALL_CACHE_DIR", "")
+	t.Setenv("PUPPETEER_CACHE_DIR", "")
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", filepath.Join(profDir, "Library", "Caches", "ms-playwright"))
+	t.Setenv("ELECTRON_CACHE", "")
+	t.Setenv("MISE_DATA_DIR", filepath.Join(profDir, ".local", "share", "mise"))
+	t.Setenv("MISE_CACHE_DIR", "")
+	t.Setenv("UV_PYTHON_INSTALL_DIR", "")
+	t.Setenv("UV_TOOL_DIR", "")
+	t.Setenv("HEX_HOME", "")
+	t.Setenv("MIX_HOME", "")
+	t.Setenv("NVM_DIR", "")
+	t.Setenv("FNM_DIR", "")
+	t.Setenv("VOLTA_HOME", "")
+	t.Setenv("PNPM_HOME", "")
+	t.Setenv("BUN_INSTALL", "")
+	t.Setenv("PYENV_ROOT", "")
+	t.Setenv("ASDF_DATA_DIR", "")
+	t.Setenv("GOPATH", customGoPath)
+	t.Setenv("GOMODCACHE", "")
+
+	cmd := BuildCmdContext(context.Background(), profDir, "version")
+	envLookup := make(map[string]string, len(cmd.Env))
+	for _, e := range cmd.Env {
+		parts := strings.SplitN(e, "=", 2)
+		if len(parts) == 2 {
+			envLookup[parts[0]] = parts[1]
+		}
+	}
+
+	// Profile-local config/data stay isolated
+	if want := filepath.Join(profDir, ".config"); envLookup["XDG_CONFIG_HOME"] != want {
+		t.Errorf("expected XDG_CONFIG_HOME=%q, got %q", want, envLookup["XDG_CONFIG_HOME"])
+	}
+	if want := filepath.Join(profDir, ".local", "share"); envLookup["XDG_DATA_HOME"] != want {
+		t.Errorf("expected XDG_DATA_HOME=%q, got %q", want, envLookup["XDG_DATA_HOME"])
+	}
+
+	// Heavy caches and toolchains redirect to real home
+	expectedShared := map[string]string{
+		"XDG_CACHE_HOME":        filepath.Join(tempHome, ".cache"),
+		"NPM_CONFIG_CACHE":      filepath.Join(tempHome, ".npm"),
+		"RUSTUP_HOME":           filepath.Join(tempHome, ".rustup"),
+		"CARGO_HOME":            filepath.Join(tempHome, ".cargo"),
+		"UV_CACHE_DIR":          customUV,
+		"PIP_CACHE_DIR":         filepath.Join(tempHome, ".cache", "pip"),
+		"HF_HOME":               filepath.Join(tempHome, ".cache", "huggingface"),
+		"TORCH_HOME":            filepath.Join(tempHome, ".cache", "torch"),
+		"YARN_CACHE_FOLDER":     filepath.Join(tempHome, ".cache", "yarn"),
+		"BUN_INSTALL_CACHE_DIR": filepath.Join(tempHome, ".bun", "install", "cache"),
+		"PUPPETEER_CACHE_DIR":   filepath.Join(tempHome, ".cache", "puppeteer"),
+		"MISE_DATA_DIR":         filepath.Join(tempHome, ".local", "share", "mise"),
+		"MISE_CACHE_DIR":        filepath.Join(tempHome, ".cache", "mise"),
+		"UV_PYTHON_INSTALL_DIR": filepath.Join(tempHome, ".local", "share", "uv", "python"),
+		"UV_TOOL_DIR":           filepath.Join(tempHome, ".local", "share", "uv", "tools"),
+		"HEX_HOME":              filepath.Join(tempHome, ".hex"),
+		"MIX_HOME":              filepath.Join(tempHome, ".mix"),
+		"NVM_DIR":               filepath.Join(tempHome, ".nvm"),
+		"VOLTA_HOME":            filepath.Join(tempHome, ".volta"),
+		"BUN_INSTALL":           filepath.Join(tempHome, ".bun"),
+		"PYENV_ROOT":            filepath.Join(tempHome, ".pyenv"),
+		"ASDF_DATA_DIR":         filepath.Join(tempHome, ".asdf"),
+	}
+	if runtime.GOOS == "darwin" {
+		expectedShared["GOCACHE"] = filepath.Join(tempHome, "Library", "Caches", "go-build")
+		expectedShared["PLAYWRIGHT_BROWSERS_PATH"] = filepath.Join(tempHome, "Library", "Caches", "ms-playwright")
+		expectedShared["ELECTRON_CACHE"] = filepath.Join(tempHome, "Library", "Caches", "electron")
+		expectedShared["FNM_DIR"] = filepath.Join(tempHome, "Library", "Application Support", "fnm")
+		expectedShared["PNPM_HOME"] = filepath.Join(tempHome, "Library", "pnpm")
+	} else {
+		expectedShared["GOCACHE"] = filepath.Join(tempHome, ".cache", "go-build")
+		expectedShared["PLAYWRIGHT_BROWSERS_PATH"] = filepath.Join(tempHome, ".cache", "ms-playwright")
+		expectedShared["ELECTRON_CACHE"] = filepath.Join(tempHome, ".cache", "electron")
+		expectedShared["FNM_DIR"] = filepath.Join(tempHome, ".local", "share", "fnm")
+		expectedShared["PNPM_HOME"] = filepath.Join(tempHome, ".local", "share", "pnpm")
+	}
+	for key, want := range expectedShared {
+		if envLookup[key] != want {
+			t.Errorf("expected %s=%q, got %q", key, want, envLookup[key])
+		}
+	}
+
+	// Custom GOPATH outside profiles is preserved and GOMODCACHE is not forced away from it
+	if envLookup["GOPATH"] != customGoPath {
+		t.Errorf("expected custom GOPATH=%q, got %q", customGoPath, envLookup["GOPATH"])
+	}
+	if gomod, ok := envLookup["GOMODCACHE"]; ok && gomod != "" {
+		t.Errorf("expected GOMODCACHE to stay unset when GOPATH is customized, got %q", gomod)
+	}
+}
+
+func TestApplySharedCacheEnv_GoModAndLowercaseNpmCache(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+
+	profDir, err := Create("npm-go-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Case 1: Custom lowercase npm_config_cache outside profiles is preserved,
+	// and default GOPATH also defaults GOMODCACHE to realUserHome/go/pkg/mod.
+	customLowerNpm := filepath.Join(t.TempDir(), "custom-npm")
+	t.Setenv("NPM_CONFIG_CACHE", "")
+	t.Setenv("npm_config_cache", customLowerNpm)
+	t.Setenv("GOPATH", filepath.Join(profDir, "go"))
+	t.Setenv("GOMODCACHE", "")
+
+	env1 := map[string]string{}
+	applySharedCacheEnv(env1, tempHome)
+	if _, injected := env1["NPM_CONFIG_CACHE"]; injected {
+		t.Errorf("expected NPM_CONFIG_CACHE not to override custom lowercase npm_config_cache")
+	}
+	if _, injected := env1["npm_config_cache"]; injected {
+		t.Errorf("expected custom lowercase npm_config_cache not to be overridden")
+	}
+	if want := filepath.Join(tempHome, "go"); env1["GOPATH"] != want {
+		t.Errorf("expected GOPATH=%q, got %q", want, env1["GOPATH"])
+	}
+	if want := filepath.Join(tempHome, "go", "pkg", "mod"); env1["GOMODCACHE"] != want {
+		t.Errorf("expected GOMODCACHE=%q, got %q", want, env1["GOMODCACHE"])
+	}
+
+	// Case 2: Profile-local lowercase npm_config_cache is overridden in both casings.
+	t.Setenv("npm_config_cache", filepath.Join(profDir, ".npm"))
+	env2 := map[string]string{}
+	applySharedCacheEnv(env2, tempHome)
+	wantNpm := filepath.Join(tempHome, ".npm")
+	if env2["npm_config_cache"] != wantNpm || env2["NPM_CONFIG_CACHE"] != wantNpm {
+		t.Errorf("expected both npm cache casings to redirect to %q, got lower=%q upper=%q",
+			wantNpm, env2["npm_config_cache"], env2["NPM_CONFIG_CACHE"])
+	}
+}
+
 func TestKeychainSync_UnifiedAndLegacyAccounts(t *testing.T) {
 	if runtime.GOOS != "darwin" {
 		t.Skip("Skipping Keychain test on non-macOS")

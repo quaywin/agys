@@ -159,7 +159,32 @@ func runDoctor(ctx context.Context) error {
 		fmt.Printf("  - standalone terminal\n")
 	}
 
-	// 5. Final Summary
+	// 5. Storage & Cache Health Check
+	const doctorCacheWarnThreshold int64 = 1024 * 1024 * 1024 // 1 GiB per profile
+	cleanedStale := profile.CleanStaleEphemeralFiles()
+	fmt.Printf("\n\033[1;34m● Storage\033[0m\n")
+	if cleanedStale > 0 {
+		fmt.Printf("  \033[1;32m✓\033[0m cleaned %d stale temp/session file(s)\n", cleanedStale)
+	}
+	var totalCacheBytes int64
+	var bloatedProfiles []string
+	for _, p := range profiles {
+		if cacheBytes, cacheErr := profile.GetProfileCacheSize(p); cacheErr == nil {
+			totalCacheBytes += cacheBytes
+			if cacheBytes >= doctorCacheWarnThreshold {
+				bloatedProfiles = append(bloatedProfiles, fmt.Sprintf("%s (%s)", p, profile.FormatBytes(cacheBytes)))
+			}
+		}
+	}
+	if len(bloatedProfiles) > 0 {
+		fmt.Printf("  \033[1;33m!\033[0m cache total %s · large profile(s): %s — run 'agys clean'\n",
+			profile.FormatBytes(totalCacheBytes), strings.Join(bloatedProfiles, ", "))
+		warnings++
+	} else {
+		fmt.Printf("  \033[1;32m✓\033[0m profile caches %s (healthy)\n", profile.FormatBytes(totalCacheBytes))
+	}
+
+	// 6. Final Summary
 	fmt.Println()
 	if issues == 0 && warnings == 0 {
 		fmt.Printf("\033[1;32m✓ All checks passed (0 issues, 0 warnings).\033[0m\n\n")

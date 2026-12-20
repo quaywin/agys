@@ -187,6 +187,7 @@ func fetchQuotaViaAgyUsage(ctx context.Context, profileName string) (*QuotaSumma
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
 		"PATH":                             SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir),
 	}
+	applySharedCacheEnv(envMap, realUserHome)
 	cmd.Env = SanitizeAgyEnv(os.Environ(), envMap)
 
 	if runErr := cmd.Run(); runErr != nil {
