@@ -107,6 +107,23 @@ func SaveSessionContext(profileDir string, state *SessionContextState) error {
 	return SaveSessionContextForPane(profileDir, os.Getenv("HERDR_PANE_ID"), state)
 }
 
+// MigrateSessionContextForPane copies the cached session context (title, context %, cost)
+// for paneID from srcProfileDir to destProfileDir when switching profiles mid-conversation.
+// It only copies if the stored conversation ID is empty or matches convID.
+func MigrateSessionContextForPane(srcProfileDir, destProfileDir, paneID, convID string) {
+	if srcProfileDir == "" || destProfileDir == "" || paneID == "" || srcProfileDir == destProfileDir {
+		return
+	}
+	state, ok := GetSessionContextStateForPane(srcProfileDir, paneID)
+	if !ok || state == nil {
+		return
+	}
+	if convID != "" && state.ConversationID != "" && state.ConversationID != convID {
+		return
+	}
+	_ = SaveSessionContextForPane(destProfileDir, paneID, state)
+}
+
 // ResetSessionContext removes the cached session context file for a profile.
 func ResetSessionContext(profileDir string) error {
 	if profileDir == "" {

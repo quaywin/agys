@@ -871,23 +871,29 @@ func resolveProfileFromPane(ctx context.Context, socketPath, paneID string) stri
 	return resolveProfileFromPaneList(panes, paneID)
 }
 
-// ReportHerdrMetadata communicates with Herdr via its UNIX domain socket to set display_agent, title, and quota for all matching panes.
-func ReportHerdrMetadata(ctx context.Context, profileName string) error {
-	return reportHerdrMetadataInternal(ctx, profileName, "", false)
-}
-
 // ReportHerdrMetadataWithModel communicates with Herdr via its UNIX domain socket to set metadata including live context window metrics.
 func ReportHerdrMetadataWithModel(ctx context.Context, profileName, modelName string, preloadedDetails ...*ModelQuotaDetails) error {
-	return reportHerdrMetadataInternal(ctx, profileName, modelName, false, preloadedDetails...)
+	return reportHerdrMetadataInternal(ctx, profileName, modelName, false, false, preloadedDetails...)
+}
+
+// ReportHerdrMetadataImmediate updates Herdr immediately with profile, model, and conversation title
+// without blocking on network quota fetches (used when switching profiles with a cold quota cache).
+func ReportHerdrMetadataImmediate(ctx context.Context, profileName, modelName string) error {
+	return reportHerdrMetadataInternal(ctx, profileName, modelName, false, true)
 }
 
 // ReportHerdrQuotaOnly communicates with Herdr via its UNIX domain socket to update ONLY quota metrics (5H & Weekly) and reset countdowns,
 // explicitly preserving existing context window tokens and title state to prevent conflicts with live turn-by-turn stream hooks.
 func ReportHerdrQuotaOnly(ctx context.Context, profileName, modelName string, preloadedDetails ...*ModelQuotaDetails) error {
-	return reportHerdrMetadataInternal(ctx, profileName, modelName, true, preloadedDetails...)
+	return reportHerdrMetadataInternal(ctx, profileName, modelName, true, false, preloadedDetails...)
 }
 
-func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName string, isQuotaOnly bool, preloadedDetails ...*ModelQuotaDetails) error {
+// ReportHerdrMetadata communicates with Herdr via its UNIX domain socket to set display_agent, title, and quota for all matching panes.
+func ReportHerdrMetadata(ctx context.Context, profileName string) error {
+	return reportHerdrMetadataInternal(ctx, profileName, "", false, false)
+}
+
+func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName string, isQuotaOnly, skipQuotaFetch bool, preloadedDetails ...*ModelQuotaDetails) error {
 	if !IsInHerdrEnvironment() {
 		return nil
 	}
@@ -1053,11 +1059,17 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 		tokens["conversation_title"] = convTitle
 		tokens["quota_model_context"] = convTitle
 
+		isSameProfile := target.Tokens == nil || target.Tokens["profile"] == "" || target.Tokens["profile"] == profileName
+		if !isSameProfile {
+			// Clear the previous profile's group label unless fresh details supply a new one.
+			tokens["group"] = ""
+		}
+
 		if isCurrentPane {
 			// Context window and cost metrics remain available in tokens
 			if hasCtx {
 				tokens["quota_context"] = fmt.Sprintf("ctx %d%%", ctxPct)
-			} else if (isQuotaOnly || sessionState != nil) && target.Tokens != nil && target.Tokens["quota_context"] != "" {
+			} else if isSameProfile && (isQuotaOnly || sessionState != nil) && target.Tokens != nil && target.Tokens["quota_context"] != "" {
 				tokens["quota_context"] = target.Tokens["quota_context"]
 			} else {
 				tokens["quota_context"] = ""
@@ -1065,7 +1077,7 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 
 			if costVal > 0 {
 				tokens["cost"] = FormatCost(costVal)
-			} else if (isQuotaOnly || sessionState != nil) && target.Tokens != nil && target.Tokens["cost"] != "" {
+			} else if isSameProfile && (isQuotaOnly || sessionState != nil) && target.Tokens != nil && target.Tokens["cost"] != "" {
 				tokens["cost"] = target.Tokens["cost"]
 			} else {
 				tokens["cost"] = ""
@@ -1101,6 +1113,10 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 		}
 		if matchesModel {
 			details = preloadedDetails[0]
+		} else if skipQuotaFetch {
+			if fast, ok := GetProfileFullQuotaDetailsFast(profileName, targetModel); ok && fast != nil {
+				details = fast
+			}
 		} else if isQuotaOnly {
 			details, err = fetchSharedQuotaDetails(targetModel)
 		} else {
@@ -1120,8 +1136,8 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 				tokens["group"] = details.GroupName
 			}
 			setQuotaTierTokens(tokens, "quota_5h", quota5hStr, pct5h)
-		} else if err != nil || details == nil {
-			// Details unavailable (fetch failed): preserve existing 5H tokens to prevent flicker
+		} else if isSameProfile && (err != nil || details == nil) {
+			// Details unavailable (fetch failed on same profile): preserve existing 5H tokens to prevent flicker
 			hasExisting5H := false
 			if target.Tokens != nil {
 				for _, k := range quotaTierKeys {
@@ -1138,7 +1154,7 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 				setQuotaTierTokens(tokens, "quota_5h", "", 0)
 			}
 		} else {
-			// Fresh details available, but model has no 5H bucket: clear stale 5H tokens
+			// Different profile without fresh details, or model has no 5H bucket: clear stale 5H tokens
 			setQuotaTierTokens(tokens, "quota_5h", "", 0)
 		}
 
@@ -1152,8 +1168,8 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 				tokens["group"] = details.GroupName
 			}
 			setQuotaTierTokens(tokens, "quota_week", quotaWkStr, pctWk)
-		} else if err != nil || details == nil {
-			// Details unavailable (fetch failed): preserve existing weekly tokens
+		} else if isSameProfile && (err != nil || details == nil) {
+			// Details unavailable (fetch failed on same profile): preserve existing weekly tokens
 			hasExistingWeekly := false
 			if target.Tokens != nil {
 				for _, k := range quotaTierKeys {
@@ -1167,7 +1183,7 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 				setQuotaTierTokens(tokens, "quota_week", "", 0)
 			}
 		} else {
-			// Fresh details available, but model has no weekly bucket: clear stale weekly tokens
+			// Different profile without fresh details, or model has no weekly bucket: clear stale weekly tokens
 			setQuotaTierTokens(tokens, "quota_week", "", 0)
 		}
 

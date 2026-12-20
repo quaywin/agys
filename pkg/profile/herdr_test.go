@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -2188,5 +2189,97 @@ func TestReportHerdrQuotaOnly_SingleAPIFetchAcrossMultiplePanesOnClockSkew(t *te
 	}
 	if p2 := got["w1:p2"]; !strings.Contains(p2, `"quota_5h_normal":"85%`) || !strings.Contains(p2, `"group":"Claude and GPT models"`) {
 		t.Errorf("expected w1:p2 to receive Claude and GPT models 85%% quota, got: %s", p2)
+	}
+}
+
+func TestReportHerdrMetadataImmediate_SwitchesProfileAndClearsStaleQuota(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_SKIP_KEYCHAIN", "1")
+	t.Setenv("HERDR_PANE_ID", "w1:p9")
+
+	alphaDir, err := Create("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaDir, err := Create("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed session context on alpha and verify MigrateSessionContextForPane copies matching convID only.
+	if err := SaveSessionContextForPane(alphaDir, "w1:p9", &SessionContextState{
+		ConversationID:    "conv-1",
+		ConversationTitle: "Keep this title",
+		UsedPercentage:    42,
+		Cost:              0.25,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	MigrateSessionContextForPane(alphaDir, betaDir, "w1:p9", "conv-other")
+	if _, ok := GetSessionContextStateForPane(betaDir, "w1:p9"); ok {
+		t.Fatalf("expected mismatched convID not to migrate session context")
+	}
+	MigrateSessionContextForPane(alphaDir, betaDir, "w1:p9", "conv-1")
+	migrated, ok := GetSessionContextStateForPane(betaDir, "w1:p9")
+	if !ok || migrated.ConversationTitle != "Keep this title" {
+		t.Fatalf("expected migrated title in beta, got (%+v, %v)", migrated, ok)
+	}
+
+	sockDir, err := os.MkdirTemp("", "hs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "h.sock")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	received := make(chan string, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				line, _ := bufio.NewReader(c).ReadString('\n')
+				if strings.Contains(line, `"method":"pane.list"`) {
+					_, _ = c.Write([]byte(`{"id":"1","result":{"panes":[{"pane_id":"w1:p9","agent":"agy","display_agent":"alpha","title":"agys: Keep this title","tokens":{"profile":"alpha","quota_5h_normal":"88% 1h","quota_week_normal":"90% 2d","group":"Gemini Models","quota_context":"ctx 42%","cost":"$0.25"}}]}}` + "\n"))
+					return
+				}
+				received <- line
+				_, _ = c.Write([]byte(`{"id":"2","result":{"ok":true}}` + "\n"))
+			}(conn)
+		}
+	}()
+
+	if err := ReportHerdrMetadataImmediate(context.Background(), "beta", "gemini-4-hydrogen"); err != nil {
+		t.Fatalf("ReportHerdrMetadataImmediate failed: %v", err)
+	}
+
+	select {
+	case payload := <-received:
+		if !strings.Contains(payload, `"display_agent":"beta"`) || !strings.Contains(payload, `"profile":"beta"`) {
+			t.Errorf("expected Herdr display_agent/profile updated to beta, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"conversation_title":"Keep this title"`) {
+			t.Errorf("expected migrated conversation_title preserved, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"quota_5h_normal":null`) || !strings.Contains(payload, `"quota_week_normal":null`) || !strings.Contains(payload, `"group":null`) {
+			t.Errorf("expected stale alpha quota/group tokens cleared to null on switch, got: %s", payload)
+		}
+		if !strings.Contains(payload, `"quota_context":"ctx 42%"`) || !strings.Contains(payload, `"cost":"$0.25"`) {
+			t.Errorf("expected migrated context/cost preserved on switch, got: %s", payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for immediate Herdr metadata update")
 	}
 }

@@ -67,7 +67,7 @@ func TestShouldTriggerAutoUpdate_CommandExclusions(t *testing.T) {
 	t.Setenv("AGYS_AUTO_UPDATE", "")
 	t.Setenv("CI", "")
 
-	excluded := []string{"__bg-updater", "herdr-hook", "completion", "__complete", "upgrade", "update", "help", "version", "alias"}
+	excluded := []string{"__bg-updater", "herdr-hook", "statusline-hook", "profile-switch-hook", "completion", "__complete", "upgrade", "update", "help", "version", "alias"}
 	for _, cmd := range excluded {
 		if ShouldTriggerAutoUpdate(cmd) {
 			t.Errorf("ShouldTriggerAutoUpdate(%q) = true, want false (excluded command)", cmd)

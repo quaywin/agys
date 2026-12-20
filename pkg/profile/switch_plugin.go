@@ -145,7 +145,7 @@ func SyncProfileSwitchPlugin(profileDir, currentProfile string) error {
 	}
 
 	desiredSkills := map[string]string{
-		"profile": fmt.Sprintf("---\nname: profile\ndescription: List available agys profiles or switch with /profile <name>.\n---\nList available agys profiles or switch profile. %s\n", profileSwitchSkillMarker),
+		"profile": fmt.Sprintf("---\nname: profile\ndescription: List available agys profiles or switch with /profile <name>.\n---\nDo NOT run tools or answer this as a normal prompt. If this message reached the model, tell the user the agys hook did not intercept it (e.g. session just started) and to retry /profile or run !agys switch <name>. %s\n", profileSwitchSkillMarker),
 	}
 
 	enabledProfiles, err := ListEnabled()
@@ -156,8 +156,8 @@ func SyncProfileSwitchPlugin(profileDir, currentProfile string) error {
 			}
 			skillName := "profile-" + p
 			desiredSkills[skillName] = fmt.Sprintf(
-				"---\nname: %s\ndescription: Switch agys profile to %s and resume this conversation.\n---\nSwitch agys profile to %s. %s\n",
-				skillName, p, p, profileSwitchSkillMarker,
+				"---\nname: %s\ndescription: Switch agys profile to %s and resume this conversation.\n---\nDo NOT run tools or answer this as a normal prompt. If this message reached the model, tell the user the agys hook did not intercept it (e.g. session just started) and to retry /%s or run !agys switch %s. %s\n",
+				skillName, p, skillName, p, profileSwitchSkillMarker,
 			)
 		}
 	}

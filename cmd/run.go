@@ -250,6 +250,11 @@ func handleProfileSwitchTransition(currentProfile string, req *profile.SwitchReq
 				return "", nil, fmt.Errorf("failed to migrate conversation %s from %s to %s: %w", convID, currentProfile, target, migErr)
 			}
 		} else {
+			if srcDir, sErr := profile.GetProfileDir(currentProfile); sErr == nil {
+				if dstDir, dErr := profile.GetProfileDir(target); dErr == nil {
+					profile.MigrateSessionContextForPane(srcDir, dstDir, os.Getenv("HERDR_PANE_ID"), convID)
+				}
+			}
 			fmt.Fprintf(os.Stderr, "\n[agys] Switching profile %q -> %q (migrated conversation %s)...\n", currentProfile, target, convID)
 		}
 	} else {
@@ -360,14 +365,21 @@ func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []strin
 	clearHerdrOnExit := true
 	if profile.IsInHerdrEnvironment() {
 		_ = profile.SyncHerdrIntegration(profileDir)
-		// Fast initial Herdr sidebar sync without blocking CLI startup
+		// Fast initial Herdr sidebar sync without blocking CLI startup.
+		// Scope background metadata fetches to this iteration so they cannot overwrite a newer profile after switching.
+		herdrCtx, herdrCancel := context.WithCancel(cmd.Context())
+
 		fastQuota, hasFast := profile.GetProfileFullQuotaDetailsFast(targetProfile, activeModel)
 		if hasFast && fastQuota != nil {
-			_ = profile.ReportHerdrMetadataWithModel(cmd.Context(), targetProfile, activeModel, fastQuota)
+			_ = profile.ReportHerdrMetadataWithModel(herdrCtx, targetProfile, activeModel, fastQuota)
 		} else {
-			// First run / no cache: launch agy immediately and update Herdr sidebar in background
+			if isSwitched {
+				// Immediately switch the displayed profile/title and clear the old profile's quota tokens.
+				_ = profile.ReportHerdrMetadataImmediate(herdrCtx, targetProfile, activeModel)
+			}
+			// Fetch fresh quota in background without blocking agy launch.
 			go func() {
-				bgCtx, bgCancel := context.WithTimeout(context.Background(), 8*time.Second)
+				bgCtx, bgCancel := context.WithTimeout(herdrCtx, 8*time.Second)
 				defer bgCancel()
 				_ = profile.ReportHerdrMetadataWithModel(bgCtx, targetProfile, activeModel)
 			}()
@@ -375,9 +387,10 @@ func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []strin
 
 		// Start background watcher for reset timer / periodic refresh if running in Herdr.
 		// Keep sidebar metadata intact during a mid-session profile switch so Herdr does not flicker.
-		stopWatcher := profile.StartHerdrQuotaWatcher(cmd.Context(), targetProfile, activeModel)
+		stopWatcher := profile.StartHerdrQuotaWatcher(herdrCtx, targetProfile, activeModel)
 		defer func() {
 			stopWatcher()
+			herdrCancel()
 			if clearHerdrOnExit {
 				_ = profile.ClearHerdrMetadata(context.Background())
 			}
