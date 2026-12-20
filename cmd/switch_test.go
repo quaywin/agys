@@ -48,7 +48,7 @@ func TestHandleProfileSwitchTransition_MigratesAndPreservesFlags(t *testing.T) {
 		tempHome,
 		"",
 		time.Now().Add(-time.Minute),
-		[]string{"-c", "-i", "initial prompt", "--model", "gemini-4-neon", "--", "positional prompt"},
+		[]string{"-c", "-i", "initial prompt", "--model", "gemini-4-neon", "--effort=xhigh", "--sandbox", "--", "positional prompt"},
 	)
 	if err != nil {
 		t.Fatalf("handleProfileSwitchTransition failed: %v", err)
@@ -57,8 +57,10 @@ func TestHandleProfileSwitchTransition_MigratesAndPreservesFlags(t *testing.T) {
 		t.Errorf("expected nextProf=personal, got %q", nextProf)
 	}
 	joined := strings.Join(nextArgs, " ")
-	if !strings.Contains(joined, "--conversation="+convID) || !strings.Contains(joined, "--model gemini-4-neon") ||
-		strings.Contains(joined, " -c") || strings.Contains(joined, "-i") || strings.Contains(joined, "initial prompt") || strings.Contains(joined, "positional prompt") {
+	if !strings.Contains(joined, "--conversation="+convID) || !strings.Contains(joined, "--sandbox") ||
+		strings.Contains(joined, " -c") || strings.Contains(joined, "-i") || strings.Contains(joined, "initial prompt") ||
+		strings.Contains(joined, "--model") || strings.Contains(joined, "gemini-4-neon") || strings.Contains(joined, "--effort") ||
+		strings.Contains(joined, "positional prompt") {
 		t.Errorf("unexpected nextArgs: %v", nextArgs)
 	}
 	if _, err := os.Stat(filepath.Join(dstDir, ".gemini", "antigravity-cli", "brain", convID)); err != nil {

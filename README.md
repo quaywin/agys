@@ -7,16 +7,17 @@
 
 > **Zero-Collision Multi-Account Orchestration for Antigravity & Herdr — Powered by Dynamic `$HOME` Sandboxing.**
 
-`agys` (Antigravity Switcher) is a pure Go CLI utility that isolates and orchestrates multi-account profiles across the entire Google Antigravity ecosystem — supporting **Herdr Multi-Agent Workspaces**, **Antigravity CLI (`agy`)**, **Antigravity IDE**, **ACP Editors (Zed, JetBrains, Neovim)**, **Antigravity 2.0 Desktop App (GUI)**, and **Antigravity Remote Control**.
+`agys` is a pure Go CLI utility that isolates and orchestrates multi-account profiles across the Google Antigravity ecosystem — **Herdr**, **Antigravity CLI (`agy`)**, **Antigravity IDE**, **ACP Editors (Zed, JetBrains, Neovim)**, **Antigravity 2.0 Desktop App (GUI)**, **Remote Control**, and **SSH**.
 
-> [!NOTE]
-> Each profile is strictly sandboxed under `~/.agys/profiles/<profile_name>/`. Dynamic `$HOME` routing guarantees zero auth token bleed, separate configs, isolated quota tracking, and conflict-free multi-pane agent swarms.
+Each profile is strictly sandboxed under `~/.agys/profiles/<profile_name>/`, guaranteeing zero auth token bleed, separate configs, isolated quota tracking, and conflict-free multi-pane agent swarms.
+
+**Contents:** [Herdr Spotlight](#-herdr-multi-agent-workspace-spotlight) · [Surfaces](#-supported-surfaces) · [Install](#installation) · [Core CLI](#-core-cli-workflow) · [Ecosystem Surfaces](#-ecosystem-surfaces) · [Management](#-management--utilities) · [Layout](#-directory--configuration-layout) · [CLI Reference](#-complete-cli-reference) · [Architecture](#-architecture)
 
 ---
 
 ## ⚡ Herdr Multi-Agent Workspace Spotlight
 
-`agys` provides first-class, zero-dependency integration and an official [Herdr Plugin](https://herdr.dev/docs/plugins/) designed for power developers running parallel agent swarms.
+`agys` ships first-class, zero-dependency integration and an official [Herdr Plugin](https://herdr.dev/docs/plugins/) for parallel agent swarms.
 
 <p align="center">
   <img src="assets/herdr_sidebar.png" alt="Herdr Multi-Agent Sidebar with agys 3-Row Telemetry" width="360" />
@@ -30,73 +31,47 @@
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### 🎯 Why Herdr Users Love `agys`
-- 🛡️ **Per-Pane Sandboxing**: Run 10+ Herdr panes with different Google accounts simultaneously without session collision or auth token bleed.
-- 🎨 **3-Row High-Contrast Sidebar**: Real-time project name, active profile (cyan bold), active conversation title (light blue), and dual 5H & Weekly quotas with reset ETAs (green/yellow/red/purple).
-- ⚡ **Hybrid Telemetry (0ms + 60s Watcher)**:
-  - **Turn-by-Turn Push (0ms)**: Captures active conversation title, context window %, and model switches instantly via Antigravity `statusLine` hook streaming.
-  - **Passive Polling Watcher (60s)**: Background single-leader file-locked goroutine updates reset countdowns and auto-recovers quotas upon 5h reset.
-- 🏷️ **Live Pane & Tab Titles**: Displays the active conversation title (`agys: <conversation_title>`) or profile context (`agys: <profile>`).
-- 🚀 **100% Pure Go**: Native binary execution — zero Python, pip, shims, or wrapper overhead.
-
-### 🔌 Quick Herdr Setup
-
-Install the Herdr Plugin (the 3-row sidebar layout and telemetry are configured **100% automatically**):
+- **Per-Pane Sandboxing**: Run 10+ Herdr panes with different Google accounts simultaneously without session collisions.
+- **3-Row Sidebar & Live Titles**: Displays project, active profile, conversation title, and dual 5H & Weekly quotas with reset ETAs (`agys: <conversation_title>` on pane/tab titles).
+- **Hybrid Telemetry (0ms + 60s)**: Turn-by-turn push via `statusLine` hook plus a single-leader file-locked 60s polling watcher for countdowns and quota recovery.
 
 ```bash
-# Install Herdr Plugin from Marketplace (or link locally)
 herdr plugin install quaywin/agys
 # or: herdr plugin link /path/to/agys
 ```
 
 > [!TIP]
-> **Zero Manual Configuration**: Even without installing the plugin, simply launching `agys run <profile>` in any Herdr pane will automatically detect the environment and configure the 3-row sidebar layout on the fly!
+> **Zero Manual Setup**: Launching `agys run <profile>` inside any Herdr pane automatically detects the environment and configures the 3-row sidebar layout on the fly.
 
 ---
 
-## 🌐 Supported Antigravity Surfaces
+## 🌐 Supported Surfaces
 
-| Surface | Command | Mechanism | Highlights |
+| Surface | Command | Isolation | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Herdr Multi-Agent** | `agys run <profile>` | Socket RPC & Lifecycle Hooks | 3-row sidebar telemetry, conversation titles, 0ms `statusLine` hook, per-pane isolation |
-| **Antigravity CLI (`agy`)** | `agys run <profile>` | `$HOME` Override | Isolated terminal sessions, real-time 5h/weekly quota tracking, auto-failover, session resume |
-| **Antigravity IDE** | `agys ide <profile>` | `--user-data-dir` | Parallel multi-window IDE sessions, independent logged-in accounts, smart auto-selection |
-| **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | Locked Proxy (`<profile>`) / Multiplexing Proxy (`auto`) | Locked `<profile>` prevents IDE override & hibernates idle backends (30m); `auto` adds Profile/Quota dropdown & Quota Fallback |
-| **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain Sync | macOS Keychain OAuth sync, process cleanup, confirmation prompts, auto-seeding |
-| **Antigravity Remote** | `agys remote <profile>` | Detached Daemon / Cloud Relay | Headless daemon, auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
-| **Remote Server (SSH)** | `agys ssh <host>` | SSH API Reverse Tunnel | 0.1s token sync, remote agent auto-bootstrap, datacenter IP geo-block bypass |
+| **Herdr Multi-Agent** | `agys run <profile>` | Socket RPC & Hooks | 3-row sidebar telemetry, conversation titles, 0ms `statusLine` hook |
+| **Antigravity CLI (`agy`)** | `agys run <profile>` | `$HOME` override | Mid-session `/profile-<name>` switching, 5h/weekly quota tracking, auto-failover |
+| **Antigravity IDE** | `agys ide <profile>` | `--user-data-dir` | Parallel multi-window sessions, independent accounts, smart auto-selection |
+| **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | JSON-RPC Proxy | Locked `<profile>` with 30m idle hibernation; `auto` adds inline Profile/Quota dropdown & fallback |
+| **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain sync | Keychain OAuth sync, clean restart prompts, auto-seeding |
+| **Antigravity Remote** | `agys remote <profile>` | Detached Daemon | Auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
+| **Remote Server (SSH)** | `agys ssh <host>` | SSH Reverse Tunnel | 0.1s token sync, remote bootstrap, datacenter IP geo-block bypass |
 
----
-
-## ✨ Features
-
-- **Dynamic `$HOME` Sandboxing**: Complete environment isolation per profile (`~/.agys/profiles/<profile>/`) with macOS Keychain protection and Linux token sandboxing.
-- **Real-Time 5H & Weekly Quota HUD**: Parallel model quota & plan tier (`Free`, `Pro`, `Pro Trial`, `Ultra`) tracking across all configured accounts.
-- **Smart Auto & Enable/Disable**: Routes `auto` execution to the best 5H Gemini quota respecting custom priorities (`agys priority`), while `agys disable` / `agys enable` pause accounts without deleting credentials.
-- **System Health Doctor (`agys doctor`)**: Audits `agy` binaries, OAuth tokens, Keychain isolation, model discovery, global skills/gitconfig links, and Herdr socket RPC.
-- **Multi-Profile MCP Management (`agys mcp`)**: Register shared (`~/.agys/mcp_shared.json`) or per-profile stdio/HTTP/SSE servers (`add`, `remove`, `list`), health-check with real handshakes (`doctor`), and sync configs (`sync`).
-- **Session History & Resume (`agys resume`)**: Search, filter, and resume past sessions with prompt search (`/`), workspace grouping (`Ctrl+F`), and workspace-aware fallback.
-- **Full Ecosystem Coverage**: Supports `agy` CLI (`run`/`auto`), **Herdr**, **Antigravity IDE** (`ide`), **ACP Editors** (`acp` for Zed/JetBrains/Neovim), **Desktop App GUI** (`gui`), **Remote Control Daemon** (`remote`), **SSH Execution** (`ssh`), **AI Staged Commits** (`commit`), and **Plugin Management** (`plugin`).
-- **Backup, Migration & SSH Sync**: Instant cloning (`agys clone`), archive export/import (`agys export` / `agys import`), and direct SSH profile pulling/mirroring (`agys import --ssh`, `--mirror`, `--no-history`).
-- **Native Pure Go Binary**: Zero CGO or runtime dependencies with shell completions (`agys completion`), aliases (`agys alias`), and atomic self-upgrades (`agys upgrade`).
+**Core differentiators:** dynamic `$HOME` sandboxing · in-session CLI switching (`agy 1.6.1+`) · priority-aware `auto` routing · real-time 5H/Weekly quota HUD · pure Go binary (zero Python/CGO) with atomic self-upgrades and shell completions.
 
 ---
 
 ## Installation
 
-### One-Liner Shell Installer
-
-Install the latest release automatically:
+### One-Liner Installer
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/quaywin/agys/main/install.sh | bash
 ```
 
-The script detects your OS and CPU architecture, fetches the latest GitHub release, and installs `agys` to `$HOME/.local/bin` or `/usr/local/bin`.
+Detects OS/architecture, downloads the latest release, and installs `agys` to `$HOME/.local/bin` or `/usr/local/bin`.
 
-### From Source
-
-If you have Go 1.25+ installed:
+### From Source (Go 1.25+)
 
 ```bash
 git clone https://github.com/quaywin/agys.git
@@ -107,190 +82,123 @@ mv agys ~/.local/bin/
 
 ---
 
-## 🚀 Quick Start & Core Workflows
+## 🚀 Core CLI Workflow
 
-### 1. Add & Authenticate a Profile
-Create a new isolated sandbox and authenticate via `agy`:
+### 1. Add, List & Toggle Profiles
 
 ```bash
+# Create & authenticate isolated sandboxes
 agys add work
 agys add personal
-```
 
-### 2. List Profiles, Status & Plan Tiers (`agys list`)
-Display all configured profiles in a compact table showing their active/disabled status, subscription tier (`Free`, `Pro`, `Pro Trial`, `Ultra`), priority weights, Google Account email, and CLI/IDE config state:
-
-```bash
+# List profiles with status, tier, priority, email, and config state
 agys list
-# Profiles:
-# PROFILE   STATUS            TIER       PRIO  EMAIL                 CONFIG
-# personal  active            Free       5     user.personal@gmail   CLI
-# work      active (default)  Pro Trial  10    user.work@company     CLI, IDE
-# backup    disabled          Pro        0     user.backup@gmail     CLI
+agys list -q        # include compact 5H/Weekly quota summary (skips disabled profiles)
 
-# Or show a compact quota summary directly in list view (skips API calls for disabled profiles):
-agys list -q
-# or: agys ls --quota
-```
-
-### 2b. Enable / Disable Profiles (`agys disable` / `agys enable`)
-Temporarily exclude one or more profiles from `auto` selection, `agys run -a`, `agys quota`, token keepalive, and direct execution (`run`, `ide`, `gui`, `acp`, `remote`, `ssh`, `commit`) without deleting credentials or history:
-
-```bash
-# Disable one or more profiles (also clears default if disabling the current default)
+# Pause/resume profiles without deleting credentials or history
 agys disable backup legacy
-
-# Re-enable profile(s)
 agys enable backup
 ```
 
-### 3. Check Quota HUD (`agys quota`)
-Display remaining 5-hour and weekly model quotas with reset countdown timers across all accounts in parallel:
+### 2. Check Quotas (`agys quota`)
 
 ```bash
-# Check detailed quota for all profiles in parallel
-agys quota
-# or shorthand:
-agys q
-
-# Check quota for a specific profile
-agys quota work
-
-# Output structured JSON for scripts or automation
-agys quota --json
+agys quota          # all profiles in parallel (shorthand: agys q)
+agys quota work     # single profile
+agys quota --json   # structured JSON output
 ```
 
-### 4. Set Default Profile & Auto Selection
-Set a default active profile or enable intelligent quota-based auto selection:
+### 3. Default Profile, Auto Routing & Priorities
 
 ```bash
-# Set a fixed default profile
-agys use work
+agys use work                  # fixed default profile
+agys use auto                  # pick best 5h Gemini quota dynamically
+agys use                       # show current default
+agys use --unset               # clear default
 
-# Enable auto mode (dynamically picks profile with best 5h Gemini quota)
-agys use auto
-
-# View current default setting
-agys use
-
-# Clear default profile
-agys use --unset
-
-# Configure custom profile priorities (higher number = higher priority)
-agys priority set work 10
+agys priority set work 10      # higher number = higher priority
 agys priority set personal 5
 agys priority list
 ```
 
-> **How Auto Selection Works**: `agys` evaluates profiles starting from the highest priority. If a high-priority profile has **>= 50% 5h quota**, it is selected. If its quota drops below 50%, `agys` falls back to a lower-priority profile that has >= 50% quota. If all profiles are below 50%, `agys` selects the profile with the highest remaining 5h quota overall.
+> **Auto Selection**: Evaluates enabled profiles from highest priority. Picks the first profile with **>= 50% 5h quota**; if all are below 50%, picks the highest remaining 5h quota overall.
 
-### 5. Run Commands Under a Profile
-Execute any `agy` command isolated to a specific profile, your default profile, or sequentially across all profiles:
+### 4. Run & Switch Mid-Session (`agys run` / `agys switch`)
 
 ```bash
-# Run command with an explicit profile
-agys run work -- status
-
-# Run command using default profile (or auto mode if set via `agys use auto`)
-agys run -- status
-
-# Execute using auto profile directly
-agys auto -- status
-
-# Execute sequentially across ALL active profiles
-agys run --all -- status
-# or using shorthand (-a):
-agys run -a -- status
-
-# Disable statusline footer and hook for maximum performance
+agys run work -- status               # explicit profile
+agys run -- status                    # default profile (or auto if `agys use auto`)
+agys auto -- status                   # force auto selection
+agys run -a -- status                 # run sequentially across all enabled profiles (`--all`)
 agys run work --no-statusline -- status
+agys run work --no-profile-switch     # disable auto-injected /profile* switcher for this session
 ```
 
-> **Model Aliases & Defaults**: `agys run` resolves explicit model aliases (`auto`, `latest`, `flash`, `hydrogen`, `pro`) and normalizes `-m` to `--model` without force-injecting `--model` or `--effort`, allowing `agy` to use its own server/settings defaults unless overridden explicitly (`-m / --model` or `--effort`). Explicit selections are persisted to the profile automatically.
+> **Model Aliases**: `agys run` resolves explicit aliases (`auto`, `latest`, `flash`, `hydrogen`, `pro`) and normalizes `-m` to `--model` without force-injecting defaults, letting `agy` use its own settings/server defaults unless overridden (`-m/--model`, `--effort`).
 
-### 6. Search & Resume Conversation Sessions (`agys resume`)
-List and resume previous conversation sessions by project and profile with interactive prompt search (`/`), workspace grouping (`Ctrl+F`), preserved CLI flags, and workspace-aware fallback:
+#### In-Session Profile Switching (CLI-only, `agy 1.6.1+`)
+
+Inside an active interactive `agys run` session:
+- **`/profile`** — list enabled profiles (with `(current)` marker).
+- **`/profile <name>`** or **`/profile-<name>`** (autocompleted in `/`) — switch directly.
+- **`!agys switch <name>`** — shell-mode fallback.
+
+`agys` blocks the prompt before calling the model (**0 tokens**), cleanly exits the old `agy` process, migrates the conversation (brain, SQLite DB, annotations, summary, history), and resumes `--conversation=<id>` in the same pane and working directory while dropping `-i`/positional prompts so nothing is re-sent.
+
+- **CLI-only isolation**: The managed plugin (`~/.gemini/config/plugins/agys-profile-switch/`) is hooks-only (no skills). `/profile` and `/profile-<name>` skills live in `~/.gemini/antigravity-cli/skills/`, which Antigravity GUI and IDE do not read. Matching `/profile*` prompts outside `agys run` (GUI, ACP, plain `agy`) are safely denied instead of sent to the model.
+- **Opt-out**: Pass `--no-profile-switch` or set `AGYS_NO_PROFILE_SWITCH=1`.
+- **Caveat**: Switching restarts the `agy` process, so any active background commands, subagents, or timers in the old process stop.
+
+### 5. Search & Resume Sessions (`agys resume`)
 
 ```bash
-# List recent sessions for current project and prompt to choose interactively
-# (Press '/' in the menu to filter by keyword, or 'Ctrl+F' to toggle grouped workspace view)
-agys resume
-
-# Resume a specific session directly by index number
-agys resume 1
-
-# List sessions across ALL projects and profiles
-agys resume --all
-# or shorthand:
-agys resume -a
-
-# Filter sessions by project name or profile
-agys resume --project my-project
-agys resume --profile work
-
-# Output sessions as JSON
+agys resume                      # interactive picker for current project ('/' search, Ctrl+F group)
+agys resume 1                    # resume directly by index
+agys resume --all                # across all projects and profiles (`-a`)
+agys resume --project my-app --profile work
 agys resume --json
 ```
 
 > [!TIP]
-> **Workspace-Aware Continue**: When executing `agys run -c`, `agys` automatically prioritizes the latest conversation belonging to the **current directory / workspace** before falling back to globally active sessions, matching Antigravity CLI 1.2.1 parity.
+> **Workspace-Aware Continue**: `agys run -c` prioritizes the latest conversation for the **current working directory** before falling back to globally active sessions.
 
 ---
 
-## 🖥️ Ecosystem Surfaces & Integrations
+## 🖥️ Ecosystem Surfaces
 
-### 7. Standalone Antigravity IDE (`agys ide`)
-Launch the standalone Antigravity IDE isolated to any profile with dedicated `--user-data-dir` storage. Run **multiple IDE windows in parallel** logged into different Google accounts simultaneously:
+### Antigravity IDE (`agys ide`)
+
+Launch parallel IDE windows isolated via `--user-data-dir` (`~/.agys/profiles/<profile>/ide-data/`). On macOS it opens `/Applications/Antigravity IDE.app`; on Linux it detects `antigravity`, `antigravity-ide`, or `code` in `$PATH`.
 
 ```bash
-# Launch Antigravity IDE using default or auto profile
 agys ide
-
-# Launch Antigravity IDE for a specific profile
-agys ide work
-
-# Open a specific project directory in Antigravity IDE
-agys ide work /path/to/my-project
-
-# Auto-select profile with best quota and launch IDE
-agys ide auto /path/to/my-project
+agys ide work /path/to/project
+agys ide auto /path/to/project
 ```
 
-> **Cross-Platform Support**: On macOS, `agys ide` launches `/Applications/Antigravity IDE.app`. On Linux, it automatically detects `antigravity`, `antigravity-ide`, or `code` binaries from `$PATH` and launches with profile `--user-data-dir`.
+Log in once per profile on first launch; sessions persist independently across windows.
 
-> **First-Time Setup**: When launching `agys ide <profile>` for the first time, log in once via the IDE prompt. The IDE permanently saves that profile's session in `~/.agys/profiles/<profile>/ide-data/`, enabling instant multi-window launches.
+### ACP Editors (`agys acp`)
 
-### 8. Agent Client Protocol Server (`agys acp`)
-Start the **Agent Client Protocol (ACP)** stdio JSON-RPC multiplexing proxy to integrate Antigravity directly into modern code editors and IDEs (such as **Zed**, **JetBrains AI Assistant**, **Neovim** via `avante.nvim` / `CodeCompanion.nvim`, etc.).
+Stdio JSON-RPC multiplexing proxy for **Zed**, **JetBrains AI Assistant**, **Neovim** (`avante.nvim`, `CodeCompanion.nvim`), and other ACP clients:
 
-#### Key ACP Proxy Capabilities
-* **Inline Profile & Live Quota Selector (`agys_profile`)**: Promotes the active profile selector directly to an inline composer slot (demoting backend `thought_level` to `_thought_level` in Agent Options) with live **5H & Weekly quota percentages and compact reset countdowns** (including `agy usage` fallback for Pro accounts).
-* **Dynamic Auto Selection & Fast Startup**: `agys acp auto` resolves the best-quota profile via fresh local cache (`SelectBestProfileFast`) with a 30s auto-resolve cache and persists static `initialize` responses in `~/.agys/acp_init_cache.json` for instant editor startup.
-* **Thread-Level Agent Options**:
-  * **Auto-Approve (`agys_auto_approve`)**: Toggle automatic approval of `session/request_permission` tool prompts per thread (`on`/`off`).
-  * **Quota Fallback (`agys_quota_fallback`)**: Automatically migrate the conversation to the highest-quota profile and retry once when a turn hits a quota or rate-limit error.
-* **Lazy Async Switching & Crash Recovery**: Profile switches return immediately (`⏳` / `⚠️` indicators) while the target backend initializes and migrates history in the background; crashed backend processes auto-recover and resume the active session.
-* **Cross-Profile Thread History & Cleanup**: Aggregates `session/list` across all enabled profiles, supports `session/load`, `session/resume`, and `session/fork` (automatically migrating conversations on mid-thread profile switches), and prunes empty draft threads.
-* **Locked Explicit Profile & Idle Hibernation**: Running `agys acp <profile>` (or bare `agys acp` when `agys use <profile>` is set) locks the proxy to that single profile—omitting `agys_profile`/`agys_quota_fallback` so editors cannot override it—while keeping cached `initialize`, disk `session/list`, and **automatic idle backend hibernation** after 30 minutes of inactivity (configurable via `AGYS_ACP_IDLE_TIMEOUT`, or `0` to disable), transparently resuming via `session/resume` on the next prompt.
-* **Direct Bypass**: Pass `--direct` or `--no-proxy` to bypass the proxy completely and talk directly to `agy acp`.
+- **Inline Profile & Quota Selector (`agys_profile`)**: Live 5H/Weekly quota percentages and reset countdowns (with `agy usage` fallback); demotes `thought_level` to `_thought_level`.
+- **Fast Startup & Auto Mode**: `agys acp auto` picks the best profile from fresh local cache (`30s` resolve cache) and caches static `initialize` responses in `~/.agys/acp_init_cache.json`.
+- **Per-Thread Options**: `agys_auto_approve` (`on`/`off`) and `agys_quota_fallback` (auto-migrate to highest-quota profile and retry once on quota/rate-limit errors).
+- **Async Switching & History**: Instant lazy switches (`⏳`/`⚠️`), crash auto-recovery, cross-profile `session/list` / `load` / `resume` / `fork`, and empty-draft pruning.
+- **Locked Profile & Hibernation**: `agys acp <profile>` locks to that profile (no switcher UI) and hibernates idle backends after 30 minutes (`AGYS_ACP_IDLE_TIMEOUT`, `0` to disable). Pass `--direct` or `--no-proxy` to bypass the proxy.
 
 ```bash
-# Start ACP stdio server with auto quota profile selection + Profile/Quota dropdown (recommended for IDEs)
 agys acp auto
-
-# Start ACP server locked to a specific profile (cached startup + 30m idle hibernation, no profile switching)
 agys acp work
-
-# Pass ACP flags directly (e.g. auto-approve tool execution permissions)
 agys acp auto --dangerously-skip-permissions
-
-# Bypass the ACP proxy completely and connect directly to agy acp
 agys acp work --direct
 ```
 
-#### Editor Configuration Examples
+<details>
+<summary>Editor configuration examples (Zed / JetBrains)</summary>
 
-##### Zed (`~/.config/zed/settings.json`)
+**Zed** (`~/.config/zed/settings.json`):
 ```json
 {
   "agent_servers": {
@@ -303,260 +211,139 @@ agys acp work --direct
 }
 ```
 
-##### JetBrains IDEs (IntelliJ, WebStorm, PyCharm, GoLand)
-Go to `Settings | Tools | AI Assistant | Agents` -> Add External ACP Agent:
-* **Command**: `agys`
-* **Arguments**: `acp auto`
+**JetBrains IDEs**: `Settings | Tools | AI Assistant | Agents` → Add External ACP Agent with command `agys` and arguments `acp auto`.
 
----
+</details>
 
-### 9. Antigravity Desktop App GUI (`agys gui`)
-Launch the Antigravity 2.0 Desktop App GUI with isolated profile settings and automatic macOS Keychain OAuth token synchronization:
+### Antigravity 2.0 GUI (`agys gui`, macOS)
+
+Syncs the profile's OAuth token into macOS Keychain, restarts Antigravity Desktop App cleanly, and isolates `HOME=<profileDir>`:
 
 ```bash
-# Launch GUI for default or auto profile
 agys gui
-
-# Launch GUI for a specific profile
 agys gui work
-
-# Force restart GUI without interactive confirmation prompt
-agys gui work --force
+agys gui work --force   # skip restart confirmation
 ```
 
-### 10. Headless Remote Control Daemon (`agys remote`)
-Launch and manage background Antigravity Remote Control daemons across profiles without occupying your terminal. Supports auto-port collision resolution, credential sync, and web/cloud portal access (`antigravity.google`):
+### Remote Control Daemon (`agys remote`)
+
+Manage detached background Remote Control daemons with automatic port collision resolution and cloud portal access (`antigravity.google`):
 
 ```bash
-# Start background Remote Control daemon for default or auto profile
 agys remote
-
-# Start daemon for a specific profile on custom port
 agys remote start work --port 4400 --name "my-macbook"
-
-# View all active daemons, ports, URLs, and uptime
-agys remote status
-# or: agys remote ls
-
-# Follow daemon output logs
+agys remote status      # alias: ls
 agys remote logs work -f
-
-# Restart or stop daemons
 agys remote restart work
-agys remote stop work
-agys remote stop --all
+agys remote stop work   # or --all
 ```
 
-### 11. Remote SSH Execution & Geo-Bypass (`agys ssh`)
-Run `agy` natively on any remote Linux server over SSH using local profile credentials:
+### Remote SSH Execution (`agys ssh`)
+
+Run `agy` natively on a remote Linux host using local credentials (0.1s sync) with an SSH reverse tunnel (`-R <port>`) for API geo-block bypass and clean `exec` teardown on disconnect:
 
 ```bash
-# Connect to remote server using default or auto profile
 agys ssh user@remote-server
-
-# Connect to a remote project folder using a specific profile
 agys ssh user@remote-server /var/www/myproject work
-
-# Pass extra agy flags directly
 agys ssh user@remote-server /var/www/myproject work -- --dangerously-skip-permissions
 ```
 
-* **Instant Credential Sync**: Syncs local OAuth tokens in 0.1s without remote login.
-* **Geo-Block Bypass**: Tunnels Gemini API calls through an SSH reverse tunnel (`-R <port>`) back to your local machine, allowing full access from datacenter IPs.
-* **Zero Orphan Processes**: Direct process replacement (`exec`) cleanly terminates remote processes upon SSH disconnect.
+### AI Staged Git Commit (`agys commit`)
 
-### 12. AI-Powered Staged Git Commit (`agys commit`)
-Inspect staged git changes with AI (auto-selecting the best-quota profile), perform code review checks, and commit with an AI-generated conventional commit message:
+Reviews staged diffs using the best-quota profile (or an explicit one) and drafts a conventional commit message. Defaults to `--effort low` and automatically falls back across efforts/models on `503 No capacity available` or timeout:
 
 ```bash
-# Auto-select best profile, review staged code, generate commit message, and prompt for confirmation
 agys commit
-
-# Use a specific profile to check staged code and commit
 agys commit work
-
-# Automatically stage all modified tracked files (-a) and commit with auto-confirmation (-y)
 agys commit -a -y
-
-# Provide custom message while running AI code review check
 agys commit -m "feat(auth): support multi-account token refresh"
-
-# Dry run mode (generates commit message without executing git commit)
 agys commit --dry-run
 ```
 
-> **Automatic Capacity & Effort Fallback**: When `--effort` is not pinned, `agys commit` defaults to `low` for speed and automatically falls back across supported effort levels (`medium` -> `high`) or to the latest discovered Gemini model if a model pool hits `503 No capacity available` or times out.
-
 ---
 
-## ⚙️ Profile & Ecosystem Management
+## ⚙️ Management & Utilities
 
-### 13. Fast Plugin Management (`agys plugin`)
-Install, list, or uninstall `agy` plugins directly with optional `--all` (`-a`) support across all profiles without session overhead:
+### Plugins (`agys plugin`) & MCP (`agys mcp`)
 
 ```bash
-# Install plugin for a specific profile (or current default profile)
+# Plugins (supports --all / -a)
 agys plugin install https://github.com/obra/superpowers work
-
-# Install plugin for ALL active profiles simultaneously
 agys plugin install https://github.com/obra/superpowers --all
-# or shorthand (-a):
-agys plugin install https://github.com/obra/superpowers -a
-
-# List installed plugins across ALL active profiles
 agys plugin list --all
-
-# Uninstall plugin from ALL active profiles
 agys plugin uninstall superpowers --all
-```
 
-### 14. Multi-Profile MCP Management (`agys mcp`)
-Manage shared (`~/.agys/mcp_shared.json`) and per-profile Model Context Protocol servers, run live handshake health checks, and synchronize `mcp_config.json` across profiles:
-
-```bash
-# Add a stdio or remote HTTP/SSE MCP server to the shared registry (merged into all profiles at launch)
+# Shared (~/.agys/mcp_shared.json) & per-profile MCP servers
 agys mcp add chrome-devtools -- npx -y chrome-devtools-mcp@latest
 agys mcp add linear --url https://mcp.linear.app/sse --header "Authorization: Bearer TOKEN"
-
-# Add directly to a specific profile (-p) or all profiles (-a)
 agys mcp add sqlite -p work -- uvx mcp-server-sqlite --db-path ./data.db
-
-# List MCP servers (shared registry + effective profile config, or across all profiles)
-agys mcp list
 agys mcp list --all
-
-# Probe configured MCP servers with a real initialize + tools/list handshake
-agys mcp doctor
-agys mcp doctor --all
-
-# Remove a server from shared registry or specific profile(s)
-agys mcp remove chrome-devtools
-
-# Synchronize mcp_config.json from a source profile to target profile(s)
-agys mcp sync work personal
+agys mcp doctor --all    # real initialize + tools/list handshake probe
 agys mcp sync work --all
+agys mcp remove chrome-devtools
 ```
 
-### 15. System Environment Health Check (`agys doctor`)
-Perform a comprehensive diagnostic audit of the entire Antigravity & Herdr environment:
+### Health Doctor (`agys doctor`) & Model Discovery (`agys models`)
 
 ```bash
-# Run full environment health check
-agys doctor
-# or alias:
-agys health
+agys doctor              # alias: health — audits agy binary, tokens, Keychain, models, Herdr RPC
+agys models              # show detected Flash, Pro, and Gemini 4+ (Hydrogen/Carbon/Neon/Argon) models
+agys models --refresh    # force refresh (`-r`)
 ```
 
-* 🩺 **Binary Audit**: Detects `agy` installation path, reports installed version, and compares against the latest GitHub release.
-* 🔑 **Credential & Token Health**: Checks OAuth token validity, remaining lifetime, and auto-refresh readiness for all profiles.
-* 🛡️ **macOS Keychain & Sandboxing**: Verifies that profile Keychain symlinks and token isolation are intact.
-* ⚡ **Model Discovery**: Validates cached Flash, Gemini 4 Flagship (`gemini-4-hydrogen`), Pro models, and supported effort levels.
-* 📡 **Herdr Connectivity**: Verifies active pane context and test-pings UNIX domain socket RPC when running inside Herdr.
-
-### 16. Profile Utilities: Clone, Export, Import & SSH Sync, Rename, Delete
+### Clone, Export, Import/SSH Mirror, Rename & Delete
 
 ```bash
-# Duplicate an existing profile (credentials and config)
-agys clone work work-copy
-# or alias: agys cp work work-copy
-
-# Export profile(s) to a compressed archive
+agys clone work work-copy                          # alias: cp
 agys export work -o work_profile.tar.gz
 agys export --all -o all_profiles.tar.gz
-
-# Import profile(s) from a local archive
 agys import work_profile.tar.gz
 agys import all_profiles.tar.gz --all --force
 
-# Pull & sync all profiles + global configs (mcp_shared, priorities, disabled, current) directly over SSH
+# Pull & sync profiles + global configs over SSH (excludes caches/lockfiles/host symlinks)
 agys import --ssh user@remote-host --all --force
-
-# Mirror remote host state (also prunes local profiles & global configs absent on remote) and skip chat history
 agys import --ssh user@remote-host --all --force --mirror --no-history
-
-# Pull a single profile from a remote SSH host (optionally renaming locally or specifying --remote-dir)
 agys import --ssh user@remote-host work local-work --remote-dir ~/.agys
 
-# Rename a profile directory
-agys rename work company
-# or alias: agys mv work company
-
-# Delete a profile directory
-agys delete work --force
-# or alias: agys rm work --force
+agys rename work company                           # alias: mv
+agys delete work --force                           # alias: rm
 ```
 
-> **SSH Import & Mirroring**: `agys import --ssh` streams profiles over tar-over-SSH while automatically excluding caches, lockfiles, and host-specific symlinks, then re-links local `~/.agents/skills` and `.gitconfig`. Using `--no-history` skips conversation transcripts and brain artifacts; `--mirror` (with `--ssh --all --force`) prunes local profiles and global configs missing on the remote host.
-
-### 17. Shell Aliases & Auto-Completions
+### Aliases, Completions & Self-Upgrade
 
 ```bash
-# Generate shell aliases for configured profiles (e.g. alias agy-work="agys run work --")
-eval "$(agys alias)"
+eval "$(agys alias)"                  # generates aliases like agy-work="agys run work --"
+source <(agys completion zsh)         # bash | zsh | fish | powershell
 
-# Enable tab-completions in Zsh / Bash / Fish
-source <(agys completion zsh)
-source <(agys completion bash)
-```
-
-### 18. Self-Upgrade & Background Auto-Updater (`agys upgrade`)
-
-`agys` includes an **automatic silent background updater** modeled directly after `agy`'s internal architecture:
-- **Fast-Path Throttling**: Checks `last_check.timestamp` (<0.1ms overhead) on everyday commands with a 6-hour interval.
-- **Detached Worker**: Runs asynchronously in the background (`Setsid`) with zero blocking or delay to user commands.
-- **Atomic POSIX Swap & Code Signing**: Safely installs new releases on macOS/Linux using atomic rename and pre-swap `codesign`, preventing kernel SIGKILL on active sessions.
-- **Notification**: When an update completes in the background, a subtle message is displayed once on the next terminal command.
-- **Safety Guards**: Automatically disabled in CI environments (`CI=true`), when local dev builds (`-dev`) are detected, and during sensitive loops like `agys herdr-hook` or tab completion.
-
-```bash
-# Upgrade agys CLI to latest release manually
-agys upgrade
-# or alias: agys update
-
-# Check if an update is available without installing
+agys upgrade                          # alias: update
 agys upgrade --check
-
-# Reinstall or force upgrade to latest release
 agys upgrade --force
 ```
 
-#### Environment Variables for Auto-Updater:
-- `AGYS_NO_AUTO_UPDATE=1` or `AGYS_AUTO_UPDATE=off`: Disable background auto-updates completely.
-- `AGYS_UPDATE_INTERVAL=12h`: Override default check interval (default: `6h`).
-- `AGYS_DEBUG=1`: Log background updater activity to `~/.agys/updater/updater.log`.
-
-### 19. AI Model Discovery & Auto-Detection (`agys models`)
-
-`agys` automatically discovers available models and supported reasoning effort levels (`low`, `medium`, `high`, `xhigh`, `max`) directly from `agy` — including **Gemini 4 Hydrogen (`gemini-4-hydrogen`)** and the Gemini Flash series — without requiring code updates when Google releases new versions:
-
-```bash
-# Display detected highest Flash & Flagship/Hydrogen models, supported efforts, and cached models
-agys models
-
-# Force an immediate refresh from agy CLI
-agys models --refresh # or -r
-```
+Background auto-updates check every 6 hours asynchronously (disabled in CI, `-dev` builds, hooks, and completions) using atomic POSIX swap and `codesign`. Env overrides: `AGYS_NO_AUTO_UPDATE=1` / `AGYS_AUTO_UPDATE=off`, `AGYS_UPDATE_INTERVAL=12h`, `AGYS_DEBUG=1`.
 
 ---
 
 ## 📁 Directory & Configuration Layout
 
-`agys` stores all data under `~/.agys/` by default (configurable via the `AGYS_DIR` environment variable):
+Stored under `~/.agys/` by default (override with `AGYS_DIR`):
 
 ```text
 ~/.agys/
-├── acp_init_cache.json      # Cached static ACP initialize responses across proxy startups
-├── current                  # Active default profile setting (created by `agys use`)
-├── disabled.json            # Disabled profile states (managed by `agys disable` / `agys enable`)
-├── mcp_shared.json          # Shared MCP server registry synced across profiles
-├── models_cache.json        # Cached discovered AI models and supported efforts
-├── priorities.json          # Configured profile priorities (created by `agys priority set`)
-└── profiles/                # Base directory storing isolated sandboxes
-    ├── work/                # Isolated HOME directory for profile "work"
-    │   ├── .gemini/         # Antigravity CLI credentials, config, transcript
-    │   ├── tier_cache.json  # Cached subscription tier metadata (6h TTL)
-    │   └── ide-data/        # Antigravity IDE isolated user-data-dir
-    └── personal/            # Isolated HOME directory for profile "personal"
+├── acp_init_cache.json          # Cached static ACP initialize responses
+├── current                      # Active default profile (`agys use`)
+├── disabled.json                # Disabled profile states (`agys disable` / `agys enable`)
+├── mcp_shared.json              # Shared MCP server registry
+├── models_cache.json            # Cached discovered models & supported efforts
+├── priorities.json              # Profile priorities (`agys priority set`)
+├── run/                         # Transient per-session switch request files (auto-cleaned)
+└── profiles/
+    └── work/                    # Isolated HOME for profile "work"
+        ├── .gemini/
+        │   ├── antigravity-cli/skills/            # CLI-only /profile* switcher skills
+        │   └── config/plugins/agys-profile-switch/# Hooks-only UserPromptSubmit plugin
+        ├── tier_cache.json      # Cached subscription tier metadata (6h TTL)
+        └── ide-data/            # Antigravity IDE isolated user-data-dir
 ```
 
 ---
@@ -564,9 +351,6 @@ agys models --refresh # or -r
 ## 📖 Complete CLI Reference
 
 ```text
-agys isolates multi-account profiles across the Google Antigravity ecosystem (CLI, IDE, GUI, Remote)
-and provides native, real-time profile quota tracking (5H & Weekly) and lifecycle hooks for Herdr multi-agent workspaces.
-
 Usage:
   agys [command]
 
@@ -599,6 +383,7 @@ Available Commands:
   resume          List and resume previous conversation sessions by project and profile
   run             Execute agy command with specified profile, auto quota selection, or default profile
   ssh             Execute agys/agy natively on a remote server over SSH at a specific path
+  switch          Switch the active agys session to another profile (run inside agy via !agys switch <profile>)
   upgrade         Upgrade agys CLI to the latest version
   use             Set or display the default active profile
   version         Display version information for agys CLI
@@ -614,26 +399,32 @@ Flags:
 
 ```mermaid
 graph TD
-    UserShell["User Shell / Herdr Pane"] -->|agys run work| AGYS["agys CLI Engine"]
+    UserShell["User Shell / Herdr Pane"] -->|"agys run work"| AGYS["agys CLI Engine"]
 
     subgraph Sandboxing ["Dynamic $HOME Sandboxing"]
-        AGYS -->|Route $HOME| ProfWork["~/.agys/profiles/work/"]
-        AGYS -->|Route $HOME| ProfPersonal["~/.agys/profiles/personal/"]
+        AGYS -->|"Route $HOME"| ProfWork["~/.agys/profiles/work/"]
+        AGYS -->|"Route $HOME"| ProfPersonal["~/.agys/profiles/personal/"]
     end
 
     subgraph Ecosystem ["Antigravity Ecosystem Surfaces"]
-        AGYS -->|Launch CLI| AGYCLI["agy CLI Process"]
-        AGYS -->|JSON-RPC Proxy| AGYACP["ACP Editors (Zed / JetBrains / Neovim)"]
-        AGYS -->|--user-data-dir| AGYIDE["Antigravity IDE"]
-        AGYS -->|Keychain Sync| AGYGUI["Antigravity 2.0 GUI"]
-        AGYS -->|Daemon Manager| AGYRemote["Remote Control Daemon"]
-        AGYS -->|SSH Reverse Tunnel| RemoteHost["Remote Linux Server"]
+        AGYS -->|"Launch + restart loop"| AGYCLI["agy CLI Process"]
+        AGYS -->|"JSON-RPC Proxy"| AGYACP["ACP Editors (Zed / JetBrains / Neovim)"]
+        AGYS -->|"--user-data-dir"| AGYIDE["Antigravity IDE"]
+        AGYS -->|"Keychain Sync"| AGYGUI["Antigravity 2.0 GUI"]
+        AGYS -->|"Daemon Manager"| AGYRemote["Remote Control Daemon"]
+        AGYS -->|"SSH Reverse Tunnel"| RemoteHost["Remote Linux Server"]
+    end
+
+    subgraph MidSession ["CLI Mid-Session Switch"]
+        AGYCLI -->|"UserPromptSubmit hook"| SwitchHook["agys profile-switch-hook"]
+        SwitchHook -->|"AGYS_SWITCH_FILE"| AGYS
+        AGYS -->|"Migrate + resume"| AGYCLI
     end
 
     subgraph HerdrIntegration ["Herdr Multi-Agent Integration"]
-        AGYCLI -->|statusLine Hook 0ms| HerdrSocket["Herdr UNIX Socket"]
-        AGYS -->|Quota Watcher 60s| HerdrSocket
-        HerdrSocket -->|3-Row Telemetry & Titles| HerdrSidebar["Herdr UI & Terminal Panes"]
+        AGYCLI -->|"statusLine Hook 0ms"| HerdrSocket["Herdr UNIX Socket"]
+        AGYS -->|"Quota Watcher 60s"| HerdrSocket
+        HerdrSocket -->|"3-Row Telemetry & Titles"| HerdrSidebar["Herdr UI & Terminal Panes"]
     end
 ```
 

@@ -197,11 +197,13 @@ func filterSwitchPreservedFlags(args []string) []string {
 			break
 		}
 		if strings.HasPrefix(arg, "--conversation=") || strings.HasPrefix(arg, "--resume=") || strings.HasPrefix(arg, "-r=") ||
-			strings.HasPrefix(arg, "--prompt-interactive=") || strings.HasPrefix(arg, "-i=") {
+			strings.HasPrefix(arg, "--prompt-interactive=") || strings.HasPrefix(arg, "-i=") ||
+			strings.HasPrefix(arg, "--model=") || strings.HasPrefix(arg, "-m=") || strings.HasPrefix(arg, "--effort=") {
 			continue
 		}
 		if arg == "--conversation" || arg == "--resume" || arg == "-r" ||
-			arg == "--prompt-interactive" || arg == "-i" {
+			arg == "--prompt-interactive" || arg == "-i" ||
+			arg == "--model" || arg == "-m" || arg == "--effort" {
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++ // skip value
 			}
