@@ -10,6 +10,9 @@ import (
 	"github.com/quaywin/agys/pkg/profile"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
+	"time"
 )
 
 const (
@@ -68,15 +71,20 @@ func AddSharedMcpServer(entry McpServerEntry, overwrite bool) error {
 	if err != nil {
 		return err
 	}
-	topLevel, servers, _, err := loadMcpDocument(path)
-	if err != nil {
-		return err
-	}
-	if _, dup := servers[entry.Name]; dup && !overwrite {
-		return fmt.Errorf("server %q already exists in the shared registry (use --force to overwrite)", entry.Name)
-	}
-	servers[entry.Name] = buildMcpServerFields(entry)
-	return saveMcpDocument(path, topLevel, servers)
+	return profile.WithFileLock(nil, func() error {
+		topLevel, servers, _, loadErr := loadMcpDocument(path)
+		if loadErr != nil {
+			return loadErr
+		}
+		if _, dup := servers[entry.Name]; dup && !overwrite {
+			return fmt.Errorf("server %q already exists in the shared registry (use --force to overwrite)", entry.Name)
+		}
+		servers[entry.Name] = buildMcpServerFields(entry)
+		if saveErr := saveMcpDocument(path, topLevel, servers); saveErr != nil {
+			return saveErr
+		}
+		return setMcpSuppressedLocked(entry.Name, false)
+	})
 }
 
 // RemoveSharedMcpServer removes a server from the shared registry.
@@ -88,15 +96,20 @@ func RemoveSharedMcpServer(name string) error {
 	if err != nil {
 		return err
 	}
-	topLevel, servers, _, err := loadMcpDocument(path)
-	if err != nil {
-		return err
-	}
-	if _, found := servers[name]; !found {
-		return fmt.Errorf("server %q not found in the shared registry", name)
-	}
-	delete(servers, name)
-	return saveMcpDocument(path, topLevel, servers)
+	return profile.WithFileLock(nil, func() error {
+		topLevel, servers, _, loadErr := loadMcpDocument(path)
+		if loadErr != nil {
+			return loadErr
+		}
+		if _, found := servers[name]; !found {
+			return fmt.Errorf("server %q not found in the shared registry", name)
+		}
+		delete(servers, name)
+		if saveErr := saveMcpDocument(path, topLevel, servers); saveErr != nil {
+			return saveErr
+		}
+		return setMcpSuppressedLocked(name, true)
+	})
 }
 
 // buildMcpServerFields serializes an entry into per-server JSON fields,
@@ -117,11 +130,7 @@ func buildMcpServerFields(entry McpServerEntry) map[string]json.RawMessage {
 		}
 	}
 	if entry.URL != "" {
-		if entry.Type == "http" {
-			patch("httpUrl", entry.URL)
-		} else {
-			patch("url", entry.URL)
-		}
+		patch("url", entry.URL)
 		if entry.Type == "http" || entry.Type == "sse" {
 			patch("type", entry.Type)
 		}
@@ -157,9 +166,13 @@ func hashMcpServerFields(fieldsByName map[string]map[string]json.RawMessage) map
 }
 
 // mcpInjectState tracks injected shared server names (and their content
-// hashes) per profile directory.
+// hashes) per profile directory, plus explicit per-profile local-only entries
+// and servers removed from the shared registry (so auto-promotion never
+// promotes `-p` overrides or resurrects deleted shared servers).
 type mcpInjectState struct {
-	Profiles map[string]*mcpProfileInjectState `json:"profiles"`
+	Profiles   map[string]*mcpProfileInjectState `json:"profiles"`
+	LocalOnly  map[string]map[string]bool        `json:"localOnly,omitempty"`
+	Suppressed map[string]bool                   `json:"suppressed,omitempty"`
 }
 
 type mcpProfileInjectState struct {
@@ -189,6 +202,91 @@ func saveMcpInjectState(path string, state *mcpInjectState) error {
 	return fsutil.WriteFileAtomic(path, append(data, '\n'), 0600)
 }
 
+func (s *mcpInjectState) isLocalOnly(profileDir, name string) bool {
+	if s.LocalOnly == nil {
+		return false
+	}
+	return s.LocalOnly[profileDir][name]
+}
+
+func (s *mcpInjectState) setLocalOnly(profileDir, name string, local bool) {
+	if local {
+		if s.LocalOnly == nil {
+			s.LocalOnly = map[string]map[string]bool{}
+		}
+		if s.LocalOnly[profileDir] == nil {
+			s.LocalOnly[profileDir] = map[string]bool{}
+		}
+		s.LocalOnly[profileDir][name] = true
+		return
+	}
+	if s.LocalOnly == nil || s.LocalOnly[profileDir] == nil {
+		return
+	}
+	delete(s.LocalOnly[profileDir], name)
+	if len(s.LocalOnly[profileDir]) == 0 {
+		delete(s.LocalOnly, profileDir)
+	}
+	if len(s.LocalOnly) == 0 {
+		s.LocalOnly = nil
+	}
+}
+
+func (s *mcpInjectState) isSuppressed(name string) bool {
+	if s.Suppressed == nil {
+		return false
+	}
+	return s.Suppressed[name]
+}
+
+func (s *mcpInjectState) setSuppressed(name string, suppressed bool) {
+	if suppressed {
+		if s.Suppressed == nil {
+			s.Suppressed = map[string]bool{}
+		}
+		s.Suppressed[name] = true
+		return
+	}
+	if s.Suppressed == nil {
+		return
+	}
+	delete(s.Suppressed, name)
+	if len(s.Suppressed) == 0 {
+		s.Suppressed = nil
+	}
+}
+
+func updateMcpStateLocked(mutate func(state *mcpInjectState)) error {
+	statePath, err := getMcpStatePath()
+	if err != nil {
+		return err
+	}
+	origData, _ := os.ReadFile(statePath)
+	state := loadMcpInjectState(statePath)
+	mutate(state)
+	newData, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return err
+	}
+	newData = append(newData, '\n')
+	if bytesEqualTrailingNewline(origData, newData) {
+		return nil
+	}
+	return fsutil.WriteFileAtomic(statePath, newData, 0600)
+}
+
+func setMcpLocalOnlyLocked(profileDir, name string, local bool) error {
+	return updateMcpStateLocked(func(state *mcpInjectState) {
+		state.setLocalOnly(profileDir, name, local)
+	})
+}
+
+func setMcpSuppressedLocked(name string, suppressed bool) error {
+	return updateMcpStateLocked(func(state *mcpInjectState) {
+		state.setSuppressed(name, suppressed)
+	})
+}
+
 // profileInjectStateFor returns (creating if needed) the state entry for a dir.
 func (s *mcpInjectState) profileInjectStateFor(profileDir string) *mcpProfileInjectState {
 	entry, ok := s.Profiles[profileDir]
@@ -202,47 +300,180 @@ func (s *mcpInjectState) profileInjectStateFor(profileDir string) *mcpProfileInj
 	return entry
 }
 
-// persistMcpInjectStateFor writes dir's injected set into the state file,
-// pruning the entry when it ends up empty.
-func persistMcpInjectStateFor(statePath, profileDir string, injected map[string]string) error {
-	state := loadMcpInjectState(statePath)
-	if len(injected) == 0 {
-		delete(state.Profiles, profileDir)
-	} else {
-		state.profileInjectStateFor(profileDir).Injected = injected
-	}
-	return saveMcpInjectState(statePath, state)
-}
-
 // seedMcpInjectStateForSync re-derives the inject state after mcp sync copied
 // a profile's config wholesale: registry-owned entries (matched by name) are
 // tracked with their copied content hash so registry updates keep propagating,
-// while everything else in the copy counts as locally owned.
-func seedMcpInjectStateForSync(profileDir string, configData []byte) error {
-	statePath, err := getMcpStatePath()
-	if err != nil {
-		return err
-	}
-	sharedPath, err := GetSharedMcpConfigPath()
-	if err != nil {
-		return err
-	}
-	_, sharedServers, _, err := loadMcpDocument(sharedPath)
-	if err != nil {
-		return err
-	}
-	_, copiedServers, err := parseMcpDocument(configData)
-	if err != nil {
-		return fmt.Errorf("failed to parse copied mcp_config.json: %w", err)
+// while local-only entries from src stay local-only on target.
+func seedMcpInjectStateForSync(srcDir, targetDir string, configData []byte) error {
+	return profile.WithFileLock(nil, func() error {
+		sharedPath, err := GetSharedMcpConfigPath()
+		if err != nil {
+			return err
+		}
+		_, sharedServers, _, err := loadMcpDocument(sharedPath)
+		if err != nil {
+			return err
+		}
+		_, copiedServers, err := parseMcpDocument(configData)
+		if err != nil {
+			return fmt.Errorf("failed to parse copied mcp_config.json: %w", err)
+		}
+
+		return updateMcpStateLocked(func(state *mcpInjectState) {
+			// Preserve explicit local-only entries from src (including overrides
+			// of shared servers) so the next launch never overwrites them.
+			if state.LocalOnly != nil {
+				delete(state.LocalOnly, targetDir)
+				if len(state.LocalOnly) == 0 {
+					state.LocalOnly = nil
+				}
+			}
+			injected := map[string]string{}
+			for name, fields := range copiedServers {
+				if state.isLocalOnly(srcDir, name) {
+					state.setLocalOnly(targetDir, name, true)
+					continue
+				}
+				if _, isShared := sharedServers[name]; isShared {
+					injected[name] = mcpServerEntryHash(fields)
+				}
+			}
+			if len(injected) == 0 {
+				delete(state.Profiles, targetDir)
+			} else {
+				state.profileInjectStateFor(targetDir).Injected = injected
+			}
+		})
+	})
+}
+
+type mcpDiscoverySource struct {
+	profileDir string
+	configPath string
+	isHost     bool
+	modTime    time.Time
+}
+
+// mcpDiscoverySources returns all readable MCP config sources (profiles plus
+// host ~/.gemini/config/mcp_config.json), ordered newest mtime first so the
+// most recently edited definition wins when a server is first promoted.
+func mcpDiscoverySources() []mcpDiscoverySource {
+	seenPaths := map[string]bool{}
+	var sources []mcpDiscoverySource
+
+	add := func(profileDir string, isHost bool) {
+		if profileDir == "" {
+			return
+		}
+		cfgPath := filepath.Clean(GetMcpConfigPath(profileDir))
+		if seenPaths[cfgPath] {
+			return
+		}
+		seenPaths[cfgPath] = true
+		info, err := os.Stat(cfgPath)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			return
+		}
+		sources = append(sources, mcpDiscoverySource{
+			profileDir: profileDir,
+			configPath: cfgPath,
+			isHost:     isHost,
+			modTime:    info.ModTime(),
+		})
 	}
 
-	injected := map[string]string{}
-	for name := range sharedServers {
-		if fields, ok := copiedServers[name]; ok {
-			injected[name] = mcpServerEntryHash(fields)
+	if profiles, err := profile.List(); err == nil {
+		for _, p := range profiles {
+			if dir, dirErr := profile.GetProfileDir(p); dirErr == nil {
+				add(dir, false)
+			}
 		}
 	}
-	return persistMcpInjectStateFor(statePath, profileDir, injected)
+	if realHome, err := profile.GetRealUserHome(); err == nil && realHome != "" {
+		add(realHome, true)
+	}
+
+	sort.Slice(sources, func(i, j int) bool {
+		if !sources[i].modTime.Equal(sources[j].modTime) {
+			return sources[i].modTime.After(sources[j].modTime)
+		}
+		if sources[i].isHost != sources[j].isHost {
+			return sources[i].isHost
+		}
+		return sources[i].configPath < sources[j].configPath
+	})
+	return sources
+}
+
+// promoteUnsharedMcpServers discovers MCP servers added outside
+// `agys mcp add` (in host ~/.gemini/config/mcp_config.json or any profile's
+// .gemini/config/mcp_config.json) and promotes them into sharedServers so
+// every other profile receives them automatically. Entries marked LocalOnly
+// (added via -p/-a or locally customized) and entries in Suppressed (removed
+// from the shared registry) are skipped. When a server is promoted from a
+// profile (or matches a promoted entry verbatim), that profile's inject state
+// records it immediately so a later `agys mcp remove <name>` cleans it up
+// even if the source profile hasn't launched in between. Returns the sorted
+// list of newly promoted server names and the per-server count of non-local
+// sources containing each server.
+func promoteUnsharedMcpServers(currentProfileDir string, currentServers map[string]map[string]json.RawMessage, sharedServers map[string]map[string]json.RawMessage, state *mcpInjectState) (promotedNames []string, nonLocalCounts map[string]int) {
+	nonLocalCounts = map[string]int{}
+	currentPath := filepath.Clean(GetMcpConfigPath(currentProfileDir))
+	promotedHashes := map[string]string{}
+	type pendingAdopt struct {
+		profileDir string
+		name       string
+		hash       string
+	}
+	var matches []pendingAdopt
+
+	for _, src := range mcpDiscoverySources() {
+		var servers map[string]map[string]json.RawMessage
+		if src.configPath == currentPath {
+			servers = currentServers
+		} else {
+			var exists bool
+			var err error
+			_, servers, exists, err = loadMcpDocument(src.configPath)
+			if err != nil || !exists {
+				continue
+			}
+		}
+		if len(servers) == 0 {
+			continue
+		}
+		for name, fields := range servers {
+			if !src.isHost && state.isLocalOnly(src.profileDir, name) {
+				continue
+			}
+			nonLocalCounts[name]++
+			if hash, newlyPromoted := promotedHashes[name]; newlyPromoted {
+				if !src.isHost && mcpServerEntryHash(fields) == hash {
+					matches = append(matches, pendingAdopt{src.profileDir, name, hash})
+				}
+				continue
+			}
+			if _, alreadyShared := sharedServers[name]; alreadyShared {
+				continue
+			}
+			if state.isSuppressed(name) {
+				continue
+			}
+			sharedServers[name] = fields
+			promotedNames = append(promotedNames, name)
+			hash := mcpServerEntryHash(fields)
+			promotedHashes[name] = hash
+			if !src.isHost {
+				matches = append(matches, pendingAdopt{src.profileDir, name, hash})
+			}
+		}
+	}
+
+	for _, m := range matches {
+		state.profileInjectStateFor(m.profileDir).Injected[m.name] = m.hash
+	}
+	sort.Strings(promotedNames)
+	return promotedNames, nonLocalCounts
 }
 
 // reconcileSharedMcpServers applies the shared registry to a profile's server
@@ -304,27 +535,27 @@ func reconcileSharedMcpServers(servers map[string]map[string]json.RawMessage, sh
 	return injected
 }
 
-// ApplySharedMcpServers merges the shared MCP registry into the profile's
-// mcp_config.json just before agys launches agy for that profile. Servers the
-// user created locally are never touched; previously injected entries are
-// updated or removed to mirror the registry. Unknown top-level keys and
-// unknown per-server fields are preserved. The config is written before the
-// state, so a partial failure self-heals via content-hash adoption. Files are
-// only written when their content actually changes — this runs on every agy
-// launch.
+// ApplySharedMcpServers promotes newly added MCP servers from the host and
+// other profiles into the shared registry, then merges the registry into the
+// profile's mcp_config.json just before agys launches agy for that profile.
+// Explicit local-only entries (-p/-a) and locally customized entries are never
+// overwritten or promoted; previously injected entries are updated or removed
+// to mirror the registry. Unknown top-level keys and unknown per-server fields
+// are preserved. Registry is written first, config second, state third, so a
+// partial failure self-heals via content-hash adoption. Files are only written
+// when their content actually changes — this runs on every agy launch.
 func ApplySharedMcpServers(profileDir string) error {
 	sharedPath, err := GetSharedMcpConfigPath()
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(sharedPath); os.IsNotExist(err) {
-		return nil // nothing shared yet — leave the profile untouched
-	}
 
 	// Cross-process lock: concurrent launches (user run + herdr hook) must not
-	// interleave the state read-modify-write.
+	// interleave the registry/state read-modify-write.
 	return profile.WithFileLock(nil, func() error {
-		_, sharedServers, _, err := loadMcpDocument(sharedPath)
+		origSharedData, sharedStatErr := os.ReadFile(sharedPath)
+		sharedExists := sharedStatErr == nil
+		sharedTopLevel, sharedServers, _, err := loadMcpDocument(sharedPath)
 		if err != nil {
 			return fmt.Errorf("failed to load shared MCP registry: %w", err)
 		}
@@ -335,7 +566,6 @@ func ApplySharedMcpServers(profileDir string) error {
 		}
 		origStateData, _ := os.ReadFile(statePath)
 		state := loadMcpInjectState(statePath)
-		profileState := state.profileInjectStateFor(profileDir)
 
 		configPath := GetMcpConfigPath(profileDir)
 		origConfigData, _ := os.ReadFile(configPath)
@@ -344,22 +574,82 @@ func ApplySharedMcpServers(profileDir string) error {
 			return fmt.Errorf("failed to load profile MCP config: %w", err)
 		}
 
+		promotedNames, nonLocalCounts := promoteUnsharedMcpServers(profileDir, servers, sharedServers, state)
+		promoted := len(promotedNames) > 0
+
+		if !sharedExists && !promoted && state.Profiles[profileDir] == nil && len(state.Suppressed) == 0 {
+			return nil // nothing shared yet — leave the profile untouched
+		}
+
+		hadNonLocalBefore := make(map[string]bool, len(servers))
+		for name := range servers {
+			if !state.isLocalOnly(profileDir, name) {
+				hadNonLocalBefore[name] = true
+			}
+		}
+
+		profileState := state.profileInjectStateFor(profileDir)
+		prevInjected := make(map[string]bool, len(profileState.Injected))
+		for name := range profileState.Injected {
+			prevInjected[name] = true
+		}
+
 		profileState.Injected = reconcileSharedMcpServers(servers, sharedServers, profileState.Injected)
+
+		// If a previously injected shared server was edited directly on disk,
+		// record it as local-only so it is never re-promoted or deleted.
+		for name := range prevInjected {
+			if _, stillShared := sharedServers[name]; stillShared {
+				if _, stillPresent := servers[name]; stillPresent {
+					if _, stillTracked := profileState.Injected[name]; !stillTracked {
+						state.setLocalOnly(profileDir, name, true)
+					}
+				}
+			}
+		}
+
+		// Prune Suppressed entries once no non-local source contains them.
+		for name := range state.Suppressed {
+			remaining := nonLocalCounts[name]
+			if hadNonLocalBefore[name] {
+				if _, stillPresent := servers[name]; !stillPresent || state.isLocalOnly(profileDir, name) {
+					remaining--
+				}
+			}
+			if remaining <= 0 {
+				state.setSuppressed(name, false)
+			}
+		}
 
 		// Keep the state file tidy: an empty inject set removes the entry.
 		if len(profileState.Injected) == 0 {
 			delete(state.Profiles, profileDir)
 		}
 
-		// Config first, state second: if the state write fails, the next
-		// launch re-adopts entries whose content matches the registry.
-		newConfigData, err := marshalMcpDocument(topLevel, servers)
-		if err != nil {
-			return err
+		// Registry first, config second, state third: if the state write fails,
+		// the next launch re-adopts entries whose content matches the registry.
+		if promoted {
+			newSharedData, err := marshalMcpDocument(sharedTopLevel, sharedServers)
+			if err != nil {
+				return err
+			}
+			if !bytesEqualTrailingNewline(origSharedData, newSharedData) {
+				if err := fsutil.WriteFileAtomic(sharedPath, newSharedData, 0600); err != nil {
+					return fmt.Errorf("failed to write shared MCP registry: %w", err)
+				}
+				fmt.Fprintf(os.Stderr, "[agys] promoted MCP server(s) to shared registry: %s\n", strings.Join(promotedNames, ", "))
+			}
 		}
-		if !bytesEqualTrailingNewline(origConfigData, newConfigData) {
-			if err := fsutil.WriteFileAtomic(configPath, newConfigData, 0600); err != nil {
-				return fmt.Errorf("failed to write mcp_config.json: %w", err)
+
+		if !(len(servers) == 0 && len(topLevel) == 0 && len(bytes.TrimSpace(origConfigData)) == 0) {
+			newConfigData, err := marshalMcpDocument(topLevel, servers)
+			if err != nil {
+				return err
+			}
+			if !bytesEqualTrailingNewline(origConfigData, newConfigData) {
+				if err := fsutil.WriteFileAtomic(configPath, newConfigData, 0600); err != nil {
+					return fmt.Errorf("failed to write mcp_config.json: %w", err)
+				}
 			}
 		}
 

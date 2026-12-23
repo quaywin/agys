@@ -111,6 +111,7 @@ func freshMcpRemoveCmd(t *testing.T) *cobra.Command {
 func TestMcpAddStdioCmd(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	if _, err := profile.Create("work"); err != nil {
@@ -174,6 +175,7 @@ func TestMcpAddStdioCmd(t *testing.T) {
 func TestMcpAddAllForceReportsPerProfile(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	// "work" already has the server locally; "other" does not.
@@ -181,7 +183,7 @@ func TestMcpAddAllForceReportsPerProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	workCfg := filepath.Join(workDir, ".gemini", "antigravity-cli")
+	workCfg := filepath.Join(workDir, ".gemini", "config")
 	_ = os.MkdirAll(workCfg, 0700)
 	_ = os.WriteFile(filepath.Join(workCfg, "mcp_config.json"), []byte(
 		`{"mcpServers": {"dup": {"command": "old-cmd"}}}`), 0600)
@@ -214,6 +216,7 @@ func TestMcpAddAllForceReportsPerProfile(t *testing.T) {
 func TestMcpAddRemoteCmd(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	if _, err := profile.Create("work"); err != nil {
@@ -255,13 +258,14 @@ func TestMcpAddRemoteCmd(t *testing.T) {
 func TestMcpRemoveCmd(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	dir1, err := profile.Create("work")
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	configJSON := `{"mcpServers": {"github": {"command": "npx"}, "sqlite": {"command": "uvx"}}}`
 	_ = os.WriteFile(filepath.Join(cfgDir, "mcp_config.json"), []byte(configJSON), 0600)
@@ -305,13 +309,14 @@ func TestMcpRemoveCmd(t *testing.T) {
 func TestMcpListDefaultShowsSharedAndEffective(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	dir1, err := profile.Create("work")
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	_ = os.WriteFile(filepath.Join(cfgDir, "mcp_config.json"), []byte(
 		`{"mcpServers": {"local-one": {"command": "uvx"}}}`), 0600)
@@ -377,6 +382,7 @@ func TestHelperMcpServerCmd(t *testing.T) {
 func TestMcpDoctorCmd(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 	t.Setenv("AGYS_CMD_MCP_HELPER", "1")
 
@@ -384,7 +390,7 @@ func TestMcpDoctorCmd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	helperCmd := os.Args[0]
 	configJSON := fmt.Sprintf(`{

@@ -15,6 +15,7 @@ func benchMcpSetup(b *testing.B, n int) string {
 	b.Helper()
 	tempHome := b.TempDir()
 	b.Setenv("HOME", tempHome)
+	b.Setenv("AGYS_REAL_HOME", tempHome)
 	b.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	dir, err := profile.Create("bench")

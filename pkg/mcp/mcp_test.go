@@ -11,6 +11,7 @@ import (
 func TestReadMcpServers(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	p1 := "work"
@@ -29,7 +30,7 @@ func TestReadMcpServers(t *testing.T) {
 	}
 
 	// Case 2: Config with servers
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	configJSON := `{
   "mcpServers": {
@@ -56,6 +57,7 @@ func TestReadMcpServers(t *testing.T) {
 func TestSyncMcpConfig(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	p1 := "src"
@@ -65,7 +67,7 @@ func TestSyncMcpConfig(t *testing.T) {
 	_, _ = profile.Create(p2)
 	_, _ = profile.Create(p3)
 
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	configJSON := `{"mcpServers": {"sqlite": {"command": "uvx", "args": ["mcp-server-sqlite"]}}}`
 	_ = os.WriteFile(filepath.Join(cfgDir, "mcp_config.json"), []byte(configJSON), 0600)
@@ -98,6 +100,7 @@ func TestSyncMcpConfig(t *testing.T) {
 func TestAddAndRemoveMcpServer(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	p1 := "work"
@@ -107,7 +110,7 @@ func TestAddAndRemoveMcpServer(t *testing.T) {
 	}
 
 	// Pre-existing config with unknown top-level keys and unknown server fields.
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	configJSON := `{
   "customTopLevel": {"keep": true},
@@ -249,6 +252,7 @@ func TestMcpServerTransport(t *testing.T) {
 func TestReadMcpServersHttpUrlField(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
 
 	p1 := "gemini-style"
@@ -256,7 +260,7 @@ func TestReadMcpServersHttpUrlField(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
-	cfgDir := filepath.Join(dir1, ".gemini", "antigravity-cli")
+	cfgDir := filepath.Join(dir1, ".gemini", "config")
 	_ = os.MkdirAll(cfgDir, 0700)
 	// Gemini CLI style: httpUrl for streamable HTTP.
 	configJSON := `{"mcpServers": {"remote": {"httpUrl": "https://mcp.example.com/mcp", "headers": {"X-Key": "k"}}}}`
@@ -272,5 +276,58 @@ func TestReadMcpServersHttpUrlField(t *testing.T) {
 	s := servers[0]
 	if s.URL != "https://mcp.example.com/mcp" || s.Transport() != "http" || s.Headers["X-Key"] != "k" {
 		t.Errorf("unexpected httpUrl server entry: %+v", s)
+	}
+}
+
+func TestReadMcpServersEmptyAndServerUrl(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_REAL_HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	p1 := "empty-prof"
+	dir1, err := profile.Create(p1)
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	cfgPath := GetMcpConfigPath(dir1)
+	_ = os.MkdirAll(filepath.Dir(cfgPath), 0700)
+
+	for _, empty := range []string{"", "   \n\t "} {
+		if err := os.WriteFile(cfgPath, []byte(empty), 0600); err != nil {
+			t.Fatalf("write empty config failed: %v", err)
+		}
+		servers, err := ReadMcpServers(p1)
+		if err != nil {
+			t.Fatalf("ReadMcpServers on %q failed: %v", empty, err)
+		}
+		if len(servers) != 0 {
+			t.Errorf("expected 0 servers for %q, got %v", empty, servers)
+		}
+	}
+
+	// Legacy agy serverUrl decodes as streamable HTTP.
+	configJSON := `{"mcpServers": {"trading": {"serverUrl": "https://trading.example.com/api/mcp", "headers": {"Authorization": "Bearer tok"}, "disabled": false}}}`
+	if err := os.WriteFile(cfgPath, []byte(configJSON), 0600); err != nil {
+		t.Fatalf("write serverUrl config failed: %v", err)
+	}
+	servers, err := ReadMcpServers(p1)
+	if err != nil {
+		t.Fatalf("ReadMcpServers serverUrl failed: %v", err)
+	}
+	if len(servers) != 1 || servers[0].URL != "https://trading.example.com/api/mcp" || servers[0].Transport() != "http" || servers[0].Headers["Authorization"] != "Bearer tok" {
+		t.Errorf("unexpected serverUrl entry: %+v", servers)
+	}
+
+	// Writing an http server emits canonical "url" (not Gemini CLI "httpUrl").
+	if _, err := AddMcpServer(p1, McpServerEntry{Name: "fetch", URL: "https://fetch.example.com/mcp", Type: "http"}, false); err != nil {
+		t.Fatalf("AddMcpServer http failed: %v", err)
+	}
+	data, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(data), `"url": "https://fetch.example.com/mcp"`) && !strings.Contains(string(data), `"url":"https://fetch.example.com/mcp"`) {
+		t.Errorf("expected canonical url field in config:\n%s", string(data))
+	}
+	if strings.Contains(string(data), `"httpUrl"`) {
+		t.Errorf("did not expect httpUrl field for agy config:\n%s", string(data))
 	}
 }

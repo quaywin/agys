@@ -38,9 +38,11 @@ var mcpCmd = &cobra.Command{
 	Long: `Manage MCP servers across Antigravity profiles.
 
 By default "add" registers a server in the shared registry (~/.agys/mcp_shared.json);
-agys merges it into every profile's mcp_config.json at launch (run/auto/gui).
-Use -p/--profile or -a/--all to write directly into specific profiles instead —
-locally added servers are never overwritten by the shared registry.`,
+agys merges it into every profile's ~/.gemini/config/mcp_config.json at launch
+(run/auto/gui/acp). Servers added directly via agy or ~/.gemini/config/mcp_config.json
+are also auto-promoted into the shared registry on launch.
+Use -p/--profile or -a/--all to keep a server local to specific profiles instead —
+locally added or customized servers are never overwritten or auto-promoted.`,
 }
 
 // commandContext returns the command's context, defaulting to background when
@@ -291,6 +293,11 @@ var mcpRemoveCmd = &cobra.Command{
 			}
 			fmt.Printf("\033[1;32m✓\033[0m Removed MCP server \033[1;37m%q\033[0m from the shared registry\n", name)
 			fmt.Printf("  \033[90mProfiles drop it automatically at their next launch.\033[0m\n")
+			if localOwners, err := mcp.LocallyOwnedMcpServerProfiles(name); err == nil && len(localOwners) > 0 {
+				fmt.Printf("  \033[1;33m!\033[0m %d profile(s) keep a separate local/untracked %q copy: %s\n",
+					len(localOwners), name, strings.Join(localOwners, ", "))
+				fmt.Printf("     \033[90mRemove them too with: agys mcp remove %s -a\033[0m\n", name)
+			}
 			return nil
 		}
 

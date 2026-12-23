@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"github.com/quaywin/agys/pkg/fsutil"
@@ -10,9 +11,10 @@ import (
 	"strings"
 )
 
-// GetMcpConfigPath returns the absolute path to the profile's mcp_config.json file.
+// GetMcpConfigPath returns the absolute path to the profile's mcp_config.json file
+// (matching agy's global MCP config path: ~/.gemini/config/mcp_config.json).
 func GetMcpConfigPath(profileDir string) string {
-	return filepath.Join(profileDir, ".gemini", "antigravity-cli", "mcp_config.json")
+	return filepath.Join(profileDir, ".gemini", "config", "mcp_config.json")
 }
 
 // McpServerEntry represents a parsed MCP server entry from mcp_config.json.
@@ -54,13 +56,14 @@ func (e McpServerEntry) Summary() string {
 }
 
 type mcpServerFields struct {
-	Command string            `json:"command"`
-	Args    []string          `json:"args"`
-	URL     string            `json:"url"`
-	HTTPURL string            `json:"httpUrl"`
-	Type    string            `json:"type"`
-	Env     map[string]string `json:"env"`
-	Headers map[string]string `json:"headers"`
+	Command   string            `json:"command"`
+	Args      []string          `json:"args"`
+	URL       string            `json:"url"`
+	HTTPURL   string            `json:"httpUrl"`
+	ServerURL string            `json:"serverUrl"`
+	Type      string            `json:"type"`
+	Env       map[string]string `json:"env"`
+	Headers   map[string]string `json:"headers"`
 }
 
 // parseMcpDocument decodes mcp_config.json bytes, preserving every unknown
@@ -87,8 +90,8 @@ func parseMcpDocument(data []byte) (map[string]json.RawMessage, map[string]map[s
 	return topLevel, servers, nil
 }
 
-// loadMcpDocument reads mcp_config.json from disk. A missing file yields
-// empty maps and exists=false.
+// loadMcpDocument reads mcp_config.json from disk. A missing or empty
+// (whitespace-only) file yields empty maps and exists=false.
 func loadMcpDocument(configPath string) (topLevel map[string]json.RawMessage, servers map[string]map[string]json.RawMessage, exists bool, err error) {
 	data, readErr := os.ReadFile(configPath)
 	if os.IsNotExist(readErr) {
@@ -96,6 +99,9 @@ func loadMcpDocument(configPath string) (topLevel map[string]json.RawMessage, se
 	}
 	if readErr != nil {
 		return nil, nil, false, fmt.Errorf("failed to read mcp_config.json: %w", readErr)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string]json.RawMessage{}, map[string]map[string]json.RawMessage{}, false, nil
 	}
 	topLevel, servers, err = parseMcpDocument(data)
 	if err != nil {
@@ -153,9 +159,13 @@ func decodeMcpServerEntries(raw json.RawMessage) ([]McpServerEntry, error) {
 			Env:     f.Env,
 			Headers: f.Headers,
 		}
-		if e.URL == "" && f.HTTPURL != "" {
-			e.URL = f.HTTPURL
-			if e.Type == "" {
+		if e.URL == "" {
+			if f.HTTPURL != "" {
+				e.URL = f.HTTPURL
+			} else if f.ServerURL != "" {
+				e.URL = f.ServerURL
+			}
+			if e.URL != "" && e.Type == "" {
 				e.Type = "http"
 			}
 		}
@@ -225,17 +235,24 @@ func AddMcpServer(profileName string, entry McpServerEntry, overwrite bool) (boo
 	}
 
 	configPath := GetMcpConfigPath(profileDir)
-	topLevel, servers, _, err := loadMcpDocument(configPath)
-	if err != nil {
-		return false, err
-	}
-	_, existed := servers[entry.Name]
-	if existed && !overwrite {
-		return false, fmt.Errorf("server %q already exists in profile %q (use --force to overwrite)", entry.Name, profileName)
-	}
+	var existed bool
+	err = profile.WithFileLock(nil, func() error {
+		topLevel, servers, _, loadErr := loadMcpDocument(configPath)
+		if loadErr != nil {
+			return loadErr
+		}
+		_, existed = servers[entry.Name]
+		if existed && !overwrite {
+			return fmt.Errorf("server %q already exists in profile %q (use --force to overwrite)", entry.Name, profileName)
+		}
 
-	servers[entry.Name] = buildMcpServerFields(entry)
-	if err := saveMcpDocument(configPath, topLevel, servers); err != nil {
+		servers[entry.Name] = buildMcpServerFields(entry)
+		if saveErr := saveMcpDocument(configPath, topLevel, servers); saveErr != nil {
+			return saveErr
+		}
+		return setMcpLocalOnlyLocked(profileDir, entry.Name, true)
+	})
+	if err != nil {
 		return false, err
 	}
 	return existed, nil
@@ -255,16 +272,21 @@ func RemoveMcpServer(profileName, name string) error {
 	}
 
 	configPath := GetMcpConfigPath(profileDir)
-	topLevel, servers, _, err := loadMcpDocument(configPath)
-	if err != nil {
-		return err
-	}
-	if _, found := servers[name]; !found {
-		return fmt.Errorf("server %q not found in profile %q", name, profileName)
-	}
-	delete(servers, name)
+	return profile.WithFileLock(nil, func() error {
+		topLevel, servers, _, loadErr := loadMcpDocument(configPath)
+		if loadErr != nil {
+			return loadErr
+		}
+		if _, found := servers[name]; !found {
+			return fmt.Errorf("server %q not found in profile %q", name, profileName)
+		}
+		delete(servers, name)
 
-	return saveMcpDocument(configPath, topLevel, servers)
+		if saveErr := saveMcpDocument(configPath, topLevel, servers); saveErr != nil {
+			return saveErr
+		}
+		return setMcpLocalOnlyLocked(profileDir, name, false)
+	})
 }
 
 // SyncMcpConfig copies the mcp_config.json from srcProfile to targetProfile.
@@ -307,7 +329,7 @@ func SyncMcpConfig(srcProfile, targetProfile string) error {
 	// The copy replaced the target's config wholesale: re-derive its inject
 	// state from the copied content so registry-owned entries keep receiving
 	// updates instead of being misclassified as locally modified.
-	_ = seedMcpInjectStateForSync(targetDir, data)
+	_ = seedMcpInjectStateForSync(srcDir, targetDir, data)
 
 	return nil
 }
