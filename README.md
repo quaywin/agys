@@ -121,7 +121,7 @@ agys priority set personal 5
 agys priority list
 ```
 
-> **Auto Selection**: Evaluates enabled profiles from highest priority. Picks the first profile with **>= 50% 5h quota**; if all are below 50%, picks the highest remaining 5h quota overall.
+> **Auto Selection**: Evaluates enabled profiles with usable quota (**> 2%** on 5h and weekly windows), skipping profiles below **20% weekly quota** unless all usable profiles are below 20%. Picks from the highest priority tier with **>= 50% 5h quota** (prioritizing higher **weekly** quota when multiple candidates are at **>= 90%** 5h, otherwise higher 5h quota); falls back to the highest remaining quota overall if none reach 50%. To avoid launch delays, per-profile caches newer than **2m** (aligned with the 60s Herdr watcher) are reused immediately, stale `< 20%` weekly profiles with a future reset time refresh asynchronously unless needed as fallback, and remaining stale profiles fetch in parallel (up to 20 workers) with a **2s** wait budget (comparing `<= 15m` fallback caches on timeout while slow fetches continue warming disk caches in the background).
 
 ### 4. Run & Switch Mid-Session (`agys run` / `agys switch`)
 

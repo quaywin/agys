@@ -2,8 +2,11 @@ package profile
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -707,5 +710,378 @@ func TestSelectBestProfileFast_WeeklyThresholdFallback(t *testing.T) {
 	}
 	if bestFallback.ProfileName != "high5h-lowwk" {
 		t.Errorf("expected 'high5h-lowwk' in fallback when all weekly < 20%%, got %q", bestFallback.ProfileName)
+	}
+}
+
+func setupTestProfileWithToken(t *testing.T, name string) {
+	t.Helper()
+	pDir, err := Create(name)
+	if err != nil {
+		t.Fatalf("Create(%q) failed: %v", name, err)
+	}
+	tokPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+	if err := os.MkdirAll(filepath.Dir(tokPath), 0700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
+	tokenData := []byte(`{"token":{"access_token":"mock-token","expiry":"2030-01-01T00:00:00Z"}}`)
+	if err := os.WriteFile(tokPath, tokenData, 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+}
+
+func writeTestQuotaCache(t *testing.T, profileName string, summary *QuotaSummary, updatedAt time.Time) {
+	t.Helper()
+	pDir, err := GetProfileDir(profileName)
+	if err != nil {
+		t.Fatalf("GetProfileDir(%q) failed: %v", profileName, err)
+	}
+	entry := CachedProfileQuota{
+		Summary:         summary,
+		UpdatedAt:       updatedAt,
+		GeminiUpdatedAt: updatedAt,
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if err := WriteFileAtomic(filepath.Join(pDir, quotaCacheFilename), data, 0600); err != nil {
+		t.Fatalf("WriteFileAtomic failed: %v", err)
+	}
+}
+
+func geminiSummary(frac5h, fracWk float64, reset5h, resetWk time.Time) *QuotaSummary {
+	return &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Gemini Models",
+			Buckets: []QuotaBucket{
+				{BucketID: "gemini-5h", Window: "5h", RemainingFraction: frac5h, ResetTime: reset5h},
+				{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: fracWk, ResetTime: resetWk},
+			},
+		}},
+	}
+}
+
+func stubAutoHooks(t *testing.T, now time.Time, waitBudget time.Duration, fetchFn func(context.Context, string) (*QuotaSummary, error)) {
+	t.Helper()
+	prevFetch := autoFetchQuotaFn
+	prevNow := autoNowFn
+	prevBudget := autoQuotaWaitBudget
+	autoFetchQuotaFn = fetchFn
+	autoNowFn = func() time.Time { return now }
+	autoQuotaWaitBudget = waitBudget
+	t.Cleanup(func() {
+		autoFetchQuotaFn = prevFetch
+		autoNowFn = prevNow
+		autoQuotaWaitBudget = prevBudget
+	})
+}
+
+func TestIsKnownLowWeeklyUntilReset(t *testing.T) {
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	past := now.Add(-1 * time.Hour)
+
+	if !isKnownLowWeeklyUntilReset(geminiSummary(1.0, 0.07, future, future), now) {
+		t.Errorf("expected low Gemini weekly with future reset to return true")
+	}
+	if isKnownLowWeeklyUntilReset(geminiSummary(1.0, 0.07, future, past), now) {
+		t.Errorf("expected past weekly reset to return false")
+	}
+	if isKnownLowWeeklyUntilReset(geminiSummary(1.0, 0.07, future, time.Time{}), now) {
+		t.Errorf("expected zero weekly reset to return false")
+	}
+	if isKnownLowWeeklyUntilReset(geminiSummary(1.0, 0.25, future, future), now) {
+		t.Errorf("expected healthy weekly (>= 20%%) to return false")
+	}
+	// 3P-only low weekly must not defer Gemini selection.
+	threePOnly := &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Claude and GPT models",
+			Buckets: []QuotaBucket{
+				{BucketID: "3p-weekly", Window: "weekly", RemainingFraction: 0.05, ResetTime: future},
+			},
+		}},
+	}
+	if isKnownLowWeeklyUntilReset(threePOnly, now) {
+		t.Errorf("expected 3P-only low weekly summary to return false")
+	}
+}
+
+func TestSelectBestProfileDetailed_UsesFreshCacheWithoutFetching(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(3 * time.Hour)
+	setupTestProfileWithToken(t, "alpha")
+	setupTestProfileWithToken(t, "beta")
+
+	// 90s old: older than FetchQuota's 45s TTL, newer than AutoQuotaCacheFreshTTL (2m).
+	writeTestQuotaCache(t, "alpha", geminiSummary(0.95, 0.50, future, future), now.Add(-90*time.Second))
+	writeTestQuotaCache(t, "beta", geminiSummary(0.98, 0.85, future, future), now.Add(-90*time.Second))
+
+	var fetchCalls atomic.Int32
+	stubAutoHooks(t, now, 50*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		fetchCalls.Add(1)
+		return geminiSummary(1.0, 1.0, future, future), nil
+	})
+
+	best, err := SelectBestProfileDetailed(context.Background())
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if best.ProfileName != "beta" {
+		t.Errorf("expected 'beta', got %q", best.ProfileName)
+	}
+	if fetchCalls.Load() != 0 {
+		t.Errorf("expected 0 live fetches for fresh (< 2m) caches, got %d", fetchCalls.Load())
+	}
+}
+
+func TestSelectBestProfileDetailed_RefetchesExpiredResetOrMissingGemini(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(3 * time.Hour)
+	past := now.Add(-5 * time.Minute)
+	setupTestProfileWithToken(t, "expired-win")
+	setupTestProfileWithToken(t, "no-gemini")
+
+	writeTestQuotaCache(t, "expired-win", geminiSummary(0.20, 0.60, past, future), now.Add(-10*time.Second))
+	writeTestQuotaCache(t, "no-gemini", &QuotaSummary{
+		Groups: []QuotaGroup{{
+			DisplayName: "Claude and GPT models",
+			Buckets:     []QuotaBucket{{BucketID: "3p-5h", Window: "5h", RemainingFraction: 1.0, ResetTime: future}},
+		}},
+	}, now.Add(-10*time.Second))
+
+	var mu sync.Mutex
+	fetched := make(map[string]bool)
+	stubAutoHooks(t, now, 200*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		mu.Lock()
+		fetched[name] = true
+		mu.Unlock()
+		if name == "expired-win" {
+			return geminiSummary(0.70, 0.70, future, future), nil
+		}
+		return geminiSummary(0.95, 0.90, future, future), nil
+	})
+
+	best, err := SelectBestProfileDetailed(context.Background())
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if best.ProfileName != "no-gemini" {
+		t.Errorf("expected 'no-gemini', got %q", best.ProfileName)
+	}
+	if !fetched["expired-win"] || !fetched["no-gemini"] {
+		t.Errorf("expected both profiles to be fetched live, got %v", fetched)
+	}
+}
+
+func TestSelectBestProfileDetailed_DefersStaleLowWeeklyAndRefreshesAsync(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	setupTestProfileWithToken(t, "healthy")
+	setupTestProfileWithToken(t, "low-weekly")
+
+	writeTestQuotaCache(t, "healthy", geminiSummary(0.95, 0.80, future, future), now.Add(-30*time.Second))
+	writeTestQuotaCache(t, "low-weekly", geminiSummary(1.0, 0.07, future, future), now.Add(-7*time.Hour))
+
+	bgDone := make(chan struct{})
+	releaseBG := make(chan struct{})
+	stubAutoHooks(t, now, 50*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		if name != "low-weekly" {
+			t.Errorf("unexpected fetch for %q", name)
+		}
+		defer close(bgDone)
+		<-releaseBG
+		return geminiSummary(1.0, 0.07, future, future), nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	best, err := SelectBestProfileDetailed(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if best.ProfileName != "healthy" {
+		t.Errorf("expected 'healthy', got %q", best.ProfileName)
+	}
+	if elapsed > 250*time.Millisecond {
+		t.Errorf("expected instant return without waiting for low-weekly profile, took %v", elapsed)
+	}
+
+	close(releaseBG)
+	select {
+	case <-bgDone:
+	case <-time.After(time.Second):
+		t.Fatalf("expected deferred low-weekly profile to refresh asynchronously")
+	}
+}
+
+func TestSelectBestProfileDetailed_PromotesDeferredWhenNoHealthyCandidate(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	setupTestProfileWithToken(t, "fresh-low")
+	setupTestProfileWithToken(t, "deferred-low")
+
+	writeTestQuotaCache(t, "fresh-low", geminiSummary(0.90, 0.10, future, future), now.Add(-30*time.Second))
+	writeTestQuotaCache(t, "deferred-low", geminiSummary(0.80, 0.10, future, future), now.Add(-2*time.Hour))
+
+	var fetched atomic.Bool
+	stubAutoHooks(t, now, 100*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		if name == "deferred-low" {
+			fetched.Store(true)
+			return geminiSummary(0.95, 0.80, future, future), nil
+		}
+		return geminiSummary(0.90, 0.10, future, future), nil
+	})
+
+	best, err := SelectBestProfileDetailed(context.Background())
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if !fetched.Load() {
+		t.Fatalf("expected deferred low-weekly profile to be fetched live when no healthy candidate exists")
+	}
+	if best.ProfileName != "deferred-low" {
+		t.Errorf("expected promoted 'deferred-low', got %q", best.ProfileName)
+	}
+}
+
+func TestSelectBestProfileDetailed_WaitBudgetUsesFallbackAndKeepsWarming(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	setupTestProfileWithToken(t, "fresh-ok")
+	setupTestProfileWithToken(t, "slow-recent-fb")
+	setupTestProfileWithToken(t, "slow-stale-fb")
+
+	writeTestQuotaCache(t, "fresh-ok", geminiSummary(0.92, 0.70, future, future), now.Add(-30*time.Second))
+	// 5m old fallback cache (<= 15m): eligible to compete when wait budget expires.
+	writeTestQuotaCache(t, "slow-recent-fb", geminiSummary(0.95, 0.90, future, future), now.Add(-5*time.Minute))
+	// 2h old fallback cache (> 15m): too old to trust over fresh-ok when missing wait budget.
+	writeTestQuotaCache(t, "slow-stale-fb", geminiSummary(1.00, 1.00, future, future), now.Add(-2*time.Hour))
+
+	releaseSlow := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var ctxCancelledAfterReturn atomic.Bool
+
+	stubAutoHooks(t, now, 60*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		defer wg.Done()
+		<-releaseSlow
+		if ctx.Err() != nil {
+			ctxCancelledAfterReturn.Store(true)
+		}
+		return geminiSummary(0.95, 0.90, future, future), nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	start := time.Now()
+	best, err := SelectBestProfileDetailed(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if best.ProfileName != "slow-recent-fb" {
+		t.Errorf("expected recent fallback 'slow-recent-fb' (ignoring stale 'slow-stale-fb'), got %q", best.ProfileName)
+	}
+	if elapsed > 500*time.Millisecond {
+		t.Errorf("expected return near wait budget (60ms), took %v", elapsed)
+	}
+
+	// Unblock slow fetches after return and verify their context was NOT canceled on early exit.
+	close(releaseSlow)
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatalf("expected slow background refreshes to complete")
+	}
+	if ctxCancelledAfterReturn.Load() {
+		t.Errorf("expected slow fetch context to remain active after wait-budget return")
+	}
+}
+
+func TestSelectBestProfileDetailed_WaitsPastBudgetWithoutHealthyResult(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	setupTestProfileWithToken(t, "cold-slow")
+
+	stubAutoHooks(t, now, 30*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		time.Sleep(80 * time.Millisecond)
+		return geminiSummary(0.85, 0.75, future, future), nil
+	})
+
+	best, err := SelectBestProfileDetailed(context.Background())
+	if err != nil {
+		t.Fatalf("SelectBestProfileDetailed failed: %v", err)
+	}
+	if best.ProfileName != "cold-slow" || best.Score != 0.85 {
+		t.Errorf("expected live result from 'cold-slow' (0.85), got %+v", best)
+	}
+}
+
+func TestSelectBestProfileDetailed_FetchesMoreThanSixProfilesConcurrently(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	const numProfiles = 8
+	for i := 0; i < numProfiles; i++ {
+		setupTestProfileWithToken(t, "p"+string(rune('a'+i)))
+	}
+
+	now := time.Now().UTC()
+	future := now.Add(4 * time.Hour)
+	var entered atomic.Int32
+	allEntered := make(chan struct{})
+	stubAutoHooks(t, now, 500*time.Millisecond, func(ctx context.Context, name string) (*QuotaSummary, error) {
+		if entered.Add(1) == numProfiles {
+			close(allEntered)
+		}
+		select {
+		case <-allEntered:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return geminiSummary(0.90, 0.80, future, future), nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	best, err := SelectBestProfileDetailed(ctx)
+	if err != nil {
+		t.Fatalf("expected all %d profiles to run concurrently without deadlock: %v", numProfiles, err)
+	}
+	if best == nil || best.Score != 0.90 {
+		t.Fatalf("unexpected best score: %+v", best)
 	}
 }

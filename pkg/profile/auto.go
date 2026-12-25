@@ -28,6 +28,24 @@ const QuotaThresholdWeeklyMin = 0.20
 // 5h or weekly window to be considered usable instead of practically exhausted.
 const QuotaThresholdUsableMin = 0.02
 
+// Auto-selection cache and wait-budget defaults.
+// AutoQuotaCacheFreshTTL aligns with the 60s Herdr quota watcher cadence so active
+// profiles are reused without redundant live fetches while keeping scores near real-time.
+const (
+	AutoQuotaCacheFreshTTL       = 2 * time.Minute
+	AutoQuotaWaitBudget          = 2 * time.Second
+	AutoQuotaFullTimeout         = 15 * time.Second
+	AutoQuotaFallbackCacheMaxAge = 15 * time.Minute
+	AutoDeferredRefreshInterval  = 15 * time.Minute
+	autoFetchMaxConcurrency      = 20
+)
+
+var (
+	autoFetchQuotaFn    = FetchQuota
+	autoNowFn           = time.Now
+	autoQuotaWaitBudget = AutoQuotaWaitBudget
+)
+
 // IsAuto checks if a profile name corresponds to the auto profile keyword.
 func IsAuto(name string) bool {
 	return strings.EqualFold(strings.TrimSpace(name), AutoProfileKeyword)
@@ -339,72 +357,376 @@ func SelectBestProfileFast(maxCacheAge time.Duration) (*ProfileScore, bool, erro
 	return selectWinningProfileScore(validScores, currentDefault), true, nil
 }
 
-// SelectBestProfileFilteredDetailed queries available profiles (filtered by filterFn if provided) in parallel and returns the winning ProfileScore with detailed 5h and Weekly quota scores.
+type autoCandidate struct {
+	name          string
+	priority      int
+	updatedAt     time.Time
+	fallbackScore *ProfileScore
+}
+
+// isKnownLowWeeklyUntilReset reports whether a cached summary proves the profile's
+// Gemini weekly quota is below QuotaThresholdWeeklyMin with every weekly bucket's
+// reset timestamp still in the future.
+func isKnownLowWeeklyUntilReset(summary *QuotaSummary, now time.Time) bool {
+	if summary == nil || !hasGeminiQuotaGroup(summary) {
+		return false
+	}
+	foundWeekly := false
+	for i := range summary.Groups {
+		g := &summary.Groups[i]
+		is3P, isGroupGemini := classifyQuotaGroup(g)
+		if is3P {
+			continue
+		}
+		for _, b := range g.Buckets {
+			_, isWeekly := classifyQuotaKeyWindow(b.Window, b.DisplayName, b.BucketID)
+			if !isWeekly {
+				continue
+			}
+			isGemini := isGroupGemini || IsGeminiModel(strings.ToLower(b.DisplayName)) || IsGeminiModel(strings.ToLower(b.BucketID))
+			if !isGemini {
+				continue
+			}
+			foundWeekly = true
+			if b.ResetTime.IsZero() || !now.Before(b.ResetTime) {
+				return false
+			}
+			if b.RemainingFraction >= QuotaThresholdWeeklyMin-1e-6 {
+				return false
+			}
+		}
+	}
+	return foundWeekly
+}
+
+func hasHealthyCandidate(scores []ProfileScore) bool {
+	for _, s := range scores {
+		if s.Active && hasUsableQuota(s) && hasHealthyWeeklyQuota(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildAutoCandidatePlan(targets []string, priorities map[string]int, now time.Time) (fresh []ProfileScore, toFetch []autoCandidate, deferred []autoCandidate) {
+	for _, name := range targets {
+		prio := priorities[name]
+		cand := autoCandidate{
+			name:     name,
+			priority: prio,
+		}
+
+		entry, ok := getCachedQuotaEntryRaw(name, 0)
+		if !ok || entry == nil || entry.Summary == nil {
+			toFetch = append(toFetch, cand)
+			continue
+		}
+
+		cand.updatedAt = entry.UpdatedAt
+		hasGemini := hasGeminiQuotaGroup(entry.Summary)
+		expiredReset := hasExpiredResetWindow(entry.Summary)
+		lowWeeklyDefer := isKnownLowWeeklyUntilReset(entry.Summary, now)
+
+		// entry.Summary is freshly unmarshaled per call, so normalizing in place is safe.
+		NormalizeQuotaSummary(entry.Summary)
+		score := Calculate5HQuotaScore(entry.Summary)
+		weeklyScore := CalculateWeeklyQuotaScore(entry.Summary)
+
+		geminiRefTime := entry.UpdatedAt
+		if !entry.GeminiUpdatedAt.IsZero() && (geminiRefTime.IsZero() || entry.GeminiUpdatedAt.Before(geminiRefTime)) {
+			geminiRefTime = entry.GeminiUpdatedAt
+		}
+
+		if hasGemini && !expiredReset && score >= 0 && !geminiRefTime.IsZero() && now.Sub(geminiRefTime) <= AutoQuotaCacheFreshTTL {
+			fresh = append(fresh, ProfileScore{
+				ProfileName: name,
+				Priority:    prio,
+				Active:      true,
+				Score:       score,
+				WeeklyScore: weeklyScore,
+			})
+			continue
+		}
+
+		if hasGemini && score >= 0 && !geminiRefTime.IsZero() && now.Sub(geminiRefTime) <= AutoQuotaFallbackCacheMaxAge {
+			fb := ProfileScore{
+				ProfileName: name,
+				Priority:    prio,
+				Active:      true,
+				Score:       score,
+				WeeklyScore: weeklyScore,
+			}
+			cand.fallbackScore = &fb
+		}
+
+		if lowWeeklyDefer && score >= 0 {
+			deferred = append(deferred, cand)
+			continue
+		}
+
+		toFetch = append(toFetch, cand)
+	}
+
+	return fresh, toFetch, deferred
+}
+
+func refreshDeferredProfilesAsync(ctx context.Context, deferred []autoCandidate, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
+	var eligible []autoCandidate
+	for _, c := range deferred {
+		if c.updatedAt.IsZero() || now.Sub(c.updatedAt) > AutoDeferredRefreshInterval {
+			eligible = append(eligible, c)
+		}
+	}
+	if len(eligible) == 0 {
+		return
+	}
+
+	maxWorkers := len(eligible)
+	if maxWorkers > autoFetchMaxConcurrency {
+		maxWorkers = autoFetchMaxConcurrency
+	}
+	sem := make(chan struct{}, maxWorkers)
+	bgCtx, bgCancel := context.WithTimeout(ctx, AutoQuotaFullTimeout)
+	var wg sync.WaitGroup
+	for _, c := range eligible {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-bgCtx.Done():
+				return
+			}
+			_, _ = autoFetchQuotaFn(bgCtx, name)
+		}(c.name)
+	}
+	go func() {
+		wg.Wait()
+		bgCancel()
+	}()
+}
+
+type autoFetchResult struct {
+	name  string
+	score ProfileScore
+}
+
+func fetchAutoCandidatesWithBudget(ctx context.Context, baseResults map[string]ProfileScore, toFetch []autoCandidate) (map[string]ProfileScore, []string, error) {
+	results := make(map[string]ProfileScore, len(baseResults)+len(toFetch))
+	for k, v := range baseResults {
+		results[k] = v
+	}
+	if len(toFetch) == 0 {
+		return results, nil, nil
+	}
+
+	maxWorkers := len(toFetch)
+	if maxWorkers > autoFetchMaxConcurrency {
+		maxWorkers = autoFetchMaxConcurrency
+	}
+	sem := make(chan struct{}, maxWorkers)
+
+	// Intentionally do not cancel bgCtx on early wait-budget return so slow fetches
+	// (such as `agy usage` fallbacks) finish warming disk caches while `agy` launches.
+	bgCtx, bgCancel := context.WithTimeout(ctx, AutoQuotaFullTimeout)
+	resCh := make(chan autoFetchResult, len(toFetch))
+	pending := make(map[string]autoCandidate, len(toFetch))
+	var wg sync.WaitGroup
+
+	for _, c := range toFetch {
+		pending[c.name] = c
+		wg.Add(1)
+		go func(cand autoCandidate) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-bgCtx.Done():
+				resCh <- autoFetchResult{
+					name: cand.name,
+					score: ProfileScore{
+						ProfileName: cand.name,
+						Priority:    cand.priority,
+						Active:      false,
+						Error:       bgCtx.Err().Error(),
+						Score:       -1.0,
+						WeeklyScore: -1.0,
+					},
+				}
+				return
+			}
+
+			summary, err := autoFetchQuotaFn(bgCtx, cand.name)
+			if err != nil {
+				resCh <- autoFetchResult{
+					name: cand.name,
+					score: ProfileScore{
+						ProfileName: cand.name,
+						Priority:    cand.priority,
+						Active:      false,
+						Error:       err.Error(),
+						Score:       -1.0,
+						WeeklyScore: -1.0,
+					},
+				}
+				return
+			}
+			resCh <- autoFetchResult{
+				name: cand.name,
+				score: ProfileScore{
+					ProfileName: cand.name,
+					Priority:    cand.priority,
+					Active:      true,
+					Score:       Calculate5HQuotaScore(summary),
+					WeeklyScore: CalculateWeeklyQuotaScore(summary),
+				},
+			}
+		}(c)
+	}
+
+	go func() {
+		wg.Wait()
+		bgCancel()
+	}()
+
+	var errorMsgs []string
+	recordResult := func(r autoFetchResult) {
+		delete(pending, r.name)
+		if r.score.Active && r.score.Score >= 0 {
+			results[r.name] = r.score
+		} else if !r.score.Active {
+			errorMsgs = append(errorMsgs, fmt.Sprintf("%s: %s", r.name, r.score.Error))
+		} else {
+			errorMsgs = append(errorMsgs, fmt.Sprintf("%s: no 5h quota info", r.name))
+		}
+	}
+
+	budgetTimer := time.NewTimer(autoQuotaWaitBudget)
+	defer budgetTimer.Stop()
+	budgetExpired := false
+
+	for len(pending) > 0 {
+		if budgetExpired {
+			var current []ProfileScore
+			for _, s := range results {
+				current = append(current, s)
+			}
+			if hasHealthyCandidate(current) {
+				// Include recent fallback caches (<= AutoQuotaFallbackCacheMaxAge) for still-pending
+				// profiles so they are not skipped unfairly when narrowly missing the wait budget.
+				for name, cand := range pending {
+					if cand.fallbackScore != nil {
+						results[name] = *cand.fallbackScore
+					}
+				}
+				return results, errorMsgs, nil
+			}
+		}
+
+		if !budgetExpired {
+			select {
+			case r := <-resCh:
+				recordResult(r)
+			case <-budgetTimer.C:
+				budgetExpired = true
+				// Drain any results that arrived right as the budget timer fired.
+			drainLoop:
+				for len(pending) > 0 {
+					select {
+					case r := <-resCh:
+						recordResult(r)
+					default:
+						break drainLoop
+					}
+				}
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		} else {
+			select {
+			case r := <-resCh:
+				recordResult(r)
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+	}
+
+	return results, errorMsgs, nil
+}
+
+// SelectBestProfileFilteredDetailed selects the best profile (filtered by filterFn if provided)
+// using Priority, 5h, and Weekly Quota rules.
+// Per-profile caches newer than AutoQuotaCacheFreshTTL (aligned with the Herdr watcher) are reused
+// immediately; stale profiles whose weekly quota is still < 20% before a future reset are deferred
+// to background refresh unless no other healthy candidate exists; remaining stale profiles are fetched
+// in parallel with a short wait budget (AutoQuotaWaitBudget) while letting slow refreshes finish
+// warming the disk cache in the background.
 func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profileName string) bool) (*ProfileScore, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	targets, priorities, err := resolveAutoCandidateTargets(filterFn)
 	if err != nil {
 		return nil, err
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	maxWorkers := 6
-	if maxWorkers > len(targets) {
-		maxWorkers = len(targets)
-	}
-	semaphore := make(chan struct{}, maxWorkers)
-
-	var wg sync.WaitGroup
-	scores := make([]ProfileScore, len(targets))
-
-	for i, pName := range targets {
-		wg.Add(1)
-		go func(index int, name string) {
-			defer wg.Done()
-			semaphore <- struct{}{}
-			defer func() { <-semaphore }()
-
-			prio := priorities[name]
-			summary, err := FetchQuota(fetchCtx, name)
-			if err != nil {
-				scores[index] = ProfileScore{
-					ProfileName: name,
-					Priority:    prio,
-					Active:      false,
-					Error:       err.Error(),
-					Score:       -1.0,
-					WeeklyScore: -1.0,
-				}
-			} else {
-				score := Calculate5HQuotaScore(summary)
-				weeklyScore := CalculateWeeklyQuotaScore(summary)
-				scores[index] = ProfileScore{
-					ProfileName: name,
-					Priority:    prio,
-					Active:      true,
-					Score:       score,
-					WeeklyScore: weeklyScore,
-				}
-			}
-		}(i, pName)
+	now := autoNowFn()
+	fresh, toFetch, deferred := buildAutoCandidatePlan(targets, priorities, now)
+	baseResults := make(map[string]ProfileScore, len(fresh))
+	for _, s := range fresh {
+		baseResults[s.ProfileName] = s
 	}
 
-	wg.Wait()
+	// Fast path: every non-deferred profile already has a fresh cache (< AutoQuotaCacheFreshTTL)
+	// and at least one fresh candidate is healthy.
+	if len(toFetch) == 0 && hasHealthyCandidate(fresh) {
+		refreshDeferredProfilesAsync(ctx, deferred, now)
+		currentDefault, _ := GetCurrent()
+		return selectWinningProfileScore(fresh, currentDefault), nil
+	}
 
-	currentDefault, _ := GetCurrent()
+	// If no non-deferred profiles need fetching (or all healthy options may be missing),
+	// promote deferred low-weekly profiles into the live fetch set.
+	deferredPromoted := false
+	if len(toFetch) == 0 && len(deferred) > 0 {
+		toFetch = deferred
+		deferred = nil
+		deferredPromoted = true
+	}
 
-	var validScores []ProfileScore
-	var errorMsgs []string
+	results, errorMsgs, fetchErr := fetchAutoCandidatesWithBudget(ctx, baseResults, toFetch)
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
 
-	for _, s := range scores {
-		if s.Active && s.Score >= 0 {
-			validScores = append(validScores, s)
-		} else if !s.Active {
-			errorMsgs = append(errorMsgs, fmt.Sprintf("%s: %s", s.ProfileName, s.Error))
-		} else {
-			errorMsgs = append(errorMsgs, fmt.Sprintf("%s: no 5h quota info", s.ProfileName))
+	validScores := make([]ProfileScore, 0, len(results))
+	for _, s := range results {
+		validScores = append(validScores, s)
+	}
+
+	// If no healthy candidate exists yet and some low-weekly profiles were deferred, fetch them now
+	// so fallback selection uses fresh data instead of stale assumptions.
+	if !deferredPromoted && len(deferred) > 0 && !hasHealthyCandidate(validScores) {
+		moreResults, moreErrors, moreErr := fetchAutoCandidatesWithBudget(ctx, results, deferred)
+		if moreErr != nil {
+			return nil, moreErr
 		}
+		results = moreResults
+		errorMsgs = append(errorMsgs, moreErrors...)
+		validScores = validScores[:0]
+		for _, s := range results {
+			validScores = append(validScores, s)
+		}
+		deferred = nil
+	}
+
+	if len(deferred) > 0 {
+		refreshDeferredProfilesAsync(ctx, deferred, now)
 	}
 
 	if len(validScores) == 0 {
@@ -414,6 +736,7 @@ func SelectBestProfileFilteredDetailed(ctx context.Context, filterFn func(profil
 		return nil, fmt.Errorf("no active profiles with valid 5h quota information found")
 	}
 
+	currentDefault, _ := GetCurrent()
 	return selectWinningProfileScore(validScores, currentDefault), nil
 }
 
