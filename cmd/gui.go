@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -77,14 +78,32 @@ var guiCmd = &cobra.Command{
 
 		fmt.Printf("Launching Antigravity 2.0 GUI (%s)...\n", targetProfile)
 
-		// Launch Antigravity GUI with isolated HOME environment
-		openCmd := exec.Command("open", "-a", "/Applications/Antigravity.app", "--env", "HOME="+profileDir)
+		// Launch Antigravity GUI with isolated HOME and shared host caches/toolchains
+		realUserHome, _ := profile.GetRealUserHome()
+		openCmd := exec.Command("open", buildGuiOpenArgs(profileDir, realUserHome)...)
 		if err := openCmd.Run(); err != nil {
 			return fmt.Errorf("failed to launch Antigravity 2.0 GUI: %w", err)
 		}
 
 		return nil
 	},
+}
+
+func buildGuiOpenArgs(profileDir, realUserHome string) []string {
+	args := []string{"-a", "/Applications/Antigravity.app", "--env", "HOME=" + profileDir}
+	if realUserHome != "" {
+		args = append(args, "--env", "AGYS_REAL_HOME="+realUserHome)
+	}
+	shared := profile.SharedCacheEnv(realUserHome)
+	keys := make([]string, 0, len(shared))
+	for k := range shared {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		args = append(args, "--env", k+"="+shared[k])
+	}
+	return args
 }
 
 func isAntigravityRunning() bool {

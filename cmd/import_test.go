@@ -36,12 +36,14 @@ func TestBuildSSHImportRemoteCmd(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"profiles",
+		"shared",
 		"mcp_shared.json",
 		"priorities.json",
 		"disabled.json",
 		"current",
 		"COPYFILE_DISABLE=1",
 		"--exclude=.agys.lock",
+		"--exclude=shared",
 		"--exclude=profiles/*/.gemini/antigravity-cli/conversations",
 		"--exclude=profiles/*/.gemini/antigravity-cli/brain",
 		"--exclude=.cache",

@@ -129,6 +129,144 @@ func ShouldSkipArchiveEntry(relPathInsideProfile string, info os.FileInfo) (skip
 	return shouldSkipArchivePath(relPathInsideProfile, isSymlink, info.IsDir(), isSpecial, false)
 }
 
+func isSharedHistorySymlinkPath(relSlash string) bool {
+	clean := strings.TrimPrefix(filepath.ToSlash(relSlash), "./")
+	for _, sub := range SharedHistorySubdirs {
+		if clean == ".gemini/antigravity-cli/"+sub {
+			return true
+		}
+	}
+	return false
+}
+
+func writeDirTreeToTar(tw *tar.Writer, rootDir, archivePrefix string) error {
+	return filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(rootDir, p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0 {
+			return nil
+		}
+		base := filepath.Base(p)
+		if base == ".DS_Store" || strings.HasPrefix(base, "._") || strings.HasPrefix(base, ".agys-tmp-") {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		header, err := tar.FileInfoHeader(info, info.Name())
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			header.Name = filepath.ToSlash(archivePrefix)
+		} else {
+			header.Name = filepath.ToSlash(path.Join(filepath.ToSlash(archivePrefix), filepath.ToSlash(rel)))
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			header.Linkname = linkTarget
+		}
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			file, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(tw, file)
+			file.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func writeProfileToTar(tw *tar.Writer, baseDir, profileName, profileDir string, derefShared bool) (sawSharedLink bool, err error) {
+	err = filepath.Walk(profileDir, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		relInsideProfile, err := filepath.Rel(profileDir, p)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relInsideProfile)
+
+		// Dereference shared history symlinks for self-contained single-profile exports,
+		// or skip them in multi-profile exports (where shared/antigravity-cli is archived once).
+		if info.Mode()&os.ModeSymlink != 0 && isSharedHistorySymlinkPath(relSlash) {
+			sawSharedLink = true
+			if derefShared {
+				if resolved, rerr := filepath.EvalSymlinks(p); rerr == nil {
+					if rinfo, serr := os.Stat(resolved); serr == nil && rinfo.IsDir() {
+						return writeDirTreeToTar(tw, resolved, path.Join(profileName, relSlash))
+					}
+				}
+			}
+			return nil
+		}
+
+		skip, isDir := ShouldSkipArchiveEntry(relInsideProfile, info)
+		if skip {
+			if isDir {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		relPath, err := filepath.Rel(baseDir, p)
+		if err != nil {
+			return err
+		}
+		relPath = filepath.ToSlash(relPath)
+
+		header, err := tar.FileInfoHeader(info, info.Name())
+		if err != nil {
+			return err
+		}
+		header.Name = relPath
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			header.Linkname = linkTarget
+		}
+
+		if err := tw.WriteHeader(header); err != nil {
+			return err
+		}
+
+		if info.Mode().IsRegular() {
+			file, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(tw, file)
+			file.Close()
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	})
+	return sawSharedLink, err
+}
+
 // ShouldSkipArchiveHeader determines whether a tar archive entry inside a profile should be skipped on import.
 func ShouldSkipArchiveHeader(relPathInsideProfile string, header *tar.Header, noHistory bool) bool {
 	if header == nil {
@@ -136,12 +274,17 @@ func ShouldSkipArchiveHeader(relPathInsideProfile string, header *tar.Header, no
 	}
 	isDir := header.Typeflag == tar.TypeDir
 	isSymlink := header.Typeflag == tar.TypeSymlink
+	// Never bake remote host absolute symlinks for shared history into imported profiles.
+	if isSymlink && isSharedHistorySymlinkPath(relPathInsideProfile) {
+		return true
+	}
 	isSpecial := header.Typeflag != tar.TypeDir && header.Typeflag != tar.TypeReg && header.Typeflag != tar.TypeSymlink
 	skip, _ := shouldSkipArchivePath(relPathInsideProfile, isSymlink, isDir, isSpecial, noHistory)
 	return skip
 }
 
 // ExportProfile packages a profile directory into a gzipped tar archive.
+// Shared history symlinks are dereferenced so single-profile exports remain portable.
 func ExportProfile(profileName string, writer io.Writer) error {
 	exists, profileDir, err := Exists(profileName)
 	if err != nil {
@@ -158,65 +301,7 @@ func ExportProfile(profileName string, writer io.Writer) error {
 	defer tw.Close()
 
 	baseDir := filepath.Dir(profileDir)
-	err = filepath.Walk(profileDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		relInsideProfile, err := filepath.Rel(profileDir, path)
-		if err != nil {
-			return err
-		}
-
-		skip, isDir := ShouldSkipArchiveEntry(relInsideProfile, info)
-		if skip {
-			if isDir {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-
-		relPath, err := filepath.Rel(baseDir, path)
-		if err != nil {
-			return err
-		}
-
-		relPath = filepath.ToSlash(relPath)
-
-		header, err := tar.FileInfoHeader(info, info.Name())
-		if err != nil {
-			return err
-		}
-
-		header.Name = relPath
-
-		if info.Mode()&os.ModeSymlink != 0 {
-			linkTarget, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			header.Linkname = linkTarget
-		}
-
-		if err := tw.WriteHeader(header); err != nil {
-			return err
-		}
-
-		if info.Mode().IsRegular() {
-			file, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			_, err = io.Copy(tw, file)
-			file.Close()
-			if err != nil {
-				return err
-			}
-		}
-
-		return nil
-	})
-	if err != nil {
+	if _, err := writeProfileToTar(tw, baseDir, profileName, profileDir, true); err != nil {
 		return err
 	}
 
@@ -416,68 +501,25 @@ func ExportAll(writer io.Writer) error {
 		return err
 	}
 
+	sawShared := false
 	for _, pName := range profiles {
 		profileDir := filepath.Join(baseDir, pName)
-		err = filepath.Walk(profileDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return err
-			}
-
-			relInsideProfile, err := filepath.Rel(profileDir, path)
-			if err != nil {
-				return err
-			}
-
-			skip, isDir := ShouldSkipArchiveEntry(relInsideProfile, info)
-			if skip {
-				if isDir {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-
-			relPath, err := filepath.Rel(baseDir, path)
-			if err != nil {
-				return err
-			}
-
-			relPath = filepath.ToSlash(relPath)
-
-			header, err := tar.FileInfoHeader(info, info.Name())
-			if err != nil {
-				return err
-			}
-
-			header.Name = relPath
-
-			if info.Mode()&os.ModeSymlink != 0 {
-				linkTarget, err := os.Readlink(path)
-				if err != nil {
-					return err
-				}
-				header.Linkname = linkTarget
-			}
-
-			if err := tw.WriteHeader(header); err != nil {
-				return err
-			}
-
-			if info.Mode().IsRegular() {
-				file, err := os.Open(path)
-				if err != nil {
-					return err
-				}
-				_, err = io.Copy(tw, file)
-				file.Close()
-				if err != nil {
-					return err
-				}
-			}
-
-			return nil
-		})
+		linked, err := writeProfileToTar(tw, baseDir, pName, profileDir, false)
 		if err != nil {
 			return err
+		}
+		if linked {
+			sawShared = true
+		}
+	}
+
+	if sawShared {
+		if sharedDir, sErr := GetSharedHistoryDir(); sErr == nil {
+			if info, statErr := os.Stat(sharedDir); statErr == nil && info.IsDir() {
+				if err := writeDirTreeToTar(tw, sharedDir, "shared/antigravity-cli"); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -539,6 +581,13 @@ func ImportAll(reader io.Reader, overwrite bool) error {
 			return err
 		}
 		if len(parts) == 0 {
+			continue
+		}
+
+		if len(parts) >= 2 && parts[0] == "shared" && parts[1] == "antigravity-cli" {
+			if err := extractSharedHistoryEntry(tr, header, parts[2:]); err != nil {
+				return err
+			}
 			continue
 		}
 
@@ -620,6 +669,15 @@ func ImportAgysState(reader io.Reader, opts AgysImportOptions) (*AgysImportResul
 			continue
 		}
 
+		if len(parts) >= 2 && parts[0] == "shared" && parts[1] == "antigravity-cli" {
+			if !opts.NoHistory {
+				if err := extractSharedHistoryEntry(tr, header, parts[2:]); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+
 		if parts[0] == "profiles" {
 			if len(parts) == 1 {
 				continue
@@ -682,6 +740,24 @@ func ImportAgysState(reader io.Reader, opts AgysImportOptions) (*AgysImportResul
 	}
 
 	return result, nil
+}
+
+func extractSharedHistoryEntry(tr *tar.Reader, header *tar.Header, subParts []string) error {
+	if len(subParts) == 0 {
+		return nil
+	}
+	sharedDir, err := GetSharedHistoryDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(sharedDir, 0700); err != nil {
+		return fmt.Errorf("failed to create shared history directory: %w", err)
+	}
+	targetPath := filepath.Join(sharedDir, filepath.Join(subParts...))
+	if err := checkTargetWithinDir(sharedDir, targetPath, header.Name); err != nil {
+		return err
+	}
+	return extractTarEntry(tr, header, targetPath)
 }
 
 func pruneMirrorTargets(agysDir, baseDir string, importedProfiles, importedGlobals map[string]bool, result *AgysImportResult) error {

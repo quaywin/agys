@@ -167,13 +167,16 @@ func runDoctor(ctx context.Context) error {
 		fmt.Printf("  \033[1;32m✓\033[0m cleaned %d stale temp/session file(s)\n", cleanedStale)
 	}
 	var totalCacheBytes int64
-	var bloatedProfiles []string
+	var bloatedProfiles, toolchainProfiles []string
 	for _, p := range profiles {
 		if cacheBytes, cacheErr := profile.GetProfileCacheSize(p); cacheErr == nil {
 			totalCacheBytes += cacheBytes
 			if cacheBytes >= doctorCacheWarnThreshold {
 				bloatedProfiles = append(bloatedProfiles, fmt.Sprintf("%s (%s)", p, profile.FormatBytes(cacheBytes)))
 			}
+		}
+		if dirs, toolErr := profile.GetProfileToolchainDirs(p); toolErr == nil && len(dirs) > 0 {
+			toolchainProfiles = append(toolchainProfiles, fmt.Sprintf("%s (%s)", p, strings.Join(dirs, ", ")))
 		}
 	}
 	if len(bloatedProfiles) > 0 {
@@ -182,6 +185,42 @@ func runDoctor(ctx context.Context) error {
 		warnings++
 	} else {
 		fmt.Printf("  \033[1;32m✓\033[0m profile caches %s (healthy)\n", profile.FormatBytes(totalCacheBytes))
+	}
+	if len(toolchainProfiles) > 0 {
+		fmt.Printf("  \033[1;33m!\033[0m duplicated toolchains in: %s — run 'agys clean --include-toolchains --dry-run'\n",
+			strings.Join(toolchainProfiles, ", "))
+		warnings++
+	}
+	if profile.IsSharedHistoryEnabled() {
+		statuses, sharedDir, isCustom, sErr := profile.GetAllProfilesStorageStatus(profiles)
+		var brokenProfiles, localProfiles []string
+		for _, p := range profiles {
+			if st, ok := statuses[p]; ok && st != nil {
+				if len(st.BrokenLinks) > 0 {
+					brokenProfiles = append(brokenProfiles, p)
+				} else if len(st.LocalDirs) > 0 {
+					localProfiles = append(localProfiles, p)
+				}
+			}
+		}
+		if sErr != nil {
+			fmt.Printf("  \033[1;33m!\033[0m shared history error: %v\n", sErr)
+			warnings++
+		} else if len(brokenProfiles) > 0 {
+			fmt.Printf("  \033[1;33m!\033[0m broken shared history link(s) in: %s (target: %s)\n",
+				strings.Join(brokenProfiles, ", "), sharedDir)
+			warnings++
+		} else if len(localProfiles) > 0 {
+			origin := ""
+			if isCustom {
+				origin = " [custom]"
+			}
+			fmt.Printf("  \033[1;33m!\033[0m shared history%s ready · local profile(s) not migrated: %s — run 'agys storage share'\n",
+				origin, strings.Join(localProfiles, ", "))
+			warnings++
+		} else {
+			fmt.Printf("  \033[1;32m✓\033[0m shared history (%s)\n", sharedDir)
+		}
 	}
 
 	// 6. Final Summary

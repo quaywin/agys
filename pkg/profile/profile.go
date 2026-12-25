@@ -166,6 +166,7 @@ func Create(name string) (string, error) {
 	_ = SyncHerdrIntegration(profileDir)
 	_ = EnsureGitConfig(profileDir)
 	_ = EnsureGlobalSkills(profileDir)
+	_ = EnsureSharedHistory(profileDir)
 	_ = EnsureOnboardingCompleted(profileDir)
 	return profileDir, nil
 }
@@ -450,6 +451,27 @@ func isProfileLocalPath(p string) bool {
 	return false
 }
 
+// SharedCacheEnv returns redirected shared cache and toolchain environment variables for realUserHome
+// while preserving any existing user-configured variables outside .agys/profiles.
+func SharedCacheEnv(realUserHome string) map[string]string {
+	envMap := make(map[string]string)
+	applySharedCacheEnv(envMap, realUserHome)
+	return envMap
+}
+
+func applyNPMCasePair(envMap map[string]string, upperKey, lowerKey, sharedPath string) {
+	upper := os.Getenv(upperKey)
+	lower := os.Getenv(lowerKey)
+	if isProfileLocalPath(lower) {
+		envMap[lowerKey] = sharedPath
+	}
+	if upper == "" && lower == "" {
+		envMap[upperKey] = sharedPath
+	} else if isProfileLocalPath(upper) || (upper == "" && isProfileLocalPath(lower)) {
+		envMap[upperKey] = sharedPath
+	}
+}
+
 // applySharedCacheEnv redirects heavy tool caches, toolchains, and runtime managers to realUserHome
 // so multiple isolated profiles do not duplicate multi-gigabyte caches or SDKs on disk.
 // Existing user-configured environment variables outside .agys/profiles are preserved.
@@ -482,6 +504,7 @@ func applySharedCacheEnv(envMap map[string]string, realUserHome string) {
 		{"MISE_CACHE_DIR", []string{".cache", "mise"}},
 		{"UV_PYTHON_INSTALL_DIR", []string{".local", "share", "uv", "python"}},
 		{"UV_TOOL_DIR", []string{".local", "share", "uv", "tools"}},
+		{"UV_TOOL_BIN_DIR", []string{".local", "bin"}},
 		{"HEX_HOME", []string{".hex"}},
 		{"MIX_HOME", []string{".mix"}},
 		{"NVM_DIR", []string{".nvm"}},
@@ -489,24 +512,37 @@ func applySharedCacheEnv(envMap map[string]string, realUserHome string) {
 		{"BUN_INSTALL", []string{".bun"}},
 		{"PYENV_ROOT", []string{".pyenv"}},
 		{"ASDF_DATA_DIR", []string{".asdf"}},
+		{"RBENV_ROOT", []string{".rbenv"}},
+		{"GRADLE_USER_HOME", []string{".gradle"}},
+		{"PUB_CACHE", []string{".pub-cache"}},
+		{"CP_HOME_DIR", []string{".cocoapods"}},
 	}
 
+	var sharedNpmDevDir string
 	if runtime.GOOS == "darwin" {
 		sharedDirs = append(sharedDirs,
 			envPathDefault{"GOCACHE", []string{"Library", "Caches", "go-build"}},
 			envPathDefault{"PLAYWRIGHT_BROWSERS_PATH", []string{"Library", "Caches", "ms-playwright"}},
 			envPathDefault{"ELECTRON_CACHE", []string{"Library", "Caches", "electron"}},
+			envPathDefault{"HOMEBREW_CACHE", []string{"Library", "Caches", "Homebrew"}},
+			envPathDefault{"DENO_DIR", []string{"Library", "Caches", "deno"}},
+			envPathDefault{"COMPOSER_CACHE_DIR", []string{"Library", "Caches", "composer"}},
 			envPathDefault{"FNM_DIR", []string{"Library", "Application Support", "fnm"}},
 			envPathDefault{"PNPM_HOME", []string{"Library", "pnpm"}},
 		)
+		sharedNpmDevDir = filepath.Join(realUserHome, "Library", "Caches", "node-gyp")
 	} else {
 		sharedDirs = append(sharedDirs,
 			envPathDefault{"GOCACHE", []string{".cache", "go-build"}},
 			envPathDefault{"PLAYWRIGHT_BROWSERS_PATH", []string{".cache", "ms-playwright"}},
 			envPathDefault{"ELECTRON_CACHE", []string{".cache", "electron"}},
+			envPathDefault{"HOMEBREW_CACHE", []string{".cache", "Homebrew"}},
+			envPathDefault{"DENO_DIR", []string{".cache", "deno"}},
+			envPathDefault{"COMPOSER_CACHE_DIR", []string{".cache", "composer"}},
 			envPathDefault{"FNM_DIR", []string{".local", "share", "fnm"}},
 			envPathDefault{"PNPM_HOME", []string{".local", "share", "pnpm"}},
 		)
+		sharedNpmDevDir = filepath.Join(realUserHome, ".cache", "node-gyp")
 	}
 
 	for _, item := range sharedDirs {
@@ -517,19 +553,10 @@ func applySharedCacheEnv(envMap map[string]string, realUserHome string) {
 		}
 	}
 
-	// Respect lowercase npm_config_cache if configured outside .agys/profiles, and
+	// Respect lowercase npm_config_* if configured outside .agys/profiles, and
 	// override both casings if either points inside a profile directory.
-	npmCacheUpper := os.Getenv("NPM_CONFIG_CACHE")
-	npmCacheLower := os.Getenv("npm_config_cache")
-	sharedNpmCache := filepath.Join(realUserHome, ".npm")
-	if isProfileLocalPath(npmCacheLower) {
-		envMap["npm_config_cache"] = sharedNpmCache
-	}
-	if npmCacheUpper == "" && npmCacheLower == "" {
-		envMap["NPM_CONFIG_CACHE"] = sharedNpmCache
-	} else if isProfileLocalPath(npmCacheUpper) || (npmCacheUpper == "" && isProfileLocalPath(npmCacheLower)) {
-		envMap["NPM_CONFIG_CACHE"] = sharedNpmCache
-	}
+	applyNPMCasePair(envMap, "NPM_CONFIG_CACHE", "npm_config_cache", filepath.Join(realUserHome, ".npm"))
+	applyNPMCasePair(envMap, "NPM_CONFIG_DEVDIR", "npm_config_devdir", sharedNpmDevDir)
 
 	// Only default GOMODCACHE when GOPATH is also defaulted to realUserHome/go,
 	// or when GOMODCACHE itself points inside a profile directory.
@@ -545,6 +572,7 @@ func BuildCmdContext(ctx context.Context, profileDir string, args ...string) *ex
 	_ = SyncHerdrIntegration(profileDir)
 	_ = EnsureGitConfig(profileDir)
 	_ = EnsureGlobalSkills(profileDir)
+	_ = EnsureSharedHistory(profileDir)
 	CleanStaleProfileBinaries(profileDir)
 
 	return buildIsolatedAgyCmd(ctx, profileDir, args...)

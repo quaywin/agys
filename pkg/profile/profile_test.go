@@ -1078,6 +1078,8 @@ func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(profDir, ".cache"))
 	t.Setenv("NPM_CONFIG_CACHE", "")
 	t.Setenv("npm_config_cache", "")
+	t.Setenv("NPM_CONFIG_DEVDIR", "")
+	t.Setenv("npm_config_devdir", "")
 	t.Setenv("RUSTUP_HOME", filepath.Join(profDir, ".rustup"))
 	t.Setenv("CARGO_HOME", "")
 	t.Setenv("GOCACHE", filepath.Join(profDir, "Library", "Caches", "go-build"))
@@ -1090,10 +1092,14 @@ func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
 	t.Setenv("PUPPETEER_CACHE_DIR", "")
 	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", filepath.Join(profDir, "Library", "Caches", "ms-playwright"))
 	t.Setenv("ELECTRON_CACHE", "")
+	t.Setenv("HOMEBREW_CACHE", filepath.Join(profDir, "Library", "Caches", "Homebrew"))
+	t.Setenv("DENO_DIR", "")
+	t.Setenv("COMPOSER_CACHE_DIR", "")
 	t.Setenv("MISE_DATA_DIR", filepath.Join(profDir, ".local", "share", "mise"))
 	t.Setenv("MISE_CACHE_DIR", "")
 	t.Setenv("UV_PYTHON_INSTALL_DIR", "")
 	t.Setenv("UV_TOOL_DIR", "")
+	t.Setenv("UV_TOOL_BIN_DIR", "")
 	t.Setenv("HEX_HOME", "")
 	t.Setenv("MIX_HOME", "")
 	t.Setenv("NVM_DIR", "")
@@ -1103,6 +1109,10 @@ func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
 	t.Setenv("BUN_INSTALL", "")
 	t.Setenv("PYENV_ROOT", "")
 	t.Setenv("ASDF_DATA_DIR", "")
+	t.Setenv("RBENV_ROOT", filepath.Join(profDir, ".rbenv"))
+	t.Setenv("GRADLE_USER_HOME", "")
+	t.Setenv("PUB_CACHE", "")
+	t.Setenv("CP_HOME_DIR", "")
 	t.Setenv("GOPATH", customGoPath)
 	t.Setenv("GOMODCACHE", "")
 
@@ -1140,6 +1150,7 @@ func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
 		"MISE_CACHE_DIR":        filepath.Join(tempHome, ".cache", "mise"),
 		"UV_PYTHON_INSTALL_DIR": filepath.Join(tempHome, ".local", "share", "uv", "python"),
 		"UV_TOOL_DIR":           filepath.Join(tempHome, ".local", "share", "uv", "tools"),
+		"UV_TOOL_BIN_DIR":       filepath.Join(tempHome, ".local", "bin"),
 		"HEX_HOME":              filepath.Join(tempHome, ".hex"),
 		"MIX_HOME":              filepath.Join(tempHome, ".mix"),
 		"NVM_DIR":               filepath.Join(tempHome, ".nvm"),
@@ -1147,17 +1158,29 @@ func TestBuildCmd_SharesCacheAndToolchainEnv(t *testing.T) {
 		"BUN_INSTALL":           filepath.Join(tempHome, ".bun"),
 		"PYENV_ROOT":            filepath.Join(tempHome, ".pyenv"),
 		"ASDF_DATA_DIR":         filepath.Join(tempHome, ".asdf"),
+		"RBENV_ROOT":            filepath.Join(tempHome, ".rbenv"),
+		"GRADLE_USER_HOME":      filepath.Join(tempHome, ".gradle"),
+		"PUB_CACHE":             filepath.Join(tempHome, ".pub-cache"),
+		"CP_HOME_DIR":           filepath.Join(tempHome, ".cocoapods"),
 	}
 	if runtime.GOOS == "darwin" {
 		expectedShared["GOCACHE"] = filepath.Join(tempHome, "Library", "Caches", "go-build")
 		expectedShared["PLAYWRIGHT_BROWSERS_PATH"] = filepath.Join(tempHome, "Library", "Caches", "ms-playwright")
 		expectedShared["ELECTRON_CACHE"] = filepath.Join(tempHome, "Library", "Caches", "electron")
+		expectedShared["HOMEBREW_CACHE"] = filepath.Join(tempHome, "Library", "Caches", "Homebrew")
+		expectedShared["DENO_DIR"] = filepath.Join(tempHome, "Library", "Caches", "deno")
+		expectedShared["COMPOSER_CACHE_DIR"] = filepath.Join(tempHome, "Library", "Caches", "composer")
+		expectedShared["NPM_CONFIG_DEVDIR"] = filepath.Join(tempHome, "Library", "Caches", "node-gyp")
 		expectedShared["FNM_DIR"] = filepath.Join(tempHome, "Library", "Application Support", "fnm")
 		expectedShared["PNPM_HOME"] = filepath.Join(tempHome, "Library", "pnpm")
 	} else {
 		expectedShared["GOCACHE"] = filepath.Join(tempHome, ".cache", "go-build")
 		expectedShared["PLAYWRIGHT_BROWSERS_PATH"] = filepath.Join(tempHome, ".cache", "ms-playwright")
 		expectedShared["ELECTRON_CACHE"] = filepath.Join(tempHome, ".cache", "electron")
+		expectedShared["HOMEBREW_CACHE"] = filepath.Join(tempHome, ".cache", "Homebrew")
+		expectedShared["DENO_DIR"] = filepath.Join(tempHome, ".cache", "deno")
+		expectedShared["COMPOSER_CACHE_DIR"] = filepath.Join(tempHome, ".cache", "composer")
+		expectedShared["NPM_CONFIG_DEVDIR"] = filepath.Join(tempHome, ".cache", "node-gyp")
 		expectedShared["FNM_DIR"] = filepath.Join(tempHome, ".local", "share", "fnm")
 		expectedShared["PNPM_HOME"] = filepath.Join(tempHome, ".local", "share", "pnpm")
 	}

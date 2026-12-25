@@ -13,6 +13,7 @@ func TestMigrateConversation_Success(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	srcProfile := "profile-src"
 	destProfile := "profile-dst"
@@ -178,6 +179,7 @@ func TestFindProfileAndConvByLatestConversation(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	p1 := "work"
 	p2 := "personal"
@@ -209,5 +211,66 @@ func TestFindProfileAndConvByLatestConversation(t *testing.T) {
 	prof, conv, err = FindProfileAndConvByLatestConversation()
 	if err != nil || prof != p1 || conv != "conv-work" {
 		t.Errorf("expected (%q, %q), got (%q, %q, err: %v)", p1, "conv-work", prof, conv, err)
+	}
+}
+
+func TestMigrateConversation_SharedHistoryPreservesDataAndListDeduplicates(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	srcDir, err := profile.Create("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dstDir, err := profile.Create("beta")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	convID := "shared-conv-001"
+	transcriptPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcriptPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcriptPath, []byte(`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"shared test"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "conversations", convID+".db")
+	if err := os.WriteFile(dbPath, []byte("SQLite format 3\x00shared"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pbPath := filepath.Join(srcDir, ".gemini", "antigravity-cli", "annotations", convID+".pbtxt")
+	if err := os.WriteFile(pbPath, []byte(`title: "Shared"`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// MigrateConversation must NOT delete shared brain/db/annotations when both profiles resolve to the same physical dir.
+	if err := MigrateConversation(convID, "alpha", "beta"); err != nil {
+		t.Fatalf("MigrateConversation on shared history failed: %v", err)
+	}
+	for _, p := range []string{
+		filepath.Join(dstDir, ".gemini", "antigravity-cli", "brain", convID, ".system_generated", "logs", "transcript.jsonl"),
+		filepath.Join(dstDir, ".gemini", "antigravity-cli", "conversations", convID+".db"),
+		filepath.Join(dstDir, ".gemini", "antigravity-cli", "annotations", convID+".pbtxt"),
+	} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("expected shared file %s to be preserved after MigrateConversation: %v", p, err)
+		}
+	}
+
+	// ListSessions across all profiles must deduplicate shared conversations.
+	sessions, err := ListSessions(t.Context(), SessionFilter{All: true})
+	if err != nil {
+		t.Fatalf("ListSessions failed: %v", err)
+	}
+	count := 0
+	for _, s := range sessions {
+		if s.ConvID == convID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected shared conversation %q to appear once in ListSessions, got %d (%+v)", convID, count, sessions)
 	}
 }

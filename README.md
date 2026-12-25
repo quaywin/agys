@@ -283,13 +283,27 @@ agys mcp sync work --all
 agys mcp remove chrome-devtools
 ```
 
-### Health Doctor (`agys doctor`) & Model Discovery (`agys models`)
+### Health Doctor (`agys doctor`), Cleanup (`agys clean`), Storage (`agys storage`) & Model Discovery (`agys models`)
 
 ```bash
-agys doctor              # alias: health — audits agy binary, tokens, Keychain, models, Herdr RPC
+agys doctor              # alias: health — audits agy binary, tokens, Keychain, models, Herdr RPC, and storage
 agys models              # show detected Flash, Pro, and Gemini 4+ (Hydrogen/Carbon/Neon/Argon) models
 agys models --refresh    # force refresh (`-r`)
+
+# Reclaim caches, duplicated toolchains/runtime managers, stale scratch, and old history
+agys clean --dry-run
+agys clean --include-toolchains --include-scratch --older-than 14d
+agys clean --include-history --older-than 90d
+
+# Shared conversation storage (enabled by default for new profiles; opt out via AGYS_ISOLATED_HISTORY=1)
+agys storage status
+agys storage share --dry-run && agys storage share
+agys storage move /path/to/external-drive/agys-shared
+agys storage isolate
 ```
+
+> **Shared History & Caches**: New profiles symlink UUID-scoped history directories (`conversations`, `brain`, `annotations`, `presence`, `media_cas`) to `~/.agys/shared/antigravity-cli/` (or custom `shared_dir` in `~/.agys/storage.json`), while OAuth tokens, `settings.json`, daemon sockets, and `conversation_summaries.db` remain isolated per profile. Heavy tool caches and runtime managers (`rustup`, `cargo`, `go`, `mise`, `uv`, `npm`, `node-gyp`, `Homebrew`, `rbenv`, `gradle`, `deno`, `pub-cache`, `composer`, `hex`, `mix`, `playwright`, etc.) are automatically redirected to the real `$HOME` across `agys run`, `acp`, `remote`, and `gui`.
+
 
 ### Clone, Export, Import/SSH Mirror, Rename & Delete
 
@@ -336,6 +350,9 @@ Stored under `~/.agys/` by default (override with `AGYS_DIR`):
 ├── mcp_shared.json              # Shared MCP server registry
 ├── models_cache.json            # Cached discovered models & supported efforts
 ├── priorities.json              # Profile priorities (`agys priority set`)
+├── storage.json                 # Shared history preference & optional custom `shared_dir` (`agys storage`)
+├── shared/
+│   └── antigravity-cli/         # Default shared conversations, brain, annotations, presence, media_cas
 ├── run/                         # Transient per-session switch request files (auto-cleaned)
 └── profiles/
     └── work/                    # Isolated HOME for profile "work"
@@ -359,6 +376,7 @@ Available Commands:
   add             Create a new profile and authenticate via agy
   alias           Generate shell aliases for configured profiles
   auto            Execute agy command automatically using profile with the best 5h Gemini quota
+  clean           Clean per-profile tool caches, duplicated toolchains, stale scratch/history, and temp files
   clone           Clone an existing profile to a new profile
   commit          Check staged git files with AI and commit using auto-selected or specified profile
   completion      Generate shell completion scripts
@@ -383,6 +401,7 @@ Available Commands:
   resume          List and resume previous conversation sessions by project and profile
   run             Execute agy command with specified profile, auto quota selection, or default profile
   ssh             Execute agys/agy natively on a remote server over SSH at a specific path
+  storage         Manage shared conversation storage and relocate history to another directory or drive
   switch          Switch the active agys session to another profile (run inside agy via !agys switch <profile>)
   upgrade         Upgrade agys CLI to the latest version
   use             Set or display the default active profile

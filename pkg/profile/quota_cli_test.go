@@ -347,6 +347,8 @@ func TestCLIUsageSingleflightDeduplicatesConcurrentCalls(t *testing.T) {
 	}
 
 	<-entered
+	// Give remaining workers a moment to block inside singleflight.Do before releasing the first flight.
+	time.Sleep(25 * time.Millisecond)
 	close(release)
 	wg.Wait()
 	close(errs)

@@ -531,3 +531,99 @@ func TestImportAgysState_DirectoryTraversal(t *testing.T) {
 	}
 }
 
+func TestExportImport_SharedHistoryPortableAndDeduplicated(t *testing.T) {
+	srcHome := t.TempDir()
+	srcAgys := filepath.Join(srcHome, ".agys")
+	t.Setenv("HOME", srcHome)
+	t.Setenv("AGYS_REAL_HOME", srcHome)
+	t.Setenv("AGYS_DIR", srcAgys)
+
+	pDir, err := Create("work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Create("personal"); err != nil {
+		t.Fatal(err)
+	}
+	convPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "conversations", "c1.db")
+	if err := os.WriteFile(convPath, []byte("shared-conv-payload"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Single-profile export dereferences shared symlinks so backup is portable.
+	var singleBuf bytes.Buffer
+	if err := ExportProfile("work", &singleBuf); err != nil {
+		t.Fatalf("ExportProfile failed: %v", err)
+	}
+	// 2. ExportAll archives shared/antigravity-cli once without remote absolute symlinks.
+	var allBuf bytes.Buffer
+	if err := ExportAll(&allBuf); err != nil {
+		t.Fatalf("ExportAll failed: %v", err)
+	}
+
+	// Restore into a completely fresh AGYS_DIR.
+	dstHome := t.TempDir()
+	dstAgys := filepath.Join(dstHome, ".agys")
+	t.Setenv("HOME", dstHome)
+	t.Setenv("AGYS_REAL_HOME", dstHome)
+	t.Setenv("AGYS_DIR", dstAgys)
+
+	if err := ImportProfile(bytes.NewReader(singleBuf.Bytes()), "restored", false); err != nil {
+		t.Fatalf("ImportProfile failed: %v", err)
+	}
+	restoredDB := filepath.Join(dstAgys, "profiles", "restored", ".gemini", "antigravity-cli", "conversations", "c1.db")
+	if data, err := os.ReadFile(restoredDB); err != nil || string(data) != "shared-conv-payload" {
+		t.Fatalf("expected dereferenced conversation in single export/import, got %q (err=%v)", string(data), err)
+	}
+
+	// Fresh target for ImportAll.
+	dstHome2 := t.TempDir()
+	dstAgys2 := filepath.Join(dstHome2, ".agys")
+	t.Setenv("HOME", dstHome2)
+	t.Setenv("AGYS_REAL_HOME", dstHome2)
+	t.Setenv("AGYS_DIR", dstAgys2)
+
+	if err := ImportAll(bytes.NewReader(allBuf.Bytes()), false); err != nil {
+		t.Fatalf("ImportAll failed: %v", err)
+	}
+	sharedDB := filepath.Join(dstAgys2, "shared", "antigravity-cli", "conversations", "c1.db")
+	if data, err := os.ReadFile(sharedDB); err != nil || string(data) != "shared-conv-payload" {
+		t.Fatalf("expected shared conversation restored by ImportAll, got %q (err=%v)", string(data), err)
+	}
+	// Remote absolute symlinks must NOT be baked into restored profiles.
+	if _, lerr := os.Lstat(filepath.Join(dstAgys2, "profiles", "work", ".gemini", "antigravity-cli", "conversations")); !os.IsNotExist(lerr) {
+		t.Fatalf("expected remote host symlink not to be imported verbatim, err=%v", lerr)
+	}
+
+	// 3. ImportAgysState respects NoHistory when archive contains shared/antigravity-cli.
+	dstHome3 := t.TempDir()
+	dstAgys3 := filepath.Join(dstHome3, ".agys")
+	t.Setenv("HOME", dstHome3)
+	t.Setenv("AGYS_REAL_HOME", dstHome3)
+	t.Setenv("AGYS_DIR", dstAgys3)
+
+	sharedEntries := []struct {
+		name     string
+		typeflag byte
+		body     string
+		linkname string
+		mode     int64
+	}{
+		{name: "profiles/work/.gemini/antigravity-cli/settings.json", typeflag: tar.TypeReg, body: `{}`},
+		{name: "profiles/work/.gemini/antigravity-cli/conversations", typeflag: tar.TypeSymlink, linkname: "/remote/.agys/shared/antigravity-cli/conversations"},
+		{name: "shared/antigravity-cli/conversations/s1.db", typeflag: tar.TypeReg, body: "shared-ssh"},
+	}
+	if _, err := ImportAgysState(buildTestTarGz(t, sharedEntries), AgysImportOptions{Overwrite: false, NoHistory: true}); err != nil {
+		t.Fatalf("ImportAgysState no-history failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dstAgys3, "shared", "antigravity-cli", "conversations", "s1.db")); !os.IsNotExist(err) {
+		t.Fatalf("expected shared history skipped with NoHistory=true, err=%v", err)
+	}
+	if _, err := ImportAgysState(buildTestTarGz(t, sharedEntries), AgysImportOptions{Overwrite: true, NoHistory: false}); err != nil {
+		t.Fatalf("ImportAgysState full failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dstAgys3, "shared", "antigravity-cli", "conversations", "s1.db")); err != nil || string(data) != "shared-ssh" {
+		t.Fatalf("expected shared history restored with NoHistory=false, got %q (err=%v)", string(data), err)
+	}
+}
+

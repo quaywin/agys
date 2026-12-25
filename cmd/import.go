@@ -73,6 +73,7 @@ Use --mirror with --ssh --all --force to also prune local profiles and global co
 			}
 			_ = profile.SyncAllProfilesGlobalSkills()
 			_ = profile.SyncAllProfilesGitConfig()
+			syncAllProfilesSharedHistory()
 
 			fmt.Println("Successfully imported all profiles.")
 			return nil
@@ -98,6 +99,9 @@ Use --mirror with --ssh --all --force to also prune local profiles and global co
 		}
 		_ = profile.SyncAllProfilesGlobalSkills()
 		_ = profile.SyncAllProfilesGitConfig()
+		if pDir, pErr := profile.GetProfileDir(targetName); pErr == nil {
+			_ = profile.EnsureSharedHistory(pDir)
+		}
 
 		fmt.Printf("Successfully imported profile as %q.\n", targetName)
 		return nil
@@ -156,6 +160,9 @@ func sshTarExcludeArgs(all bool, remoteProfile string, noHistory bool) []string 
 		patterns = append(patterns, remoteProfile+"/go")
 	}
 	if noHistory {
+		if all {
+			patterns = append(patterns, "shared")
+		}
 		prefix := remoteProfile
 		if all {
 			prefix = "profiles/*"
@@ -186,7 +193,7 @@ func buildSSHImportRemoteCmd(all bool, remoteProfile, remoteDir string, noHistor
 	var script string
 	if all {
 		script = fmt.Sprintf(
-			`agys_dir=%s; cd "$agys_dir" || exit 1; items=""; for p in profiles mcp_shared.json priorities.json disabled.json current; do if [ -e "$p" ]; then items="$items $p"; fi; done; if [ -z "$items" ]; then echo "no agys data found in $agys_dir" >&2; exit 1; fi; COPYFILE_DISABLE=1 tar -czf - %s $items`,
+			`agys_dir=%s; cd "$agys_dir" || exit 1; items=""; for p in profiles shared mcp_shared.json priorities.json disabled.json current; do if [ -e "$p" ]; then items="$items $p"; fi; done; if [ -z "$items" ]; then echo "no agys data found in $agys_dir" >&2; exit 1; fi; COPYFILE_DISABLE=1 tar -czf - %s $items`,
 			agysDirExpr, excludes,
 		)
 	} else {
@@ -361,6 +368,7 @@ func runImportFromSSH(ctx context.Context, sshHost string, args []string) error 
 
 	_ = profile.SyncAllProfilesGlobalSkills()
 	_ = profile.SyncAllProfilesGitConfig()
+	syncAllProfilesSharedHistory()
 
 	if importAll {
 		affected := make([]string, 0, len(result.Profiles)+len(result.PrunedProfiles))
@@ -389,6 +397,21 @@ func runImportFromSSH(ctx context.Context, sshHost string, args []string) error 
 		fmt.Printf("Successfully imported profile %q from %s.\n", targetProfile, sshHost)
 	}
 	return nil
+}
+
+func syncAllProfilesSharedHistory() {
+	if !profile.IsSharedHistoryEnabled() {
+		return
+	}
+	profiles, err := profile.List()
+	if err != nil {
+		return
+	}
+	for _, p := range profiles {
+		if pDir, pErr := profile.GetProfileDir(p); pErr == nil {
+			_ = profile.EnsureSharedHistory(pDir)
+		}
+	}
 }
 
 func init() {

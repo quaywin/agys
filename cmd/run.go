@@ -726,6 +726,10 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 	}
 
 	if profile.IsAuto(profileName) {
+		// When conversations live in the shared store, keep "auto" so quota-based selection picks the best enabled profile.
+		if profile.IsProfileUsingSharedHistory(detectedProfile) {
+			return profileName, normalizeResumeArgs(agyArgs, detectedConvID), nil
+		}
 		if profile.IsDisabled(detectedProfile) {
 			return profileName, agyArgs, fmt.Errorf("resumed conversation %s belongs to disabled profile %q (run `agys enable %s` or specify an enabled profile to migrate)", detectedConvID, detectedProfile, detectedProfile)
 		}
@@ -738,9 +742,17 @@ func resolveResumeProfile(profileName string, agyArgs []string, workingDir ...st
 	}
 
 	if profileName != detectedProfile {
-		// Explicit profile specified, different from detected owner:
-		// Migrate the conversation brain to the specified profile so the user can continue with the new profile.
-		fmt.Fprintf(os.Stderr, "[agys] Resuming conversation %s on specified profile %q (migrating brain from %q)...\n", detectedConvID, profileName, detectedProfile)
+		srcDir, _ := profile.GetProfileDir(detectedProfile)
+		dstDir, _ := profile.GetProfileDir(profileName)
+		sharedBrain := srcDir != "" && dstDir != "" && profile.SameRealPath(
+			filepath.Join(srcDir, ".gemini", "antigravity-cli", "brain"),
+			filepath.Join(dstDir, ".gemini", "antigravity-cli", "brain"),
+		)
+		if !sharedBrain {
+			// Explicit profile specified, different from detected owner:
+			// Migrate the conversation brain to the specified profile so the user can continue with the new profile.
+			fmt.Fprintf(os.Stderr, "[agys] Resuming conversation %s on specified profile %q (migrating brain from %q)...\n", detectedConvID, profileName, detectedProfile)
+		}
 		if err := session.MigrateConversation(detectedConvID, detectedProfile, profileName); err != nil {
 			return profileName, agyArgs, fmt.Errorf("failed to migrate conversation %s from %s to %s: %w", detectedConvID, detectedProfile, profileName, err)
 		}

@@ -357,6 +357,7 @@ func TestResolveResumeProfile(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", tempHome+"/.agys")
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	p1 := "work"
 	p2 := "personal"
@@ -461,6 +462,40 @@ func TestResolveResumeProfile(t *testing.T) {
 			t.Errorf("expected zeta conversation brain not to be overwritten by alpha: %v", statErr)
 		}
 	})
+}
+
+func TestResolveResumeProfile_SharedHistoryKeepsAuto(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+
+	dirA, err := profile.Create("alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := profile.Create("zeta"); err != nil {
+		t.Fatal(err)
+	}
+
+	convID := "shared-auto-conv"
+	brainDir := filepath.Join(dirA, ".gemini", "antigravity-cli", "brain", convID)
+	if err := os.MkdirAll(filepath.Join(brainDir, ".system_generated", "logs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brainDir, ".system_generated", "logs", "transcript.jsonl"), []byte(`{"step_index":0}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	resProf, resArgs, err := resolveResumeProfile("auto", []string{"-r", convID})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resProf != "auto" {
+		t.Fatalf("expected auto mode to remain \"auto\" for shared history, got %q", resProf)
+	}
+	if len(resArgs) != 2 || resArgs[0] != "--conversation" || resArgs[1] != convID {
+		t.Fatalf("expected normalized resume args [--conversation %s], got %v", convID, resArgs)
+	}
 }
 
 func TestNormalizeAgyArgs(t *testing.T) {

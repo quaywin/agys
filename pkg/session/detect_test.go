@@ -13,6 +13,7 @@ func TestFindProfileByConversation(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	p1 := "work"
 	p2 := "personal"
@@ -55,6 +56,7 @@ func TestFindProfileByLatestConversation(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	p1 := "work"
 	p2 := "personal"
@@ -161,6 +163,7 @@ func TestFindProfileAndConvByLatestConversationInWorkspace(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
 	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("AGYS_ISOLATED_HISTORY", "1")
 
 	p1 := "work"
 	p2 := "personal"

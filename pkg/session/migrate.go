@@ -69,12 +69,15 @@ func MigrateConversation(convID, srcProfile, destProfile string) error {
 		}
 		destConvDir := filepath.Join(destBrainDir, convID)
 
-		// Clean up stale destination directory if it already exists
-		_ = os.RemoveAll(destConvDir)
+		// When profiles share the same physical brain dir via symlink, never delete/rename over itself.
+		if !profile.SameRealPath(srcConvDir, destConvDir) {
+			// Clean up stale destination directory if it already exists
+			_ = os.RemoveAll(destConvDir)
 
-		// Move conversation brain directory atomically
-		if err := os.Rename(srcConvDir, destConvDir); err != nil {
-			return fmt.Errorf("failed to move conversation brain directory: %w", err)
+			// Move conversation brain directory atomically (with cross-volume fallback)
+			if err := profile.MovePathSafe(srcConvDir, destConvDir); err != nil {
+				return fmt.Errorf("failed to move conversation brain directory: %w", err)
+			}
 		}
 	}
 
@@ -117,9 +120,12 @@ func migrateConversationDB(convID, srcProfileDir, destProfileDir string) {
 			srcFile := filepath.Join(srcDir, convID+ext)
 			destFile := filepath.Join(destDir, convID+ext)
 			if _, err := os.Stat(srcFile); err == nil {
+				if profile.SameRealPath(srcFile, destFile) {
+					continue
+				}
 				_ = os.MkdirAll(destDir, 0700)
 				_ = os.Remove(destFile)
-				_ = os.Rename(srcFile, destFile)
+				_ = profile.MovePathSafe(srcFile, destFile)
 			}
 		}
 	}
@@ -136,9 +142,12 @@ func migrateConversationAnnotations(convID, srcProfileDir, destProfileDir string
 		srcFile := filepath.Join(srcDir, convID+".pbtxt")
 		destFile := filepath.Join(destDir, convID+".pbtxt")
 		if _, err := os.Stat(srcFile); err == nil {
+			if profile.SameRealPath(srcFile, destFile) {
+				continue
+			}
 			_ = os.MkdirAll(destDir, 0700)
 			_ = os.Remove(destFile)
-			_ = os.Rename(srcFile, destFile)
+			_ = profile.MovePathSafe(srcFile, destFile)
 		}
 	}
 }

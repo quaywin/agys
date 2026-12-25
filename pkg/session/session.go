@@ -337,6 +337,7 @@ func ListSessions(ctx context.Context, filter SessionFilter) ([]ConversationSess
 
 	var candidates []sessionCandidate
 	seenConvIDs := make(map[string]bool)
+	seenRealConvIdx := make(map[string]int)
 
 	for _, p := range profiles {
 		if filter.Profile != "" && !strings.EqualFold(filter.Profile, p) {
@@ -375,6 +376,18 @@ func ListSessions(ctx context.Context, filter SessionFilter) ([]ConversationSess
 				seenConvIDs[mapKey] = true
 
 				convDir := filepath.Join(brainDir, convID)
+				realConvDir := convDir
+				if resolved, rerr := filepath.EvalSymlinks(convDir); rerr == nil && resolved != "" {
+					realConvDir = filepath.Clean(resolved)
+				}
+				if idx, dup := seenRealConvIdx[realConvDir]; dup {
+					existing := &candidates[idx]
+					if existing.history.display == "" && histMap[convID].display != "" {
+						existing.profile = p
+						existing.history = histMap[convID]
+					}
+					continue
+				}
 				transcriptPath := filepath.Join(convDir, ".system_generated", "logs", "transcript.jsonl")
 
 				info, err := os.Stat(transcriptPath)
@@ -396,6 +409,7 @@ func ListSessions(ctx context.Context, filter SessionFilter) ([]ConversationSess
 					fileSize = 0
 				}
 
+				seenRealConvIdx[realConvDir] = len(candidates)
 				candidates = append(candidates, sessionCandidate{
 					profile:        p,
 					convID:         convID,
