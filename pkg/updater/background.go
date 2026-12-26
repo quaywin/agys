@@ -73,7 +73,7 @@ func ShouldTriggerAutoUpdate(cmdName string) bool {
 	}
 
 	switch cmdName {
-	case "__bg-updater", "herdr-hook", "statusline-hook", "profile-switch-hook", "completion", "__complete", "upgrade", "update", "help", "version", "alias":
+	case "__bg-updater", "herdr-hook", "statusline-hook", "profile-switch-hook", "mcp-ssh", "completion", "__complete", "upgrade", "update", "help", "version", "alias":
 		return false
 	}
 

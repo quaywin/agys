@@ -443,6 +443,9 @@ func promoteUnsharedMcpServers(currentProfileDir string, currentServers map[stri
 			continue
 		}
 		for name, fields := range servers {
+			if strings.HasPrefix(name, EphemeralSSHMcpPrefix) {
+				continue
+			}
 			if !src.isHost && state.isLocalOnly(src.profileDir, name) {
 				continue
 			}
@@ -577,7 +580,9 @@ func ApplySharedMcpServers(profileDir string) error {
 		promotedNames, nonLocalCounts := promoteUnsharedMcpServers(profileDir, servers, sharedServers, state)
 		promoted := len(promotedNames) > 0
 
-		if !sharedExists && !promoted && state.Profiles[profileDir] == nil && len(state.Suppressed) == 0 {
+		prunedStale := pruneStaleEphemeralServersLocked(profileDir, servers, state)
+
+		if !sharedExists && !promoted && !prunedStale && state.Profiles[profileDir] == nil && len(state.Suppressed) == 0 {
 			return nil // nothing shared yet — leave the profile untouched
 		}
 

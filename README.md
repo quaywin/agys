@@ -55,7 +55,7 @@ herdr plugin install quaywin/agys
 | **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | JSON-RPC Proxy | Locked `<profile>` with 30m idle hibernation; `auto` adds inline Profile/Quota dropdown & fallback |
 | **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain sync | Keychain OAuth sync, clean restart prompts, auto-seeding |
 | **Antigravity Remote** | `agys remote <profile>` | Detached Daemon | Auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
-| **Remote Server (SSH)** | `agys ssh <host>` | SSH Reverse Tunnel | Single-stream token sync, inline sandbox (no remote `agys` needed), geo-block bypass |
+| **Remote Server (SSH)** | `agys ssh <host>` | Built-in MCP SSH (`ControlMaster`) | Zero remote install, zero token sync, zero `-R` tunnel; keeps Herdr & `/profile-*` local |
 
 **Core differentiators:** dynamic `$HOME` sandboxing · in-session CLI switching (`agy 1.6.1+`) · priority-aware `auto` routing · real-time 5H/Weekly quota HUD · pure Go binary (zero Python/CGO) with atomic self-upgrades and shell completions.
 
@@ -240,10 +240,13 @@ agys remote stop work   # or --all
 
 ### Remote SSH Execution (`agys ssh`)
 
-Run `agy` natively on a remote Linux host using local credentials (single SSH `tar` sync) with an SSH reverse tunnel (`-R <port>`) for API geo-block bypass and clean `exec` teardown on disconnect. Only `agy` is needed on the remote host (auto-installed if missing; if `agys` is already present remotely it is reused, otherwise `agy` runs directly with inline profile env sandboxing):
+Run `agy` locally while operating on a remote host via the built-in pure Go MCP SSH server (`agys mcp-ssh`) over system OpenSSH `ControlMaster` multiplexing. Nothing is installed on the remote host, no OAuth tokens leave your machine, and no reverse proxy tunnel is opened back to localhost/LAN (keeping Herdr sidebar, quota tracking, and `/profile-*` switching locally).
+
+Exposes `ssh_exec`, `ssh_read_file`, `ssh_edit_file`, `ssh_write_file`, `ssh_list_dir`, and `ssh_search` scoped to the session (automatically passing `--no-server` to isolate concurrent sessions and cleaning up the ephemeral MCP entry on exit):
 
 ```bash
 agys ssh user@remote-server
+agys ssh user@remote-server work
 agys ssh user@remote-server /var/www/myproject work
 agys ssh user@remote-server /var/www/myproject work -- --dangerously-skip-permissions
 ```

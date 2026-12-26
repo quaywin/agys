@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/quaywin/agys/pkg/mcp"
 	"github.com/quaywin/agys/pkg/profile"
 	"github.com/quaywin/agys/pkg/session"
 	"github.com/spf13/cobra"
@@ -17,6 +18,7 @@ var (
 	runAll             bool
 	runNoStatusLine    bool
 	runNoProfileSwitch bool
+	activeEphemeralMcp *mcp.McpServerEntry
 )
 
 var runCmd = &cobra.Command{
@@ -315,6 +317,16 @@ func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []strin
 		return nil, "", nil, err
 	}
 
+	if activeEphemeralMcp != nil {
+		ep := *activeEphemeralMcp
+		if regErr := mcp.RegisterEphemeralMcpServer(profileDir, ep); regErr != nil {
+			return nil, "", nil, fmt.Errorf("failed to register session MCP server %q: %w", ep.Name, regErr)
+		}
+		defer func() {
+			_ = mcp.RemoveEphemeralMcpServer(profileDir, ep.Name)
+		}()
+	}
+
 	// Keep copy of original user args before model/effort injection for flag preservation and session detection
 	originalUserArgs := append([]string(nil), agyArgs...)
 
@@ -512,6 +524,7 @@ var agyBoolFlags = map[string]bool{
 	"--json":                           true,
 	"--login":                          true,
 	"--new-project":                    true,
+	"--no-server":                      true,
 	"--process-per-session":            true,
 	"--remote-agent":                   true,
 	"--remote-control":                 true,
