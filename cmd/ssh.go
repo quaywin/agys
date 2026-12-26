@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -101,67 +103,257 @@ func startLocalHTTPProxy() (int, func(), error) {
 	return port, cleanup, nil
 }
 
+func remoteProfileDirExpr(profileName string) string {
+	return fmt.Sprintf("\"$HOME\"/.agys/profiles/%s", shellQuote(profileName))
+}
+
+// buildProfileSyncTar packs local profile auth files, onboarding state across Gemini dirs
+// (and settings.json under tmpSettingsName so the remote host only installs it if missing)
+// into an uncompressed POSIX tar stream.
+func buildProfileSyncTar(localProfileDir, tmpSettingsName string) ([]byte, int, bool, error) {
+	localCliDir := filepath.Join(localProfileDir, ".gemini", "antigravity-cli")
+
+	// Tokens & auth state are always synced to keep credentials and identity fresh.
+	alwaysSyncFiles := []string{
+		"antigravity-oauth-token-unified",
+		"antigravity-oauth-token",
+		"jetski-standalone-oauth-token",
+		"antigravity_state.pbtxt",
+		"jetski_state.pbtxt",
+		"installation_id",
+	}
+
+	// Mirror onboarding state files across the other Gemini dirs so direct `agy`
+	// runs (without remote `agys`) skip first-run onboarding consistently.
+	onboardingFiles := []string{
+		"antigravity_state.pbtxt",
+		"jetski_state.pbtxt",
+		"installation_id",
+	}
+	extraOnboardingDirs := []string{
+		".gemini",
+		".gemini/antigravity",
+	}
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	fileCount := 0
+
+	addFile := func(srcPath, archiveName string) error {
+		info, err := os.Stat(srcPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil
+		}
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			return fmt.Errorf("failed to read %s: %w", srcPath, err)
+		}
+		hdr := &tar.Header{
+			Name:    archiveName,
+			Mode:    0600,
+			Size:    int64(len(data)),
+			ModTime: info.ModTime(),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return fmt.Errorf("failed to write tar header for %s: %w", archiveName, err)
+		}
+		if _, err := tw.Write(data); err != nil {
+			return fmt.Errorf("failed to write tar payload for %s: %w", archiveName, err)
+		}
+		fileCount++
+		return nil
+	}
+
+	for _, file := range alwaysSyncFiles {
+		if err := addFile(filepath.Join(localCliDir, file), ".gemini/antigravity-cli/"+file); err != nil {
+			_ = tw.Close()
+			return nil, 0, false, err
+		}
+	}
+
+	for _, relDir := range extraOnboardingDirs {
+		for _, file := range onboardingFiles {
+			relPath := relDir + "/" + file
+			if err := addFile(filepath.Join(localProfileDir, filepath.FromSlash(relPath)), relPath); err != nil {
+				_ = tw.Close()
+				return nil, 0, false, err
+			}
+		}
+	}
+
+	// Stage settings.json separately so existing remote workspace trust state is preserved.
+	if tmpSettingsName != "" {
+		if err := addFile(filepath.Join(localCliDir, "settings.json"), ".gemini/antigravity-cli/"+tmpSettingsName); err != nil {
+			_ = tw.Close()
+			return nil, 0, false, err
+		}
+	}
+
+	if err := tw.Close(); err != nil {
+		return nil, 0, false, fmt.Errorf("failed to finalize tar archive: %w", err)
+	}
+
+	hasUnifiedMarker := profile.HasUnifiedSessionMarker(localProfileDir)
+	return buf.Bytes(), fileCount, hasUnifiedMarker, nil
+}
+
+func buildRemoteSyncCommand(profileName string, hasTar bool, tmpSettingsName string, hasUnifiedMarker bool) string {
+	var parts []string
+	parts = append(parts,
+		"set -e",
+		"umask 077",
+		fmt.Sprintf("PROFILE_DIR=%s", remoteProfileDirExpr(profileName)),
+		`CLI_DIR="$PROFILE_DIR/.gemini/antigravity-cli"`,
+		`mkdir -p "$CLI_DIR" "$PROFILE_DIR/.gemini/antigravity"`,
+	)
+	if hasTar {
+		parts = append(parts, `tar -xf - -C "$PROFILE_DIR"`)
+		if tmpSettingsName != "" {
+			quotedTmp := shellQuote(tmpSettingsName)
+			parts = append(parts,
+				fmt.Sprintf(`if [ -f "$CLI_DIR/"%s ]; then if [ ! -f "$CLI_DIR/settings.json" ]; then mv "$CLI_DIR/"%s "$CLI_DIR/settings.json"; else rm -f "$CLI_DIR/"%s; fi; fi`, quotedTmp, quotedTmp, quotedTmp),
+			)
+		}
+		parts = append(parts, `chmod 600 "$CLI_DIR"/*token* 2>/dev/null || true`)
+	}
+	if hasUnifiedMarker {
+		parts = append(parts,
+			`touch "$PROFILE_DIR/.gemini/antigravity-unified-session" "$CLI_DIR/antigravity-oauth-token-unified-session"`,
+			`chmod 600 "$PROFILE_DIR/.gemini/antigravity-unified-session" "$CLI_DIR/antigravity-oauth-token-unified-session"`,
+		)
+	}
+	return fmt.Sprintf("sh -c %s", shellQuote(strings.Join(parts, "; ")))
+}
+
 func syncProfileToRemote(ctx context.Context, server string, profileName string) error {
 	localProfileDir, err := profile.GetProfileDir(profileName)
 	if err != nil {
 		return fmt.Errorf("failed to get local profile directory for %q: %w", profileName, err)
 	}
 
-	remoteCliDir := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-cli", profileName)
-
-	// Combine mkdir and settings.json existence check into 1 SSH call
-	mkdirCmd := exec.CommandContext(ctx, "ssh", server,
-		fmt.Sprintf("mkdir -p %s && test -f %s/settings.json", remoteCliDir, remoteCliDir))
-	settingsExists := mkdirCmd.Run() == nil
-
-	localCliDir := filepath.Join(localProfileDir, ".gemini", "antigravity-cli")
-
-	// 1. Tokens & Auth State: Always sync to keep token and identity fresh
-	alwaysSyncFiles := []string{
-		"antigravity-oauth-token-unified",
-		"antigravity-oauth-token",
-		"jetski-standalone-oauth-token",
-		"jetski_state.pbtxt",
-		"installation_id",
+	tmpSettingsName := fmt.Sprintf("settings.json.agys_tmp_%d", os.Getpid())
+	tarBytes, fileCount, hasUnifiedMarker, err := buildProfileSyncTar(localProfileDir, tmpSettingsName)
+	if err != nil {
+		return err
+	}
+	if fileCount == 0 && !hasUnifiedMarker {
+		return nil
 	}
 
-	// 2. settings.json: Sync only if missing on remote to preserve remote workspace trust state
-	if !settingsExists {
-		alwaysSyncFiles = append(alwaysSyncFiles, "settings.json")
+	remoteCmd := buildRemoteSyncCommand(profileName, fileCount > 0, tmpSettingsName, hasUnifiedMarker)
+	sshCmd := exec.CommandContext(ctx, "ssh",
+		"-o", "ServerAliveInterval=30",
+		"-o", "ServerAliveCountMax=3",
+		server, remoteCmd)
+	if fileCount > 0 {
+		sshCmd.Stdin = bytes.NewReader(tarBytes)
 	}
-
-	var filesToSync []string
-	for _, file := range alwaysSyncFiles {
-		localPath := filepath.Join(localCliDir, file)
-		if info, err := os.Stat(localPath); err == nil && info.Size() > 0 {
-			filesToSync = append(filesToSync, localPath)
-		}
-	}
-
-	if len(filesToSync) > 0 {
-		args := append([]string{"-q"}, filesToSync...)
-		args = append(args, fmt.Sprintf("%s:%s/", server, remoteCliDir))
-		_ = exec.CommandContext(ctx, "scp", args...).Run()
-		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("chmod 600 %s/*token* 2>/dev/null || true", remoteCliDir)).Run()
-	}
-
-	// Sync unified session markers if present locally
-	if profile.HasUnifiedSessionMarker(localProfileDir) {
-		remoteUnifiedMarker := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-unified-session", profileName)
-		remoteCliUnifiedMarker := fmt.Sprintf("~/.agys/profiles/%s/.gemini/antigravity-cli/antigravity-oauth-token-unified-session", profileName)
-		_ = exec.CommandContext(ctx, "ssh", server, fmt.Sprintf("touch %s %s && chmod 600 %s %s", remoteUnifiedMarker, remoteCliUnifiedMarker, remoteUnifiedMarker, remoteCliUnifiedMarker)).Run()
+	sshCmd.Stderr = os.Stderr
+	if err := sshCmd.Run(); err != nil {
+		return fmt.Errorf("failed to sync profile %q to %s: %w", profileName, server, err)
 	}
 
 	return nil
 }
 
+func buildRemoteSSHCommand(server, remotePath, targetProfile string, remotePort int, agyArgs []string) string {
+	var agyArgsStr string
+	var directAgyArgsStr string
+	if len(agyArgs) > 0 {
+		var quoted []string
+		for _, arg := range agyArgs {
+			quoted = append(quoted, shellQuote(arg))
+		}
+		joined := strings.Join(quoted, " ")
+		agyArgsStr = " -- " + joined
+		directAgyArgsStr = " " + joined
+	}
+
+	quotedProfile := shellQuote(targetProfile)
+	agysRunCmd := fmt.Sprintf("agys run %s", quotedProfile)
+	cdPrefix := ""
+	if remotePath != "" {
+		cdPrefix = fmt.Sprintf("cd %s && ", shellQuote(remotePath))
+	}
+
+	proxyEnv := fmt.Sprintf("export HTTP_PROXY=http://127.0.0.1:%d HTTPS_PROXY=http://127.0.0.1:%d http_proxy=http://127.0.0.1:%d https_proxy=http://127.0.0.1:%d ALL_PROXY=http://127.0.0.1:%d all_proxy=http://127.0.0.1:%d;",
+		remotePort, remotePort, remotePort, remotePort, remotePort, remotePort)
+	sshEnv := fmt.Sprintf("export AGYS_SSH_SERVER=%s; export AGYS_SSH_PATH=%s;", shellQuote(server), shellQuote(remotePath))
+	profileDirExpr := remoteProfileDirExpr(targetProfile)
+
+	innerCmd := fmt.Sprintf(
+		`export PATH="$HOME/.local/bin:$HOME/bin:$HOME/go/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; `+
+			`%s`+
+			`%s`+
+			`if ! command -v agy >/dev/null 2>&1; then `+
+			`echo "[agys] Auto-installing agy (Antigravity CLI) on %s (downloading ~70MB release package over SSH tunnel, please wait)..." >&2; `+
+			`curl -fsSL https://antigravity.google/cli/install.sh | bash || true; `+
+			`export PATH="$HOME/.local/bin:$HOME/bin:$HOME/go/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; `+
+			`fi; `+
+			`%sif command -v agys >/dev/null 2>&1; then exec %s%s; `+
+			`elif command -v agy >/dev/null 2>&1; then `+
+			`AGYS_REAL_HOME="$HOME"; `+
+			`AGYS_PROFILE_DIR=%s; `+
+			`mkdir -p "$AGYS_PROFILE_DIR/.gemini/antigravity-cli" "$AGYS_PROFILE_DIR/.config" "$AGYS_PROFILE_DIR/.local/share"; `+
+			`export AGYS_PROFILE=%s AGYS_REAL_HOME="$AGYS_REAL_HOME" HOME="$AGYS_PROFILE_DIR" USERPROFILE="$AGYS_PROFILE_DIR"; `+
+			`export GEMINI_DIR="$AGYS_PROFILE_DIR/.gemini" GEMINI_CLI_DIR="$AGYS_PROFILE_DIR/.gemini/antigravity-cli" ANTIGRAVITY_DIR="$AGYS_PROFILE_DIR/.gemini/antigravity-cli"; `+
+			`export XDG_CONFIG_HOME="$AGYS_PROFILE_DIR/.config" XDG_DATA_HOME="$AGYS_PROFILE_DIR/.local/share" XDG_CACHE_HOME="${XDG_CACHE_HOME:-$AGYS_REAL_HOME/.cache}"; `+
+			`export AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true; `+
+			`export GOPATH="${GOPATH:-$AGYS_REAL_HOME/go}" CARGO_HOME="${CARGO_HOME:-$AGYS_REAL_HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$AGYS_REAL_HOME/.rustup}"; `+
+			`export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-$AGYS_REAL_HOME/.npm}"; `+
+			`if [ -z "${GIT_CONFIG_GLOBAL:-}" ] && [ -f "$AGYS_REAL_HOME/.gitconfig" ]; then export GIT_CONFIG_GLOBAL="$AGYS_REAL_HOME/.gitconfig"; fi; `+
+			`unset SSH_CLIENT SSH_CONNECTION SSH_TTY; `+
+			`export TERM_PROGRAM="${TERM_PROGRAM:-agys}"; `+
+			`exec agy%s; `+
+			`else `+
+			`echo "[agys] Error: Unable to locate agy on %s." >&2; exit 127; `+
+			`fi`,
+		proxyEnv, sshEnv, server, cdPrefix, agysRunCmd, agyArgsStr, profileDirExpr, quotedProfile, directAgyArgsStr, server,
+	)
+
+	return fmt.Sprintf("sh -c %s", shellQuote(innerCmd))
+}
+
+func buildSSHExecArgs(server string, remotePort, proxyPort int, remoteCmd string) []string {
+	return []string{
+		"-o", "ServerAliveInterval=30",
+		"-o", "ServerAliveCountMax=3",
+		"-o", "ExitOnForwardFailure=yes",
+		"-R", fmt.Sprintf("%d:127.0.0.1:%d", remotePort, proxyPort),
+		"-t", server, remoteCmd,
+	}
+}
+
+func waitForSSHProcess(ctx context.Context, proc *os.Process, done <-chan error, killTimeout time.Duration) error {
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		if proc != nil {
+			_ = proc.Signal(syscall.SIGTERM)
+		}
+		timer := time.NewTimer(killTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-done:
+			return err
+		case <-timer.C:
+			if proc != nil {
+				_ = proc.Kill()
+			}
+			return <-done
+		}
+	}
+}
+
 var sshCmd = &cobra.Command{
 	Use:               "ssh <server> [remote_path] [profile_name] -- [agy_commands]",
-	Short:             "Execute agys/agy natively on a remote server over SSH at a specific path",
+	Short:             "Execute agy natively on a remote server over SSH at a specific path",
 	SilenceUsage:      true,
 	ValidArgsFunction: CompleteSSHArgs,
 	Long: `Connects to a remote host over SSH with pseudo-terminal (PTY) allocation (-t),
-automatically syncing local profile credentials, tunneling API requests through local proxy, and executing agys/agy natively on the remote Linux host.
+syncing local profile credentials in a single SSH tar stream and tunneling API requests through a local proxy.
+Only agy is required on the remote host: if agys is already installed remotely it is reused, otherwise agy runs directly with inline profile env sandboxing.
 
 Examples:
   agys ssh user@remote-server
@@ -234,51 +426,7 @@ Examples:
 
 		// 3. Prepare remote execution command with dynamic remote proxy port to support parallel SSH connections
 		remotePort := 10800 + (os.Getpid() % 1000)
-		var agyArgsStr string
-		var directAgyArgsStr string
-		if len(agyArgs) > 0 {
-			var quoted []string
-			for _, arg := range agyArgs {
-				quoted = append(quoted, shellQuote(arg))
-			}
-			joined := strings.Join(quoted, " ")
-			agyArgsStr = " -- " + joined
-			directAgyArgsStr = " " + joined
-		}
-
-		agysRunCmd := fmt.Sprintf("agys run %s", shellQuote(targetProfile))
-		cdPrefix := ""
-		if remotePath != "" {
-			cdPrefix = fmt.Sprintf("cd %s && ", shellQuote(remotePath))
-		}
-
-		proxyEnv := fmt.Sprintf("export HTTP_PROXY=http://127.0.0.1:%d HTTPS_PROXY=http://127.0.0.1:%d http_proxy=http://127.0.0.1:%d https_proxy=http://127.0.0.1:%d ALL_PROXY=http://127.0.0.1:%d all_proxy=http://127.0.0.1:%d;",
-			remotePort, remotePort, remotePort, remotePort, remotePort, remotePort)
-		sshEnv := fmt.Sprintf("export AGYS_SSH_SERVER=%s; export AGYS_SSH_PATH=%s;", shellQuote(server), shellQuote(remotePath))
-
-		innerCmd := fmt.Sprintf(
-			`export PATH="$HOME/.local/bin:$HOME/bin:$HOME/go/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; `+
-				`%s`+
-				`%s`+
-				`if ! command -v agy >/dev/null 2>&1; then `+
-				`echo "[agys] Auto-installing agy (Antigravity CLI) on %s (downloading ~70MB release package over SSH tunnel, please wait)..." >&2; `+
-				`curl -fsSL https://antigravity.google/cli/install.sh | bash || true; `+
-				`export PATH="$HOME/.local/bin:$HOME/bin:$HOME/go/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; `+
-				`fi; `+
-				`if ! command -v agys >/dev/null 2>&1; then `+
-				`echo "[agys] Auto-installing agys (profile switcher) on %s..." >&2; `+
-				`curl -fsSL https://raw.githubusercontent.com/quaywin/agys/main/install.sh | bash || true; `+
-				`export PATH="$HOME/.local/bin:$HOME/bin:$HOME/go/bin:$HOME/.gemini/antigravity-cli/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; `+
-				`fi; `+
-				`%sif command -v agys >/dev/null 2>&1; then exec %s%s; `+
-				`elif command -v agy >/dev/null 2>&1; then unset SSH_CLIENT SSH_CONNECTION SSH_TTY; export TERM_PROGRAM="${TERM_PROGRAM:-agys}"; exec agy%s; `+
-				`else `+
-				`echo "[agys] Error: Unable to locate agy or agys on %s." >&2; exit 127; `+
-				`fi`,
-			proxyEnv, sshEnv, server, server, cdPrefix, agysRunCmd, agyArgsStr, directAgyArgsStr, server,
-		)
-
-		remoteCmd := fmt.Sprintf("sh -c %s", shellQuote(innerCmd))
+		remoteCmd := buildRemoteSSHCommand(server, remotePath, targetProfile, remotePort, agyArgs)
 
 		if remotePath != "" {
 			fmt.Fprintf(os.Stderr, "[agys] Connecting to %s (%s) over SSH with PTY (API tunnel active)... \n", server, remotePath)
@@ -296,7 +444,7 @@ Examples:
 			}()
 		}
 
-		sshExecCmd := exec.CommandContext(cmd.Context(), "ssh", "-R", fmt.Sprintf("%d:127.0.0.1:%d", remotePort, proxyPort), "-t", server, remoteCmd)
+		sshExecCmd := exec.CommandContext(cmd.Context(), "ssh", buildSSHExecArgs(server, remotePort, proxyPort, remoteCmd)...)
 		sshExecCmd.Stdin = os.Stdin
 		sshExecCmd.Stdout = os.Stdout
 		sshExecCmd.Stderr = os.Stderr
@@ -313,15 +461,7 @@ Examples:
 			done <- sshExecCmd.Wait()
 		}()
 
-		select {
-		case err := <-done:
-			return err
-		case <-sigCtx.Done():
-			if sshExecCmd.Process != nil {
-				_ = sshExecCmd.Process.Signal(syscall.SIGTERM)
-			}
-			return <-done
-		}
+		return waitForSSHProcess(sigCtx, sshExecCmd.Process, done, 2*time.Second)
 	},
 }
 

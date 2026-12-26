@@ -55,7 +55,7 @@ herdr plugin install quaywin/agys
 | **ACP Editors (Zed / JetBrains / Neovim)** | `agys acp [auto\|profile]` | JSON-RPC Proxy | Locked `<profile>` with 30m idle hibernation; `auto` adds inline Profile/Quota dropdown & fallback |
 | **Antigravity 2.0 GUI** | `agys gui <profile>` | macOS Keychain sync | Keychain OAuth sync, clean restart prompts, auto-seeding |
 | **Antigravity Remote** | `agys remote <profile>` | Detached Daemon | Auto-port collision resolution, web UI & Cloud portal (`antigravity.google`) |
-| **Remote Server (SSH)** | `agys ssh <host>` | SSH Reverse Tunnel | 0.1s token sync, remote bootstrap, datacenter IP geo-block bypass |
+| **Remote Server (SSH)** | `agys ssh <host>` | SSH Reverse Tunnel | Single-stream token sync, inline sandbox (no remote `agys` needed), geo-block bypass |
 
 **Core differentiators:** dynamic `$HOME` sandboxing · in-session CLI switching (`agy 1.6.1+`) · priority-aware `auto` routing · real-time 5H/Weekly quota HUD · pure Go binary (zero Python/CGO) with atomic self-upgrades and shell completions.
 
@@ -240,7 +240,7 @@ agys remote stop work   # or --all
 
 ### Remote SSH Execution (`agys ssh`)
 
-Run `agy` natively on a remote Linux host using local credentials (0.1s sync) with an SSH reverse tunnel (`-R <port>`) for API geo-block bypass and clean `exec` teardown on disconnect:
+Run `agy` natively on a remote Linux host using local credentials (single SSH `tar` sync) with an SSH reverse tunnel (`-R <port>`) for API geo-block bypass and clean `exec` teardown on disconnect. Only `agy` is needed on the remote host (auto-installed if missing; if `agys` is already present remotely it is reused, otherwise `agy` runs directly with inline profile env sandboxing):
 
 ```bash
 agys ssh user@remote-server
