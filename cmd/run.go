@@ -21,6 +21,17 @@ var (
 	activeEphemeralMcp *mcp.McpServerEntry
 )
 
+type autoActivateCtxKey struct{}
+
+func withAutoActivate(ctx context.Context) context.Context {
+	return context.WithValue(ctx, autoActivateCtxKey{}, true)
+}
+
+func hasAutoActivate(ctx context.Context) bool {
+	v, _ := ctx.Value(autoActivateCtxKey{}).(bool)
+	return v
+}
+
 var runCmd = &cobra.Command{
 	Use:               "run [profile_name] -- [agy_commands]",
 	Short:             "Execute agy command with specified profile, auto quota selection, or default profile",
@@ -301,6 +312,10 @@ func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []strin
 	})
 	if err != nil {
 		return nil, "", nil, err
+	}
+
+	if !isSwitched && profile.IsAuto(profileName) && (hasAutoActivate(commandContext(cmd)) || profile.ShouldAutoActivate()) {
+		profile.ArmWeeklyActivation(targetProfile)
 	}
 
 	_ = os.Setenv("AGYS_PROFILE", targetProfile)
