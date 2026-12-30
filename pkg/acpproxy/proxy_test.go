@@ -3341,6 +3341,22 @@ func TestProxy_QuotaFallbackMigratesAndRetriesOnQuotaError(t *testing.T) {
 		if got := p4.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "lowWkB" {
 			t.Errorf("expected lowWkB (wk=18%%) in <20%% fallback while skipping exhaustedWk, got %q", got)
 		}
+
+		// Prefer unactivated candidate (weekly=100% with 5h>=50%) over active candidate with higher 5h.
+		cat5 := &fakeCatalog{
+			profiles: []string{"work", "activeHigh5H", "unactivated", "unactLow5H"},
+			freshQuotas: map[string]map[string]*QuotaSnapshot{
+				"gemini-4-neon": {
+					"activeHigh5H": {Fraction5H: 0.95, FractionWeekly: 0.90},
+					"unactivated":  {Fraction5H: 0.85, FractionWeekly: 1.0},
+					"unactLow5H":   {Fraction5H: 0.40, FractionWeekly: 1.0},
+				},
+			},
+		}
+		p5 := New(Config{Catalog: cat5})
+		if got := p5.selectFallbackProfile(context.Background(), "gemini-4-neon", map[string]bool{"work": true}); got != "unactivated" {
+			t.Errorf("expected unactivated (wk=100%%, 5h=85%%) over activeHigh5H and unactLow5H, got %q", got)
+		}
 	})
 
 	t.Run("PartialFailureClearsStaleBackendSessionIDAndOmitsRetryNotice", func(t *testing.T) {

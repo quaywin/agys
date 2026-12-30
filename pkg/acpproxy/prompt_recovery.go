@@ -364,6 +364,17 @@ func (p *Proxy) selectFallbackProfile(ctx context.Context, modelName string, tri
 		viable = healthyWeekly
 	}
 
+	// Prefer unactivated candidates (weekly quota == 100% with 5h >= 50%) so their 7-day window starts early.
+	var unactivated []rankedCandidate
+	for _, c := range viable {
+		if profile.IsWeeklyUnactivated(c.frac5h, c.fracWk) {
+			unactivated = append(unactivated, c)
+		}
+	}
+	if len(unactivated) > 0 {
+		viable = unactivated
+	}
+
 	sort.SliceStable(viable, func(i, j int) bool {
 		a, b := viable[i], viable[j]
 		aHigh, bHigh := a.frac5h >= 0.90, b.frac5h >= 0.90

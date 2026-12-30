@@ -24,6 +24,12 @@ const QuotaThresholdAbundant = 0.90
 // When all usable profiles are below this threshold, auto-selection falls back to them.
 const QuotaThresholdWeeklyMin = 0.20
 
+// QuotaThresholdWeeklyUnactivated is the weekly quota fraction (100%) indicating
+// a profile's weekly window has not been activated yet. Unactivated profiles with
+// >= QuotaThresholdPreferred (50%) 5h quota are prioritized first so their 7-day
+// cycle starts early.
+const QuotaThresholdWeeklyUnactivated = 1.0
+
 // QuotaThresholdUsableMin is the minimum quota fraction (2%) required for a
 // 5h or weekly window to be considered usable instead of practically exhausted.
 const QuotaThresholdUsableMin = 0.02
@@ -180,6 +186,18 @@ func hasHealthyWeeklyQuota(p ProfileScore) bool {
 	return p.WeeklyScore < 0 || p.WeeklyScore >= QuotaThresholdWeeklyMin-1e-6
 }
 
+// IsWeeklyUnactivated reports whether a profile's weekly quota is still at 100%
+// (not yet activated) while its 5h quota is healthy (>= 50%).
+func IsWeeklyUnactivated(score5H, scoreWeekly float64) bool {
+	return scoreWeekly >= QuotaThresholdWeeklyUnactivated-1e-6 && score5H >= QuotaThresholdPreferred-1e-6
+}
+
+// isWeeklyUnactivated returns true if the profile's weekly window is still unactivated (100%)
+// with healthy (>= 50%) 5h quota.
+func isWeeklyUnactivated(p ProfileScore) bool {
+	return IsWeeklyUnactivated(p.Score, p.WeeklyScore)
+}
+
 // effectiveWeeklyScore returns the weekly quota fraction if available,
 // falling back to the 5h quota fraction if no weekly bucket was reported.
 func effectiveWeeklyScore(p ProfileScore) float64 {
@@ -191,14 +209,18 @@ func effectiveWeeklyScore(p ProfileScore) float64 {
 
 // compareProfileScores determines if candidate a should be ranked before candidate b.
 // Profiles with usable quota and weekly quota >= 20% are prioritized first;
-// when both candidates have abundant 5h quota (>= 90%), weekly quota is prioritized
-// so that profiles with healthier weekly limits are preferred to run.
+// unactivated profiles (weekly quota 100% with 5h >= 50%) are then preferred so
+// their 7-day cycle starts early. When both candidates have abundant 5h quota (>= 90%),
+// weekly quota is prioritized so that profiles with healthier weekly limits are preferred to run.
 func compareProfileScores(a, b ProfileScore, currentDefault string) bool {
 	if aUsable, bUsable := hasUsableQuota(a), hasUsableQuota(b); aUsable != bUsable {
 		return aUsable
 	}
 	if aHealthyWk, bHealthyWk := hasHealthyWeeklyQuota(a), hasHealthyWeeklyQuota(b); aHealthyWk != bHealthyWk {
 		return aHealthyWk
+	}
+	if aUnact, bUnact := isWeeklyUnactivated(a), isWeeklyUnactivated(b); aUnact != bUnact {
+		return aUnact
 	}
 
 	aAbundant := isQuotaAbundant(a.Score)
@@ -763,6 +785,18 @@ func selectWinningProfileScore(validScores []ProfileScore, currentDefault string
 	candidatesPool := pool
 	if len(healthyWeekly) > 0 {
 		candidatesPool = healthyWeekly
+	}
+
+	// 0.5. Prioritize unactivated profiles (weekly quota == 100% with 5h >= 50%)
+	// so their 7-day weekly reset window starts ticking early.
+	var unactivated []ProfileScore
+	for _, s := range candidatesPool {
+		if isWeeklyUnactivated(s) {
+			unactivated = append(unactivated, s)
+		}
+	}
+	if len(unactivated) > 0 {
+		candidatesPool = unactivated
 	}
 
 	// 1. Group eligible profiles by Priority tier

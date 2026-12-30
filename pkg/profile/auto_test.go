@@ -456,6 +456,30 @@ func TestCompareProfileScores(t *testing.T) {
 			t.Errorf("expected exhausted-wk NOT to beat usable-wk")
 		}
 	})
+
+	t.Run("unactivated weekly 100% with 5h >= 50% beats active profile with higher 5h", func(t *testing.T) {
+		pActive := ProfileScore{ProfileName: "active", Score: 0.95, WeeklyScore: 0.99}
+		pUnactivated := ProfileScore{ProfileName: "unactivated", Score: 0.85, WeeklyScore: 1.0}
+
+		if !compareProfileScores(pUnactivated, pActive, "") {
+			t.Errorf("expected unactivated (wk 100%%, 5h 85%%) to beat active (wk 99%%, 5h 95%%)")
+		}
+		if compareProfileScores(pActive, pUnactivated, "") {
+			t.Errorf("expected active NOT to beat unactivated")
+		}
+	})
+
+	t.Run("weekly 100% with 5h < 50% is not prioritized as unactivated", func(t *testing.T) {
+		pActive := ProfileScore{ProfileName: "active", Score: 0.95, WeeklyScore: 0.80}
+		pLow5H := ProfileScore{ProfileName: "low-5h", Score: 0.45, WeeklyScore: 1.0}
+
+		if !compareProfileScores(pActive, pLow5H, "") {
+			t.Errorf("expected active (5h 95%%, wk 80%%) to beat low-5h (5h 45%%, wk 100%%)")
+		}
+		if compareProfileScores(pLow5H, pActive, "") {
+			t.Errorf("expected low-5h NOT to beat active")
+		}
+	})
 }
 
 func TestSelectBestProfileWeeklyPreference(t *testing.T) {
@@ -641,6 +665,41 @@ func TestSelectWinningProfileScore_WeeklyThreshold(t *testing.T) {
 		winner := selectWinningProfileScore(scores, "")
 		if winner == nil || winner.ProfileName != "at-20" {
 			t.Fatalf("expected 'at-20', got %+v", winner)
+		}
+	})
+
+	t.Run("unactivated weekly 100% beats higher priority active profile", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "high-prio-active", Priority: 10, Score: 0.98, WeeklyScore: 0.85, Active: true},
+			{ProfileName: "low-prio-unactivated", Priority: 1, Score: 0.85, WeeklyScore: 1.0, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "low-prio-unactivated" {
+			t.Fatalf("expected 'low-prio-unactivated', got %+v", winner)
+		}
+	})
+
+	t.Run("multiple unactivated profiles respect priority then 5h quota", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "active-high-prio", Priority: 20, Score: 0.98, WeeklyScore: 0.95, Active: true},
+			{ProfileName: "unact-low-prio", Priority: 1, Score: 1.0, WeeklyScore: 1.0, Active: true},
+			{ProfileName: "unact-high-prio-85", Priority: 5, Score: 0.85, WeeklyScore: 1.0, Active: true},
+			{ProfileName: "unact-high-prio-100", Priority: 5, Score: 1.0, WeeklyScore: 1.0, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "unact-high-prio-100" {
+			t.Fatalf("expected 'unact-high-prio-100', got %+v", winner)
+		}
+	})
+
+	t.Run("does not prioritize weekly 100% when 5h is below 50%", func(t *testing.T) {
+		scores := []ProfileScore{
+			{ProfileName: "active-healthy", Priority: 5, Score: 0.90, WeeklyScore: 0.70, Active: true},
+			{ProfileName: "unact-low-5h", Priority: 10, Score: 0.40, WeeklyScore: 1.0, Active: true},
+		}
+		winner := selectWinningProfileScore(scores, "")
+		if winner == nil || winner.ProfileName != "active-healthy" {
+			t.Fatalf("expected 'active-healthy', got %+v", winner)
 		}
 	})
 }
