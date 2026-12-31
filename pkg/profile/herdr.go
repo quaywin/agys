@@ -1352,7 +1352,9 @@ func clearHerdrPaneMetadata(ctx context.Context, socketPath, paneID string) erro
 	return nil
 }
 
-// StartHerdrQuotaWatcher starts a background goroutine that periodically updates quota every 60 seconds.
+const herdrQuotaWatchInterval = 5 * time.Minute
+
+// StartHerdrQuotaWatcher starts a background goroutine that periodically updates quota every 5 minutes.
 // One leader per profile (via OS file lock). Returns a cleanup function to stop the watcher on session exit.
 func StartHerdrQuotaWatcher(ctx context.Context, profileName string, modelName ...string) func() {
 	if !IsInHerdrEnvironment() {
@@ -1385,7 +1387,7 @@ func StartHerdrQuotaWatcher(ctx context.Context, profileName string, modelName .
 			_ = fileLock.Unlock()
 		}()
 
-		ticker := time.NewTicker(60 * time.Second)
+		ticker := time.NewTicker(herdrQuotaWatchInterval)
 		defer ticker.Stop()
 
 		for {

@@ -687,8 +687,9 @@ func spawnWeeklyActivatorProcess(excludeProfile string) (int, error) {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
+	// Reap the detached process when it exits without calling Process.Release(),
+	// which races with Wait() and can leave a defunct child.
 	go func() { _ = cmd.Wait() }()
-	_ = cmd.Process.Release()
 	return pid, nil
 }
 

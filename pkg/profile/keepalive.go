@@ -88,8 +88,8 @@ func ArmTokenKeepAlive(profileName string) {
 	}
 
 	// Reap the detached process when it exits so it does not linger as a zombie.
+	// Do not call Process.Release(), as it races with Wait() and can leave a defunct child.
 	go func() { _ = cmd.Wait() }()
-	_ = cmd.Process.Release()
 }
 
 // RunTokenKeepAlive is the keep-alive loop executed by `agys keepalive <profile>`.

@@ -153,42 +153,144 @@ func callCLIUsageFallback(ctx context.Context, profileName string) (*QuotaSummar
 	return outSummary, outErr
 }
 
-// fetchQuotaViaAgyUsage runs `agy usage` with isolated profile directories without touching macOS Keychain,
-// so AICode-routed Pro accounts and accounts without a CCPA project still report full Gemini 5h/Weekly quotas.
+// prepareIsolatedAgyUsageHome creates a temporary HOME/GEMINI_DIR containing only
+// the profile's OAuth tokens, unified session markers, and minimal state files,
+// with empty mcp_config.json, hooks.json, and settings.json so `agy usage` never
+// spawns stdio/HTTP MCP servers, runs hooks, or pollutes profile logs.
+func prepareIsolatedAgyUsageHome(profileDir string) (string, func(), error) {
+	tmpHome, err := os.MkdirTemp("", "agys-usage-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to create isolated usage dir: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpHome) }
+
+	dirs := []string{
+		filepath.Join(tmpHome, ".gemini", "config"),
+		filepath.Join(tmpHome, ".gemini", "antigravity-cli"),
+		filepath.Join(tmpHome, ".gemini", "antigravity"),
+		filepath.Join(tmpHome, ".gemini", "antigravity-ide"),
+		filepath.Join(tmpHome, ".config"),
+		filepath.Join(tmpHome, ".local", "share"),
+		filepath.Join(tmpHome, ".cache"),
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("failed to create isolated subdir %q: %w", d, err)
+		}
+	}
+
+	emptyFiles := map[string][]byte{
+		filepath.Join(tmpHome, ".gemini", "config", "mcp_config.json"):        []byte("{\"mcpServers\":{}}\n"),
+		filepath.Join(tmpHome, ".gemini", "config", "hooks.json"):             []byte("{}\n"),
+		filepath.Join(tmpHome, ".gemini", "antigravity-cli", "settings.json"): []byte("{}\n"),
+	}
+	for path, content := range emptyFiles {
+		if err := os.WriteFile(path, content, 0600); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("failed to write isolated config %q: %w", path, err)
+		}
+	}
+
+	var candidates []string
+	candidates = append(candidates, GetTokenFilePaths(profileDir)...)
+	candidates = append(candidates, GetUnifiedSessionMarkerPaths(profileDir)...)
+	for _, rel := range []string{
+		filepath.Join(".gemini", "installation_id"),
+		filepath.Join(".gemini", "antigravity_state.pbtxt"),
+		filepath.Join(".gemini", "jetski_state.pbtxt"),
+		filepath.Join(".gemini", "antigravity-cli", "installation_id"),
+		filepath.Join(".gemini", "antigravity-cli", "antigravity_state.pbtxt"),
+		filepath.Join(".gemini", "antigravity-cli", "jetski_state.pbtxt"),
+	} {
+		candidates = append(candidates, filepath.Join(profileDir, rel))
+	}
+
+	for _, src := range candidates {
+		rel, err := filepath.Rel(profileDir, src)
+		if err != nil {
+			continue
+		}
+		if err := copyFileIfExists(src, filepath.Join(tmpHome, rel), 0600); err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("failed to copy %q into isolated usage dir: %w", rel, err)
+		}
+	}
+
+	return tmpHome, cleanup, nil
+}
+
+func copyFileIfExists(src, dst string, mode os.FileMode) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data, mode)
+}
+
+func buildAgyUsageEnv(profileName, profileDir, tmpHome, realUserHome string) []string {
+	envMap := map[string]string{
+		"AGYS_PROFILE":                     profileName,
+		"AGYS_REAL_HOME":                   realUserHome,
+		"HOME":                             tmpHome,
+		"USERPROFILE":                      tmpHome,
+		"GEMINI_DIR":                       filepath.Join(tmpHome, ".gemini"),
+		"GEMINI_CLI_DIR":                   filepath.Join(tmpHome, ".gemini", "antigravity-cli"),
+		"ANTIGRAVITY_DIR":                  filepath.Join(tmpHome, ".gemini", "antigravity-cli"),
+		"XDG_CONFIG_HOME":                  filepath.Join(tmpHome, ".config"),
+		"XDG_DATA_HOME":                    filepath.Join(tmpHome, ".local", "share"),
+		"XDG_CACHE_HOME":                   filepath.Join(tmpHome, ".cache"),
+		"NO_COLOR":                         "1",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+		"AGYS_INTERNAL_EXEC":               "1",
+		"AGYS_NO_KEEPALIVE":                "1",
+		"AGYS_NO_PROFILE_SWITCH":           "1",
+		"AGYS_NO_STATUSLINE":               "1",
+		"AGYS_SKIP_KEYCHAIN":               "1",
+		"PATH":                             SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir),
+	}
+	return stripHerdrSwitchEnv(SanitizeAgyEnv(os.Environ(), envMap))
+}
+
+// fetchQuotaViaAgyUsage runs `agy usage` inside an isolated temporary HOME/GEMINI_DIR
+// without MCP servers, hooks, plugins, or macOS Keychain access, so AICode-routed Pro
+// accounts and accounts without a CCPA project still report full Gemini 5h/Weekly quotas.
 func fetchQuotaViaAgyUsage(ctx context.Context, profileName string) (*QuotaSummary, error) {
 	profileDir, err := GetProfileDir(profileName)
 	if err != nil {
 		return nil, err
 	}
 	_ = SyncAllTokenLocations(profileDir)
+	tmpHome, cleanup, err := prepareIsolatedAgyUsageHome(profileDir)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
 	realUserHome, _ := GetRealUserHome()
 
 	agyPath := GetAgyPath()
 	cmd := exec.CommandContext(ctx, agyPath, "usage")
+	cmd.Dir = tmpHome
 	cmd.Stdin = nil
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-
-	envMap := map[string]string{
-		"AGYS_PROFILE":                     profileName,
-		"AGYS_REAL_HOME":                   realUserHome,
-		"AGYS_NO_KEEPALIVE":                "1",
-		"HOME":                             profileDir,
-		"USERPROFILE":                      profileDir,
-		"GEMINI_DIR":                       filepath.Join(profileDir, ".gemini"),
-		"GEMINI_CLI_DIR":                   filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"ANTIGRAVITY_DIR":                  filepath.Join(profileDir, ".gemini", "antigravity-cli"),
-		"XDG_CONFIG_HOME":                  filepath.Join(profileDir, ".config"),
-		"XDG_DATA_HOME":                    filepath.Join(profileDir, ".local", "share"),
-		"XDG_CACHE_HOME":                   filepath.Join(profileDir, ".cache"),
-		"NO_COLOR":                         "1",
-		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
-		"PATH":                             SanitizeProfilePath(os.Getenv("PATH"), realUserHome, profileDir),
-	}
-	applySharedCacheEnv(envMap, realUserHome)
-	cmd.Env = SanitizeAgyEnv(os.Environ(), envMap)
+	cmd.Env = buildAgyUsageEnv(profileName, profileDir, tmpHome, realUserHome)
 
 	if runErr := cmd.Run(); runErr != nil {
 		return nil, fmt.Errorf("agy usage failed for profile %q: %w", profileName, runErr)

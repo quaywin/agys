@@ -33,7 +33,7 @@ Each profile is strictly sandboxed under `~/.agys/profiles/<profile_name>/`, gua
 
 - **Per-Pane Sandboxing**: Run 10+ Herdr panes with different Google accounts simultaneously without session collisions.
 - **3-Row Sidebar & Live Titles**: Displays project, active profile, conversation title, and dual 5H & Weekly quotas with reset ETAs (`agys: <conversation_title>` on pane/tab titles).
-- **Hybrid Telemetry (0ms + 60s)**: Turn-by-turn push via `statusLine` hook plus a single-leader file-locked 60s polling watcher for countdowns and quota recovery.
+- **Hybrid Telemetry (0ms + 5m)**: Turn-by-turn push via `statusLine` hook plus a single-leader file-locked 5m polling watcher for countdowns and quota recovery.
 
 ```bash
 herdr plugin install quaywin/agys
@@ -121,7 +121,7 @@ agys priority set personal 5
 agys priority list
 ```
 
-> **Auto Selection**: Evaluates enabled profiles with usable quota (**> 2%** on 5h and weekly windows), skipping profiles below **20% weekly quota** unless all usable profiles are below 20%. Picks from the highest priority tier with **>= 50% 5h quota** (prioritizing higher **weekly** quota when multiple candidates are at **>= 90%** 5h, otherwise higher 5h quota); falls back to the highest remaining quota overall if none reach 50%. To avoid launch delays, per-profile caches newer than **2m** (aligned with the 60s Herdr watcher) are reused immediately, stale `< 20%` weekly profiles with a future reset time refresh asynchronously unless needed as fallback, and remaining stale profiles fetch in parallel (up to 20 workers) with a **2s** wait budget (comparing `<= 15m` fallback caches on timeout while slow fetches continue warming disk caches in the background).
+> **Auto Selection**: Evaluates enabled profiles with usable quota (**> 2%** on 5h and weekly windows), skipping profiles below **20% weekly quota** unless all usable profiles are below 20%. Picks from the highest priority tier with **>= 50% 5h quota** (prioritizing higher **weekly** quota when multiple candidates are at **>= 90%** 5h, otherwise higher 5h quota); falls back to the highest remaining quota overall if none reach 50%. To avoid launch delays, per-profile caches newer than **2m** are reused immediately, stale `< 20%` weekly profiles with a future reset time refresh asynchronously unless needed as fallback, and remaining stale profiles fetch in parallel (up to 20 workers) with a **2s** wait budget (comparing `<= 15m` fallback caches on timeout while slow fetches continue warming disk caches in the background).
 
 ### 4. Run & Switch Mid-Session (`agys run` / `agys switch`)
 
@@ -445,7 +445,7 @@ graph TD
 
     subgraph HerdrIntegration ["Herdr Multi-Agent Integration"]
         AGYCLI -->|"statusLine Hook 0ms"| HerdrSocket["Herdr UNIX Socket"]
-        AGYS -->|"Quota Watcher 60s"| HerdrSocket
+        AGYS -->|"Quota Watcher 5m"| HerdrSocket
         HerdrSocket -->|"3-Row Telemetry & Titles"| HerdrSidebar["Herdr UI & Terminal Panes"]
     end
 ```

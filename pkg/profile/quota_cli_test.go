@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -361,7 +362,6 @@ func TestCLIUsageSingleflightDeduplicatesConcurrentCalls(t *testing.T) {
 	}
 }
 
-
 func TestFetchQuota_SupplementsFresh3POnlyCacheWithCLIUsage(t *testing.T) {
 	profDir := setupQuotaCLITestProfile(t, "fresh-3p-only")
 	seed := CachedProfileQuota{
@@ -393,7 +393,6 @@ func TestFetchQuota_SupplementsFresh3POnlyCacheWithCLIUsage(t *testing.T) {
 		t.Fatalf("expected supplemented 0.91/0.84 Gemini details, got %+v", details)
 	}
 }
-
 
 func TestFetchQuota_ReusesRecentGeminiWithin3MinAndRefreshesAfter(t *testing.T) {
 	profDir := setupQuotaCLITestProfile(t, "reuse-ttl")
@@ -565,5 +564,216 @@ func TestCLIUsageSingleflight_CancelsOnlyWhenAllWaitersLeave(t *testing.T) {
 	}
 	if sawRunnerCancel.Load() {
 		t.Errorf("runner must not cancel while waiter 2 is still waiting")
+	}
+}
+
+func TestPrepareIsolatedAgyUsageHome_StripsMCPHooksAndLogs(t *testing.T) {
+	profDir := setupQuotaCLITestProfile(t, "iso-usage")
+
+	write := func(rel, content string) {
+		full := filepath.Join(profDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	write(filepath.Join(".gemini", "config", "mcp_config.json"), `{"mcpServers":{"flow":{"command":"node"},"trading":{"url":"https://example.com"}}}`)
+	write(filepath.Join(".gemini", "config", "hooks.json"), `{"herdr":{"PreInvocation":[]}}`)
+	write(filepath.Join(".gemini", "antigravity-cli", "settings.json"), `{"model":"gemini-4-hydrogen"}`)
+	write(filepath.Join(".gemini", "antigravity-unified-session"), "")
+	write(filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"), "")
+	write(filepath.Join(".gemini", "installation_id"), "inst-123")
+	write(filepath.Join(".gemini", "antigravity-cli", "antigravity_state.pbtxt"), "state: ok")
+	write(filepath.Join(".gemini", "antigravity-cli", "log", "cli-old.log"), "noise")
+
+	tmpHome, cleanup, err := prepareIsolatedAgyUsageHome(profDir)
+	if err != nil {
+		t.Fatalf("prepareIsolatedAgyUsageHome failed: %v", err)
+	}
+
+	assertContent := func(rel, want string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(tmpHome, rel))
+		if err != nil {
+			t.Fatalf("expected %s in isolated dir: %v", rel, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", rel, string(got), want)
+		}
+	}
+
+	assertContent(filepath.Join(".gemini", "config", "mcp_config.json"), "{\"mcpServers\":{}}\n")
+	assertContent(filepath.Join(".gemini", "config", "hooks.json"), "{}\n")
+	assertContent(filepath.Join(".gemini", "antigravity-cli", "settings.json"), "{}\n")
+	assertContent(filepath.Join(".gemini", "installation_id"), "inst-123")
+	assertContent(filepath.Join(".gemini", "antigravity-cli", "antigravity_state.pbtxt"), "state: ok")
+
+	for _, marker := range []string{
+		filepath.Join(".gemini", "antigravity-unified-session"),
+		filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified-session"),
+		filepath.Join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+	} {
+		if _, err := os.Stat(filepath.Join(tmpHome, marker)); err != nil {
+			t.Errorf("expected %s copied into isolated dir: %v", marker, err)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(tmpHome, ".gemini", "antigravity-cli", "log", "cli-old.log")); !os.IsNotExist(err) {
+		t.Errorf("expected log files excluded from isolated dir")
+	}
+
+	cleanup()
+	if _, err := os.Stat(tmpHome); !os.IsNotExist(err) {
+		t.Errorf("expected cleanup to remove isolated dir %s", tmpHome)
+	}
+}
+
+func TestFetchQuota_ReusesRecentGeminiOnEmptyProjectWithin3MinAndRefreshesAfter(t *testing.T) {
+	profDir := setupQuotaCLITestProfile(t, "tammy-reuse-ttl")
+
+	geminiUpdated := time.Now().Add(-60 * time.Second).Truncate(time.Second)
+	seed := CachedProfileQuota{
+		UpdatedAt:       time.Now().Add(-60 * time.Second), // > 45s so fast-path misses
+		GeminiUpdatedAt: geminiUpdated,
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.77, ResetTime: time.Now().Add(2 * time.Hour)},
+						{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.66, ResetTime: time.Now().Add(24 * time.Hour)},
+					},
+				},
+			},
+		},
+	}
+	raw, _ := json.Marshal(seed)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), raw, 0600); err != nil {
+		t.Fatalf("write seed cache: %v", err)
+	}
+
+	loadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`)) // empty cloudaicompanionProject
+	}))
+	defer loadSrv.Close()
+
+	origLoadURL := loadCodeAssistURL
+	loadCodeAssistURL = loadSrv.URL
+	t.Cleanup(func() { loadCodeAssistURL = origLoadURL })
+
+	var cliCalls atomic.Int32
+	t.Cleanup(setCLIUsageFallbackForTest(func(ctx context.Context, profileName string) (*QuotaSummary, error) {
+		cliCalls.Add(1)
+		return ParseAgyUsageOutput("Gemini Models\tFive Hour Limit Remaining\t95%\t2099-01-01T00:00:00Z\nGemini Models\tWeekly Limit Remaining\t88%\t2099-01-01T00:00:00Z\n"), nil
+	}))
+
+	// 1. Within 3m: empty projectId MUST reuse recent Gemini cache without spawning `agy usage`.
+	s1, err := FetchQuota(context.Background(), "tammy-reuse-ttl")
+	if err != nil {
+		t.Fatalf("FetchQuota (within 3m) failed: %v", err)
+	}
+	if cliCalls.Load() != 0 {
+		t.Fatalf("expected 0 CLI fallback calls within 3m reuse TTL on empty projectId, got %d", cliCalls.Load())
+	}
+	d1 := ExtractModelQuotaDetails(s1, "gemini-4-neon")
+	if d1 == nil || d1.Fraction5H != 0.77 || d1.FractionWeekly != 0.66 {
+		t.Fatalf("expected reused Gemini 0.77/0.66, got %+v", d1)
+	}
+
+	// 2. FetchQuotaFresh bypasses the 3m reuse TTL and refreshes via CLI fallback.
+	s2, err := FetchQuotaFresh(context.Background(), "tammy-reuse-ttl")
+	if err != nil {
+		t.Fatalf("FetchQuotaFresh failed: %v", err)
+	}
+	if cliCalls.Load() != 1 {
+		t.Fatalf("expected 1 CLI fallback call on FetchQuotaFresh, got %d", cliCalls.Load())
+	}
+	d2 := ExtractModelQuotaDetails(s2, "gemini-4-neon")
+	if d2 == nil || d2.Fraction5H != 0.95 || d2.FractionWeekly != 0.88 {
+		t.Fatalf("expected fresh Gemini 0.95/0.88, got %+v", d2)
+	}
+
+	// 3. Age GeminiUpdatedAt beyond 3m (and UpdatedAt beyond 45s): FetchQuota refreshes via CLI fallback.
+	entry, ok := getCachedQuotaEntryRaw("tammy-reuse-ttl", 0)
+	if !ok {
+		t.Fatalf("expected quota cache entry")
+	}
+	entry.UpdatedAt = time.Now().Add(-60 * time.Second)
+	entry.GeminiUpdatedAt = time.Now().Add(-4 * time.Minute)
+	rawAged, _ := json.Marshal(entry)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawAged, 0600); err != nil {
+		t.Fatalf("write aged cache: %v", err)
+	}
+
+	if _, err := FetchQuota(context.Background(), "tammy-reuse-ttl"); err != nil {
+		t.Fatalf("FetchQuota (after 3m) failed: %v", err)
+	}
+	if cliCalls.Load() != 2 {
+		t.Fatalf("expected 2 CLI fallback calls after 3m reuse TTL expired, got %d", cliCalls.Load())
+	}
+
+	// 4. Expired reset window MUST bypass the 3m reuse TTL even when GeminiUpdatedAt is fresh.
+	expiredSeed := CachedProfileQuota{
+		UpdatedAt:       time.Now().Add(-60 * time.Second), // > 45s so fast-path misses
+		GeminiUpdatedAt: time.Now().Add(-60 * time.Second), // < 3m reuse TTL
+		Summary: &QuotaSummary{
+			Groups: []QuotaGroup{
+				{
+					DisplayName: "Gemini Models",
+					Buckets: []QuotaBucket{
+						{BucketID: "gemini-5h", Window: "5h", RemainingFraction: 0.40, ResetTime: time.Now().Add(-1 * time.Minute)},
+						{BucketID: "gemini-weekly", Window: "weekly", RemainingFraction: 0.66, ResetTime: time.Now().Add(24 * time.Hour)},
+					},
+				},
+			},
+		},
+	}
+	rawExpired, _ := json.Marshal(expiredSeed)
+	if err := os.WriteFile(filepath.Join(profDir, quotaCacheFilename), rawExpired, 0600); err != nil {
+		t.Fatalf("write expired seed cache: %v", err)
+	}
+	if _, err := FetchQuota(context.Background(), "tammy-reuse-ttl"); err != nil {
+		t.Fatalf("FetchQuota (expired reset) failed: %v", err)
+	}
+	if cliCalls.Load() != 3 {
+		t.Fatalf("expected 3 CLI fallback calls when reset window expired within 3m, got %d", cliCalls.Load())
+	}
+}
+
+func TestBuildAgyUsageEnv_IsolatesSubprocess(t *testing.T) {
+	t.Setenv("HERDR_PANE_ID", "w5:pD")
+	t.Setenv("HERDR_SOCKET_PATH", "/tmp/herdr.sock")
+	t.Setenv(SwitchFileEnvVar, "/tmp/switch.json")
+
+	env := buildAgyUsageEnv("tammy", "/tmp/prof-tammy", "/tmp/usage-home", "/tmp/real-home")
+	got := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			got[k] = v
+		}
+	}
+
+	for _, forbidden := range []string{"HERDR_PANE_ID", "HERDR_SOCKET_PATH", SwitchFileEnvVar} {
+		if _, exists := got[forbidden]; exists {
+			t.Errorf("expected %s stripped from agy usage env", forbidden)
+		}
+	}
+	for k, want := range map[string]string{
+		"HOME":                             "/tmp/usage-home",
+		"AGYS_INTERNAL_EXEC":               "1",
+		"AGYS_NO_KEEPALIVE":                "1",
+		"AGYS_NO_PROFILE_SWITCH":           "1",
+		"AGYS_NO_STATUSLINE":               "1",
+		"AGYS_SKIP_KEYCHAIN":               "1",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+		"NO_COLOR":                         "1",
+	} {
+		if got[k] != want {
+			t.Errorf("env %s = %q, want %q", k, got[k], want)
+		}
 	}
 }

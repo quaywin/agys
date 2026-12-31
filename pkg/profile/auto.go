@@ -35,8 +35,8 @@ const QuotaThresholdWeeklyUnactivated = 1.0
 const QuotaThresholdUsableMin = 0.02
 
 // Auto-selection cache and wait-budget defaults.
-// AutoQuotaCacheFreshTTL aligns with the 60s Herdr quota watcher cadence so active
-// profiles are reused without redundant live fetches while keeping scores near real-time.
+// AutoQuotaCacheFreshTTL keeps launch-time auto selection near real-time (active
+// panes refresh via statusLine; idle profiles refresh via the 5m Herdr watcher).
 const (
 	AutoQuotaCacheFreshTTL       = 2 * time.Minute
 	AutoQuotaWaitBudget          = 2 * time.Second
@@ -683,8 +683,8 @@ func fetchAutoCandidatesWithBudget(ctx context.Context, baseResults map[string]P
 
 // SelectBestProfileFilteredDetailed selects the best profile (filtered by filterFn if provided)
 // using Priority, 5h, and Weekly Quota rules.
-// Per-profile caches newer than AutoQuotaCacheFreshTTL (aligned with the Herdr watcher) are reused
-// immediately; stale profiles whose weekly quota is still < 20% before a future reset are deferred
+// Per-profile caches newer than AutoQuotaCacheFreshTTL are reused immediately;
+// stale profiles whose weekly quota is still < 20% before a future reset are deferred
 // to background refresh unless no other healthy candidate exists; remaining stale profiles are fetched
 // in parallel with a short wait budget (AutoQuotaWaitBudget) while letting slow refreshes finish
 // warming the disk cache in the background.

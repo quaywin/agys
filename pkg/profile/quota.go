@@ -1048,20 +1048,12 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 
 	if err == nil && summary != nil {
 		if !hasGeminiQuotaGroup(summary) {
-			prevEntry, hasPrev := getCachedQuotaEntryRaw(profileName, 4*time.Hour)
-			var prevGeminiAt time.Time
-			hasPrevGemini := false
-			if hasPrev && prevEntry != nil && prevEntry.Summary != nil && hasGeminiQuotaGroup(prevEntry.Summary) {
-				hasPrevGemini = true
-				prevGeminiAt = prevEntry.GeminiUpdatedAt
-				if prevGeminiAt.IsZero() {
-					prevGeminiAt = prevEntry.UpdatedAt
-				}
-			}
+			prevEntry, _ := getCachedQuotaEntryRaw(profileName, 4*time.Hour)
+			prevGeminiAt, hasPrevGemini := geminiCacheTimestamp(prevEntry)
 
-			if !bypassFreshCache && hasPrevGemini && !hasExpiredResetWindow(prevEntry.Summary) && !prevGeminiAt.IsZero() && time.Since(prevGeminiAt) < cliUsageReuseTTL {
+			if reusedAt, reuse := shouldReuseRecentGemini(prevEntry, bypassFreshCache); reuse {
 				merged := mergeQuotaSummaries(summary, prevEntry.Summary)
-				_ = saveCachedQuotaWithGeminiTime(profileName, merged, prevGeminiAt)
+				_ = saveCachedQuotaWithGeminiTime(profileName, merged, reusedAt)
 				NormalizeQuotaSummary(merged)
 				return merged, nil
 			}
@@ -1080,8 +1072,14 @@ func fetchQuota(ctx context.Context, profileName string, bypassFreshCache bool) 
 	}
 
 	// 4. If CCPA failed for a non-auth reason (e.g. empty cloudaicompanionProject on individual/AICode accounts),
-	// fall back to `agy usage` CLI telemetry before falling back to stale cache.
+	// reuse recent Gemini cache within cliUsageReuseTTL before falling back to `agy usage` CLI telemetry.
 	if err != nil && !isUnauthenticatedError(err) {
+		if prevEntry, hasPrev := getCachedQuotaEntryRaw(profileName, 4*time.Hour); hasPrev {
+			if _, reuse := shouldReuseRecentGemini(prevEntry, bypassFreshCache); reuse {
+				NormalizeQuotaSummary(prevEntry.Summary)
+				return prevEntry.Summary, nil
+			}
+		}
 		if cliSummary, cliErr := callCLIUsageFallback(ctx, profileName); cliErr == nil && cliSummary != nil {
 			_ = SaveCachedQuota(profileName, cliSummary)
 			return cliSummary, nil
@@ -1652,6 +1650,36 @@ func hasExpiredResetWindow(summary *QuotaSummary) bool {
 		}
 	}
 	return false
+}
+
+// geminiCacheTimestamp returns the timestamp of the cached Gemini quota group
+// (falling back to UpdatedAt for legacy entries) and whether entry holds one.
+func geminiCacheTimestamp(entry *CachedProfileQuota) (time.Time, bool) {
+	if entry == nil || entry.Summary == nil || !hasGeminiQuotaGroup(entry.Summary) {
+		return time.Time{}, false
+	}
+	geminiAt := entry.GeminiUpdatedAt
+	if geminiAt.IsZero() {
+		geminiAt = entry.UpdatedAt
+	}
+	return geminiAt, true
+}
+
+// shouldReuseRecentGemini reports whether entry carries a fresh-enough Gemini
+// quota snapshot (< cliUsageReuseTTL with no expired reset window) to avoid
+// spawning `agy usage`. Returns the original Gemini timestamp when reusable.
+func shouldReuseRecentGemini(entry *CachedProfileQuota, bypassFreshCache bool) (time.Time, bool) {
+	if bypassFreshCache {
+		return time.Time{}, false
+	}
+	geminiAt, ok := geminiCacheTimestamp(entry)
+	if !ok || hasExpiredResetWindow(entry.Summary) {
+		return time.Time{}, false
+	}
+	if geminiAt.IsZero() || time.Since(geminiAt) >= cliUsageReuseTTL {
+		return time.Time{}, false
+	}
+	return geminiAt, true
 }
 
 // EffectiveRemainingFraction normalizes a stored remaining fraction against

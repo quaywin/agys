@@ -20,6 +20,7 @@ func SpawnDetachedProcess(execPath string, args []string, logFile string) error 
 	if logFile != "" {
 		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err == nil {
+			defer func() { _ = f.Close() }()
 			cmd.Stdout = f
 			cmd.Stderr = f
 		} else {
@@ -31,5 +32,9 @@ func SpawnDetachedProcess(execPath string, args []string, logFile string) error 
 		cmd.Stderr = nil
 	}
 
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
 }

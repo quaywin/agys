@@ -700,7 +700,7 @@ func TestReportHerdrQuotaOnly_PreservesExistingContext(t *testing.T) {
 		ModelID:           "claude-3-7-sonnet",
 	})
 
-	// Call ReportHerdrQuotaOnly (simulating 60s background watcher)
+	// Call ReportHerdrQuotaOnly (simulating 5m background watcher)
 	err = ReportHerdrQuotaOnly(context.Background(), "quota-profile", "claude-3-7-sonnet")
 	if err != nil {
 		t.Fatalf("ReportHerdrQuotaOnly error: %v", err)
@@ -1822,7 +1822,7 @@ func TestReportHerdrQuotaOnly_UpdatesAllPanesOfProfile(t *testing.T) {
 		ModelID:           "gemini-2.5-flash",
 	})
 
-	// Call ReportHerdrQuotaOnly from w1:p1 (simulating 60s background watcher)
+	// Call ReportHerdrQuotaOnly from w1:p1 (simulating 5m background watcher)
 	err = ReportHerdrQuotaOnly(context.Background(), "multi-prof", "gemini-2.5-flash")
 	if err != nil {
 		t.Fatalf("ReportHerdrQuotaOnly error: %v", err)
