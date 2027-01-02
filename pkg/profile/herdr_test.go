@@ -84,6 +84,143 @@ func TestSyncHerdrIntegration(t *testing.T) {
 	}
 }
 
+func TestIsHerdrSyncDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		val  string
+		want bool
+	}{
+		{"", false},
+		{"0", false},
+		{"false", false},
+		{"1", true},
+		{"true", true},
+		{"YES", true},
+	} {
+		t.Setenv(HerdrSyncDisabledEnvVar, tc.val)
+		if got := IsHerdrSyncDisabled(); got != tc.want {
+			t.Errorf("IsHerdrSyncDisabled() with %q = %v, want %v", tc.val, got, tc.want)
+		}
+	}
+}
+
+func TestSyncHerdrIntegration_DoesNotTouchStatusLineSettings(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", filepath.Join(tempHome, "herdr.sock"))
+
+	pDir := filepath.Join(tempHome, ".agys", "profiles", "no-sl-touch")
+	settingsPath := filepath.Join(pDir, ".gemini", "antigravity-cli", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(settingsPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	original := []byte(`{"model":"gemini-4-hydrogen-high"}` + "\n")
+	if err := os.WriteFile(settingsPath, original, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SyncHerdrIntegration(pDir); err != nil {
+		t.Fatalf("SyncHerdrIntegration error: %v", err)
+	}
+
+	got, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), "statusLine") {
+		t.Errorf("expected SyncHerdrIntegration not to inject statusLine, got: %s", string(got))
+	}
+	if string(got) != string(original) {
+		t.Errorf("expected settings.json unchanged, got: %s", string(got))
+	}
+}
+
+func TestReportHerdrMetadata_SessionKeyAndSyncDisabled(t *testing.T) {
+	sockPath := fmt.Sprintf("/tmp/herdr_sesskey_%d.sock", time.Now().UnixNano())
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
+
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Failed to listen on unix socket: %v", err)
+	}
+	defer listener.Close()
+
+	received := make(chan string, 10)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			reqStr := string(buf[:n])
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if strings.Contains(reqStr, "pane.list") {
+				resp := `{"id":"agys:panes:1","result":{"panes":[{"pane_id":"w1:p1","agent":"agy","title":"agys: test","tokens":{"profile":"sesskey-prof","model":"gemini-4-hydrogen"}}]}}`
+				_, _ = conn.Write([]byte(resp + "\n"))
+			} else {
+				_, _ = conn.Write([]byte(`{"id":"agys:metadata:1","result":"ok"}` + "\n"))
+				if strings.Contains(reqStr, "pane.report_metadata") {
+					received <- reqStr
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+	t.Setenv(SessionContextKeyEnvVar, "custom-pane-key")
+
+	pDir, err := Create("sesskey-prof")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveSessionContext(pDir, &SessionContextState{
+		ConversationTitle: "From AGYS_SESSION_KEY",
+		UsedPercentage:    37.0,
+		Cost:              0.12,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AGYS_NO_HERDR_SYNC=1 suppresses direct ReportHerdrMetadataWithModel calls too.
+	t.Setenv(HerdrSyncDisabledEnvVar, "1")
+	if err := ReportHerdrMetadataWithModel(context.Background(), "sesskey-prof", "gemini-4-hydrogen"); err != nil {
+		t.Fatalf("ReportHerdrMetadataWithModel error: %v", err)
+	}
+	select {
+	case msg := <-received:
+		t.Fatalf("expected no metadata RPC when AGYS_NO_HERDR_SYNC=1, got: %s", msg)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. When enabled, Herdr reads current pane state from AGYS_SESSION_KEY instead of HERDR_PANE_ID.
+	t.Setenv(HerdrSyncDisabledEnvVar, "")
+	if err := ReportHerdrMetadataWithModel(context.Background(), "sesskey-prof", "gemini-4-hydrogen", &ModelQuotaDetails{
+		Fraction5H: 0.90,
+	}); err != nil {
+		t.Fatalf("ReportHerdrMetadataWithModel error: %v", err)
+	}
+	select {
+	case msg := <-received:
+		if !strings.Contains(msg, `"conversation_title":"From AGYS_SESSION_KEY"`) {
+			t.Errorf("expected conversation_title from AGYS_SESSION_KEY, got: %s", msg)
+		}
+		if !strings.Contains(msg, `"quota_context":"ctx 37%"`) {
+			t.Errorf("expected ctx 37%% from AGYS_SESSION_KEY, got: %s", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for metadata RPC")
+	}
+}
+
 func TestReportHerdrMetadata_MockSocket(t *testing.T) {
 	// macOS limits UNIX domain socket paths to 104 chars, use short path
 	sockPath := fmt.Sprintf("/tmp/herdr_test_%d.sock", time.Now().UnixNano())

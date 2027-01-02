@@ -265,7 +265,7 @@ func handleProfileSwitchTransition(currentProfile string, req *profile.SwitchReq
 		} else {
 			if srcDir, sErr := profile.GetProfileDir(currentProfile); sErr == nil {
 				if dstDir, dErr := profile.GetProfileDir(target); dErr == nil {
-					profile.MigrateSessionContextForPane(srcDir, dstDir, os.Getenv("HERDR_PANE_ID"), convID)
+					profile.MigrateSessionContextForPane(srcDir, dstDir, profile.ResolveSessionContextKey(), convID)
 				}
 			}
 			fmt.Fprintf(os.Stderr, "\n[agys] Switching profile %q -> %q (migrated conversation %s)...\n", currentProfile, target, convID)
@@ -389,8 +389,9 @@ func runProfileIteration(cmd *cobra.Command, profileName string, agyArgs []strin
 	}
 
 	// Ensure Herdr integration hook and display metadata are active ONLY in Herdr environment
+	// and when Herdr sync is not explicitly disabled (AGYS_NO_HERDR_SYNC=1).
 	clearHerdrOnExit := true
-	if profile.IsInHerdrEnvironment() {
+	if profile.IsInHerdrEnvironment() && !profile.IsHerdrSyncDisabled() {
 		_ = profile.SyncHerdrIntegration(profileDir)
 		// Fast initial Herdr sidebar sync without blocking CLI startup.
 		// Scope background metadata fetches to this iteration so they cannot overwrite a newer profile after switching.

@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -75,17 +74,42 @@ type StatusLinePayload struct {
 	Quota map[string]StatusLineQuotaBucket `json:"quota"`
 }
 
+// SessionContextKeyEnvVar overrides the isolation key used for per-session context cache files.
+const SessionContextKeyEnvVar = "AGYS_SESSION_KEY"
+
+// ResolveSessionContextKey returns the isolation key for the current session's context cache.
+// Precedence: AGYS_SESSION_KEY > HERDR_PANE_ID > terminal multiplexer/tab env vars > "".
+// Keeping HERDR_PANE_ID ahead of generic terminal env vars preserves alignment with Herdr pane lookups.
+func ResolveSessionContextKey() string {
+	for _, envKey := range []string{
+		SessionContextKeyEnvVar,
+		"HERDR_PANE_ID",
+		"TMUX_PANE",
+		"TERM_SESSION_ID",
+		"WEZTERM_PANE",
+		"KITTY_WINDOW_ID",
+		"WT_SESSION",
+	} {
+		if val := strings.TrimSpace(os.Getenv(envKey)); val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
 func getSessionContextPathForPane(profileDir, paneID string) string {
 	if paneID != "" {
 		sanitized := strings.ReplaceAll(paneID, ":", "_")
 		sanitized = strings.ReplaceAll(sanitized, "/", "_")
+		sanitized = strings.ReplaceAll(sanitized, "\\", "_")
+		sanitized = strings.ReplaceAll(sanitized, "..", "_")
 		return filepath.Join(profileDir, fmt.Sprintf(".session_context_%s.json", sanitized))
 	}
 	return filepath.Join(profileDir, sessionContextFilename)
 }
 
 func getSessionContextPath(profileDir string) string {
-	return getSessionContextPathForPane(profileDir, os.Getenv("HERDR_PANE_ID"))
+	return getSessionContextPathForPane(profileDir, ResolveSessionContextKey())
 }
 
 // SaveSessionContextForPane saves session context for a specific pane.
@@ -104,7 +128,7 @@ func SaveSessionContextForPane(profileDir, paneID string, state *SessionContextS
 
 // SaveSessionContext saves the context window percentage and metrics to the profile directory.
 func SaveSessionContext(profileDir string, state *SessionContextState) error {
-	return SaveSessionContextForPane(profileDir, os.Getenv("HERDR_PANE_ID"), state)
+	return SaveSessionContextForPane(profileDir, ResolveSessionContextKey(), state)
 }
 
 // MigrateSessionContextForPane copies the cached session context (title, context %, cost)
@@ -157,7 +181,7 @@ func GetSessionContextStateForPane(profileDir, paneID string) (*SessionContextSt
 
 // GetSessionContextState returns the cached session context state if valid.
 func GetSessionContextState(profileDir string) (*SessionContextState, bool) {
-	return GetSessionContextStateForPane(profileDir, os.Getenv("HERDR_PANE_ID"))
+	return GetSessionContextStateForPane(profileDir, ResolveSessionContextKey())
 }
 
 // GetSessionContext returns the cached context window percentage (0-100) if valid and not expired (TTL 2 hours).
@@ -199,215 +223,14 @@ func FormatCost(cost float64) string {
 	return "$" + s
 }
 
-var transcriptModelSelectionRegex = regexp.MustCompile("The user changed setting `Model Selection` from .+? to ([^.\n\r]+)\\.")
-
-func transcriptModelMatches(transcriptBase, activeBase string) bool {
-	if transcriptBase == "" || activeBase == "" {
-		return false
-	}
-	if transcriptBase == activeBase {
-		return true
-	}
-	if !IsOrchestratorModel(activeBase) {
-		return false
-	}
-	tier := strings.TrimPrefix(activeBase, "orchestrator")
-	tier = strings.TrimLeft(tier, "- ")
-	if tier == "" {
-		return IsGeminiModel(transcriptBase) || IsOrchestratorModel(transcriptBase)
-	}
-	return strings.Contains(transcriptBase, tier)
-}
-
-func modelAllowsEffortDisplay(model string) bool {
-	return ModelSupportsEffort(model) || IsOrchestratorModel(model)
-}
-
-func clampEffortForDisplay(baseModel, effort string) string {
-	eff := strings.ToLower(strings.TrimSpace(effort))
-	if eff == "" || !modelAllowsEffortDisplay(baseModel) {
-		return ""
-	}
-	if IsOrchestratorModel(baseModel) {
-		tier := strings.TrimLeft(strings.TrimPrefix(strings.ToLower(baseModel), "orchestrator"), "- ")
-		if tier != "" {
-			return ClampEffortForModel("gemini-4-"+tier, eff)
-		}
-		if IsValidEffort(eff) {
-			return eff
-		}
-		return DefaultGeminiEffort
-	}
-	return ClampEffortForModel(baseModel, eff)
-}
-
-// ResolveEffortFromTranscript scans a conversation's transcript.jsonl for the latest
-// USER_SETTINGS_CHANGE Model Selection entry compatible with activeModel and returns its effort.
-func ResolveEffortFromTranscript(profileDir, convID, activeModel string) string {
-	if profileDir == "" || convID == "" || !modelAllowsEffortDisplay(activeModel) {
-		return ""
-	}
-	activeBase, _ := SplitModelAndEffort(activeModel)
-
-	for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
-		tPath := filepath.Join(profileDir, ".gemini", subDir, "brain", convID, ".system_generated", "logs", "transcript.jsonl")
-		f, err := os.Open(tPath)
-		if err != nil {
-			continue
-		}
-
-		var latestEffort string
-		reader := bufio.NewReaderSize(f, 64*1024)
-		for {
-			line, readErr := reader.ReadBytes('\n')
-			if len(line) > 0 && bytes.Contains(line, []byte("Model Selection")) {
-				var item struct {
-					Content string `json:"content"`
-				}
-				text := string(line)
-				if json.Unmarshal(line, &item) == nil && item.Content != "" {
-					text = item.Content
-				}
-				if matches := transcriptModelSelectionRegex.FindAllStringSubmatch(text, -1); len(matches) > 0 {
-					for _, m := range matches {
-						if len(m) < 2 {
-							continue
-						}
-						tBase, tEff := SplitModelAndEffort(strings.TrimSpace(m[1]))
-						if tEff != "" && transcriptModelMatches(tBase, activeBase) {
-							latestEffort = clampEffortForDisplay(activeBase, tEff)
-						}
-					}
-				}
-			}
-			if readErr != nil {
-				break
-			}
-		}
-		_ = f.Close()
-		if latestEffort != "" {
-			return latestEffort
-		}
-	}
-	return ""
-}
-
-func readOrchestratorSettingsEffort(settings map[string]interface{}, baseModel string) string {
-	if !IsOrchestratorModel(baseModel) {
-		return ""
-	}
-	orchRaw, ok := settings["orchestrator"].(map[string]interface{})
-	if !ok || len(orchRaw) == 0 {
-		return ""
-	}
-	// Check planner first (primary reasoning model for Orchestrator), then other sub-roles.
-	for _, key := range []string{"planner", "architect", "executor", "model"} {
-		if val, ok := orchRaw[key].(string); ok && strings.TrimSpace(val) != "" {
-			if _, eff := SplitModelAndEffort(val); eff != "" {
-				return clampEffortForDisplay(baseModel, eff)
-			}
-		}
-	}
-	return ""
-}
-
-func readProfileOrchestratorEffort(profileDir, baseModel string) string {
-	if profileDir == "" || !IsOrchestratorModel(baseModel) {
-		return ""
-	}
-	for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
-		sPath := filepath.Join(profileDir, ".gemini", subDir, "settings.json")
-		if sData, err := os.ReadFile(sPath); err == nil {
-			var settings map[string]interface{}
-			if json.Unmarshal(sData, &settings) == nil {
-				if orchEff := readOrchestratorSettingsEffort(settings, baseModel); orchEff != "" {
-					return orchEff
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// ResolveActiveEffort resolves the active reasoning effort for a profile and model.
-// Precedence: explicitEffort > embedded effort in modelName > matching settings.json["model"] / orchestrator.planner > matching .active_model > settings.json["effort"|"reasoning_effort"] > model-consistent .active_effort > default high.
-func ResolveActiveEffort(profileDir, modelName, explicitEffort string) string {
-	if eff := strings.ToLower(strings.TrimSpace(explicitEffort)); eff != "" {
-		return eff
-	}
-
-	baseModel, embeddedFromArg := SplitModelAndEffort(modelName)
-	if !modelAllowsEffortDisplay(baseModel) {
-		return ""
-	}
-	if embeddedFromArg != "" {
-		return clampEffortForDisplay(baseModel, embeddedFromArg)
-	}
-
-	if profileDir != "" {
-		var settingsEffort string
-		var settingsModelBase string
-		if sModel := ReadSettingsModel(profileDir); sModel != "" {
-			sBase, sEff := SplitModelAndEffort(sModel)
-			settingsModelBase = sBase
-			if sEff != "" && (baseModel == "" || sBase == baseModel) {
-				return clampEffortForDisplay(baseModel, sEff)
-			}
-		}
-
-		// Read settings.json for orchestrator role config (e.g. orchestrator.planner = "Gemini 4 Neon (High)")
-		// and explicit effort keys before falling back to untagged .active_effort cache.
-		for _, subDir := range []string{"antigravity-cli", "antigravity", "antigravity-ide"} {
-			sPath := filepath.Join(profileDir, ".gemini", subDir, "settings.json")
-			if sData, err := os.ReadFile(sPath); err == nil {
-				var settings map[string]interface{}
-				if json.Unmarshal(sData, &settings) == nil {
-					if orchEff := readOrchestratorSettingsEffort(settings, baseModel); orchEff != "" {
-						return orchEff
-					}
-					if settingsEffort == "" {
-						if eff, ok := settings["effort"].(string); ok && eff != "" {
-							settingsEffort = clampEffortForDisplay(baseModel, eff)
-						} else if eff, ok := settings["reasoning_effort"].(string); ok && eff != "" {
-							settingsEffort = clampEffortForDisplay(baseModel, eff)
-						}
-					}
-				}
-			}
-		}
-
-		var activeModelBase string
-		if data, err := os.ReadFile(filepath.Join(profileDir, ".active_model")); err == nil {
-			mBase, mEff := SplitModelAndEffort(string(data))
-			activeModelBase = mBase
-			if mEff != "" && (baseModel == "" || mBase == baseModel) {
-				return clampEffortForDisplay(baseModel, mEff)
-			}
-		}
-
-		if settingsEffort != "" {
-			return settingsEffort
-		}
-
-		// Only trust .active_effort when it belongs to the same base model (not stale from another model).
-		modelMatchesCache := (activeModelBase == "" || activeModelBase == baseModel) &&
-			(settingsModelBase == "" || activeModelBase != "" || settingsModelBase == baseModel)
-		if modelMatchesCache {
-			if data, err := os.ReadFile(filepath.Join(profileDir, ".active_effort")); err == nil {
-				if eff := strings.ToLower(strings.TrimSpace(string(data))); eff != "" {
-					return clampEffortForDisplay(baseModel, eff)
-				}
-			}
-		}
-	}
-
-	return clampEffortForDisplay(baseModel, DefaultGeminiEffort)
-}
-
 // HandleStatusLine processes the statusLine input from Antigravity CLI, updates local session cache,
-// reports real-time metadata to Herdr, and chains previous statusLine command if one was configured.
+// renders the CLI footer (unless AGYS_NO_STATUSLINE is set), pushes metadata to Herdr (unless
+// AGYS_NO_HERDR_SYNC is set), and chains any preserved statusLine command when footer output is enabled.
 func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) error {
 	if os.Getenv("AGYS_INTERNAL_EXEC") != "" {
+		return nil
+	}
+	if IsStatusLineDisabled() && (IsHerdrSyncDisabled() || !IsInHerdrEnvironment()) {
 		return nil
 	}
 
@@ -665,30 +488,22 @@ func HandleStatusLine(ctx context.Context, stdin io.Reader, stdout, stderr io.Wr
 	}
 
 	// Format high-contrast real-time telemetry string for Antigravity CLI footer
-	useColor := os.Getenv("NO_COLOR") == ""
-	ctxPct := int(ctxUsedPct + 0.5)
-	statusLineStr := FormatStatusLineText(currentProfile, activeModel, effortVal, costVal, ctxPct, hasCtx, quotaDetails, useColor)
+	// unless footer output is explicitly suppressed (AGYS_NO_STATUSLINE=1).
+	if !IsStatusLineDisabled() {
+		useColor := os.Getenv("NO_COLOR") == ""
+		ctxPct := int(ctxUsedPct + 0.5)
+		statusLineStr := FormatStatusLineText(currentProfile, activeModel, effortVal, costVal, ctxPct, hasCtx, quotaDetails, useColor)
 
-	if stdout != nil && statusLineStr != "" {
-		fmt.Fprintln(stdout, statusLineStr)
+		if stdout != nil && statusLineStr != "" {
+			fmt.Fprintln(stdout, statusLineStr)
+		}
 	}
 
-	// Synchronize real-time metadata and quota to Herdr sidebar immediately
-	if IsInHerdrEnvironment() && currentProfile != "" {
-		reportCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
-		_ = ReportHerdrMetadataWithModel(reportCtx, currentProfile, activeModel, quotaDetails)
-		cancel()
-
-		// Asynchronously broadcast fresh quota to any other panes sharing this profile
-		go func() {
-			bgCtx, bgCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer bgCancel()
-			_ = ReportHerdrQuotaOnly(bgCtx, currentProfile, activeModel, quotaDetails)
-		}()
-	}
+	// Notify Herdr independently of footer rendering (honors AGYS_NO_HERDR_SYNC).
+	NotifyHerdrStatusLineUpdate(ctx, currentProfile, activeModel, quotaDetails)
 
 	// Chain previous statusLine command if one was preserved
-	if profileDir != "" {
+	if !IsStatusLineDisabled() && profileDir != "" {
 		chainPreviousStatusLine(ctx, profileDir, input, stdout, stderr)
 	}
 

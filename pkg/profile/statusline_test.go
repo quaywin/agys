@@ -1195,3 +1195,186 @@ func TestHandleStatusLine_OrchestratorEffortResolution(t *testing.T) {
 		t.Errorf("expected statusline to keep 'orchestrator-neon (high)' over global fallback medium, got: %q", outMed.String())
 	}
 }
+
+func TestHandleStatusLine_IndependentFromHerdrSync(t *testing.T) {
+	sockPath := fmt.Sprintf("/tmp/herdr_sl_indep_%d.sock", time.Now().UnixNano())
+	_ = os.Remove(sockPath)
+	defer os.Remove(sockPath)
+
+	listener, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("Failed to create mock unix listener: %v", err)
+	}
+	defer listener.Close()
+
+	receivedMetadata := make(chan string, 10)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			n, _ := conn.Read(buf)
+			reqStr := string(buf[:n])
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			if strings.Contains(reqStr, "pane.list") {
+				resp := `{"id":"agys:panes:1","result":{"panes":[{"pane_id":"w1:p1","agent":"agy","title":"agys: test","tokens":{"profile":"indep-prof","model":"gemini-4-hydrogen"}}]}}`
+				_, _ = conn.Write([]byte(resp + "\n"))
+			} else {
+				_, _ = conn.Write([]byte(`{"id":"agys:metadata:1","result":"ok"}` + "\n"))
+				if strings.Contains(reqStr, "pane.report_metadata") {
+					receivedMetadata <- reqStr
+				}
+			}
+			_ = conn.Close()
+		}
+	}()
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("AGYS_DIR", filepath.Join(tempHome, ".agys"))
+	t.Setenv("HERDR_PANE_ID", "w1:p1")
+	t.Setenv("HERDR_SOCKET_PATH", sockPath)
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("AGYS_PROFILE", "indep-prof")
+
+	pDir, err := Create("indep-prof")
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	_ = SetCurrent("indep-prof")
+	_ = SaveSessionContext(pDir, &SessionContextState{
+		ConversationTitle: "Independent Sync",
+		ModelID:           "gemini-4-hydrogen-high",
+	})
+
+	payload := `{
+		"model": {"id": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)"},
+		"context_window": {"used_percentage": 22.0},
+		"quota": {"gemini-5h": {"remaining_fraction": 0.85, "reset_time": "2099-01-01T00:00:00Z"}}
+	}`
+
+	// 1. AGYS_NO_HERDR_SYNC=1 suppresses Herdr RPC while still rendering footer model (effort) & quota.
+	t.Setenv(HerdrSyncDisabledEnvVar, "1")
+	t.Setenv("AGYS_NO_STATUSLINE", "")
+	var out1 bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payload), &out1, nil); err != nil {
+		t.Fatalf("HandleStatusLine with AGYS_NO_HERDR_SYNC=1 failed: %v", err)
+	}
+	if !strings.Contains(out1.String(), "gemini-4-hydrogen (high)") || !strings.Contains(out1.String(), "85%") {
+		t.Errorf("expected footer to render model (effort) and quota when Herdr sync disabled, got: %q", out1.String())
+	}
+	select {
+	case msg := <-receivedMetadata:
+		t.Fatalf("expected no Herdr metadata RPC when AGYS_NO_HERDR_SYNC=1, got: %s", msg)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 2. AGYS_NO_STATUSLINE=1 suppresses footer output (and chained statusLine) while still syncing Herdr.
+	backupPath := filepath.Join(pDir, ".gemini", "config", statuslineBackupFile)
+	_ = os.MkdirAll(filepath.Dir(backupPath), 0700)
+	_ = os.WriteFile(backupPath, []byte(`{"type":"command","command":"echo chained-output"}`), 0600)
+	t.Setenv(HerdrSyncDisabledEnvVar, "")
+	t.Setenv("AGYS_NO_STATUSLINE", "1")
+	var out2 bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payload), &out2, nil); err != nil {
+		t.Fatalf("HandleStatusLine with AGYS_NO_STATUSLINE=1 failed: %v", err)
+	}
+	if strings.TrimSpace(out2.String()) != "" {
+		t.Errorf("expected empty footer output when AGYS_NO_STATUSLINE=1, got: %q", out2.String())
+	}
+	select {
+	case meta := <-receivedMetadata:
+		if !strings.Contains(meta, `"quota_5h_normal":"85%`) {
+			t.Errorf("expected Herdr metadata RPC with 85%% quota, got: %s", meta)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timeout waiting for Herdr metadata RPC with AGYS_NO_STATUSLINE=1")
+	}
+
+	// 3. AGYS_NO_STATUSLINE=1 with Herdr sync disabled returns immediately without writing caches.
+	t.Setenv(HerdrSyncDisabledEnvVar, "1")
+	t.Setenv("AGYS_NO_STATUSLINE", "1")
+	activeModelFile := filepath.Join(pDir, ".active_model")
+	_ = os.Remove(activeModelFile)
+	var out3 bytes.Buffer
+	if err := HandleStatusLine(context.Background(), strings.NewReader(payload), &out3, nil); err != nil {
+		t.Fatalf("HandleStatusLine with both disabled failed: %v", err)
+	}
+	if out3.Len() != 0 {
+		t.Errorf("expected empty output when both disabled, got: %q", out3.String())
+	}
+	if _, err := os.Stat(activeModelFile); !os.IsNotExist(err) {
+		t.Errorf("expected early return without writing .active_model, stat err=%v", err)
+	}
+}
+
+func TestResolveSessionContextKey_PrecedenceAndIsolation(t *testing.T) {
+	clearAll := func() {
+		for _, k := range []string{
+			SessionContextKeyEnvVar,
+			"HERDR_PANE_ID",
+			"TMUX_PANE",
+			"TERM_SESSION_ID",
+			"WEZTERM_PANE",
+			"KITTY_WINDOW_ID",
+			"WT_SESSION",
+		} {
+			t.Setenv(k, "")
+		}
+	}
+
+	clearAll()
+	if got := ResolveSessionContextKey(); got != "" {
+		t.Fatalf("expected empty key when all env vars unset, got %q", got)
+	}
+
+	t.Setenv("TERM_SESSION_ID", "term-tab-1")
+	if got := ResolveSessionContextKey(); got != "term-tab-1" {
+		t.Fatalf("expected TERM_SESSION_ID fallback, got %q", got)
+	}
+
+	t.Setenv("TMUX_PANE", "%7")
+	if got := ResolveSessionContextKey(); got != "%7" {
+		t.Fatalf("expected TMUX_PANE over TERM_SESSION_ID, got %q", got)
+	}
+
+	t.Setenv("HERDR_PANE_ID", "w2:p4")
+	if got := ResolveSessionContextKey(); got != "w2:p4" {
+		t.Fatalf("expected HERDR_PANE_ID over TMUX_PANE, got %q", got)
+	}
+
+	t.Setenv(SessionContextKeyEnvVar, "custom-session-1")
+	if got := ResolveSessionContextKey(); got != "custom-session-1" {
+		t.Fatalf("expected AGYS_SESSION_KEY highest precedence, got %q", got)
+	}
+
+	// Verify isolated persistence outside Herdr using AGYS_SESSION_KEY and path sanitization.
+	clearAll()
+	tempDir := t.TempDir()
+	t.Setenv(SessionContextKeyEnvVar, "sess/a:b\\..c")
+	if err := SaveSessionContext(tempDir, &SessionContextState{ConversationTitle: "Outside Herdr A"}); err != nil {
+		t.Fatalf("SaveSessionContext failed: %v", err)
+	}
+	expectedFile := filepath.Join(tempDir, ".session_context_sess_a_b__c.json")
+	if _, err := os.Stat(expectedFile); err != nil {
+		t.Fatalf("expected sanitized session context file at %s: %v", expectedFile, err)
+	}
+
+	t.Setenv(SessionContextKeyEnvVar, "")
+	t.Setenv("TMUX_PANE", "%9")
+	if loaded, ok := GetSessionContextState(tempDir); ok || loaded != nil {
+		t.Fatalf("expected tmux pane %%9 not to read custom session context, got %+v", loaded)
+	}
+
+	// Reset removes only the session file matching the resolved key.
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv(SessionContextKeyEnvVar, "sess/a:b\\..c")
+	if err := ResetSessionContext(tempDir); err != nil {
+		t.Fatalf("ResetSessionContext failed: %v", err)
+	}
+	if _, err := os.Stat(expectedFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be removed by ResetSessionContext, stat err=%v", expectedFile, err)
+	}
+}

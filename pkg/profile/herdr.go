@@ -61,156 +61,6 @@ fi
 exec "$AGYS_BIN" herdr-hook session
 `
 
-// ReadSettingsModel reads the "model" field from the newest settings.json across all product variants (cli, ide, antigravity).
-func ReadSettingsModel(profileDir string) string {
-	candidatePaths := []string{
-		filepath.Join(profileDir, ".gemini", "antigravity-cli", "settings.json"),
-		filepath.Join(profileDir, ".gemini", "antigravity", "settings.json"),
-		filepath.Join(profileDir, ".gemini", "antigravity-ide", "settings.json"),
-	}
-	var latestModel string
-	var latestMod time.Time
-	for _, sPath := range candidatePaths {
-		if info, err := os.Stat(sPath); err == nil {
-			if info.ModTime().After(latestMod) {
-				if data, err := os.ReadFile(sPath); err == nil {
-					var settings struct {
-						Model string `json:"model"`
-					}
-					if err := json.Unmarshal(data, &settings); err == nil && settings.Model != "" {
-						latestModel = strings.TrimSpace(settings.Model)
-						latestMod = info.ModTime()
-					}
-				}
-			}
-		}
-	}
-	return latestModel
-}
-
-// SyncModelToSettings updates the "model" field in settings.json to match the active model (and effort variant),
-// preventing startup flicker and avoiding stale downgrades such as overwriting XHigh with base IDs.
-func SyncModelToSettings(profileDir, modelName string) {
-	if profileDir == "" || modelName == "" {
-		return
-	}
-	targetBase, targetEffort := SplitModelAndEffort(modelName)
-	candidatePaths := []string{
-		filepath.Join(profileDir, ".gemini", "antigravity-cli", "settings.json"),
-		filepath.Join(profileDir, ".gemini", "antigravity", "settings.json"),
-		filepath.Join(profileDir, ".gemini", "antigravity-ide", "settings.json"),
-	}
-	for _, sPath := range candidatePaths {
-		data, err := os.ReadFile(sPath)
-		if err != nil {
-			continue
-		}
-		var settings map[string]interface{}
-		if err := json.Unmarshal(data, &settings); err != nil {
-			continue
-		}
-		currModel, _ := settings["model"].(string)
-		currBase, currEffort := SplitModelAndEffort(currModel)
-		if currBase == targetBase {
-			// Skip if effort matches, or if incoming modelName has no explicit effort and current settings already tracks one
-			if currEffort == targetEffort || (targetEffort == "" && currEffort != "") {
-				continue
-			}
-		}
-		settings["model"] = modelName
-		out, err := json.MarshalIndent(settings, "", "  ")
-		if err == nil {
-			_ = WriteFileAtomic(sPath, []byte(string(out)+"\n"), 0600)
-		}
-	}
-}
-
-// NormalizeModelName converts a display name (e.g. "Claude Opus 4.6 (Thinking)", "Gemini 4 Hydrogen (XHigh)")
-// or effort-suffixed API ID (e.g. "gemini-4-hydrogen-xhigh") into a lowercase, hyphenated base API ID
-// (e.g. "claude-opus-4-6-thinking", "gemini-4-hydrogen").
-func NormalizeModelName(displayName string) string {
-	base, _ := SplitModelAndEffort(displayName)
-	return base
-}
-
-// ResolveActiveModelAndEffort resolves both the canonical base model and effective reasoning effort for a profile.
-// Precedence: explicit CLI args > .active_model / .active_effort caches > settings.json > default latest Gemini.
-func ResolveActiveModelAndEffort(profileDir, explicitModel, explicitEffort string) (string, string) {
-	resolvedModel := ""
-	embeddedEffort := ""
-
-	trimmedModel := strings.TrimSpace(explicitModel)
-	if trimmedModel != "" && trimmedModel != "gemini" {
-		if aliasTarget := ResolveModelAlias(trimmedModel); aliasTarget != "" {
-			resolvedModel = aliasTarget
-		} else {
-			resolvedModel, embeddedEffort = SplitModelAndEffort(trimmedModel)
-		}
-	}
-
-	if resolvedModel == "" && profileDir != "" {
-		if data, err := os.ReadFile(filepath.Join(profileDir, ".active_model")); err == nil {
-			if m := strings.TrimSpace(string(data)); m != "" && m != "auto" && m != "latest" && m != "gemini" {
-				resolvedModel, embeddedEffort = SplitModelAndEffort(m)
-			}
-		}
-		if resolvedModel == "" {
-			if sModel := ReadSettingsModel(profileDir); sModel != "" && sModel != "auto" && sModel != "latest" && sModel != "gemini" {
-				resolvedModel, embeddedEffort = SplitModelAndEffort(sModel)
-			}
-		} else if embeddedEffort == "" {
-			// If .active_model only stored the base ID, check if settings.json carries an effort variant (e.g. "(XHigh)") for the same model
-			if sModel := ReadSettingsModel(profileDir); sModel != "" {
-				sBase, sEff := SplitModelAndEffort(sModel)
-				if sBase == resolvedModel && sEff != "" {
-					embeddedEffort = sEff
-				}
-			}
-		}
-	}
-
-	latestFlash := GetLatestGeminiModel()
-	if resolvedModel != "" && resolvedModel != "gemini" {
-		// Auto-upgrade superseded Gemini Flash models only when no explicit non-alias model was requested
-		if trimmedModel == "" || trimmedModel == "auto" || trimmedModel == "latest" || trimmedModel == "gemini" {
-			if vCached, ok := ExtractGeminiVersion(resolvedModel); ok && strings.Contains(resolvedModel, "flash") {
-				if vLatest, okLatest := ExtractGeminiVersion(latestFlash); okLatest {
-					if vLatest.GreaterThan(vCached) {
-						if profileDir != "" {
-							_ = WriteFileAtomic(filepath.Join(profileDir, ".active_model"), []byte(latestFlash), 0600)
-							SyncModelToSettings(profileDir, latestFlash)
-						}
-						resolvedModel = latestFlash
-					}
-				}
-			}
-		}
-	} else {
-		resolvedModel = latestFlash
-	}
-
-	var resolvedEffort string
-	if strings.TrimSpace(explicitEffort) != "" {
-		resolvedEffort = strings.ToLower(strings.TrimSpace(explicitEffort))
-	} else {
-		modelInputForEffort := resolvedModel
-		if trimmedModel != "" && trimmedModel != "auto" && trimmedModel != "latest" && trimmedModel != "gemini" && trimmedModel != "flash" && trimmedModel != "hydrogen" && trimmedModel != "pro" {
-			modelInputForEffort = trimmedModel
-		} else if embeddedEffort != "" {
-			modelInputForEffort = FormatModelWithEffort(resolvedModel, embeddedEffort)
-		}
-		resolvedEffort = ResolveActiveEffort(profileDir, modelInputForEffort, "")
-	}
-
-	return resolvedModel, resolvedEffort
-}
-
-// ResolveActiveModel returns the active base model for a profile: explicit arg > .active_model > settings.json > default latest Gemini.
-func ResolveActiveModel(profileDir, modelName string) string {
-	model, _ := ResolveActiveModelAndEffort(profileDir, modelName, "")
-	return model
-}
-
 // resolveHerdrProfile resolves the active profile and its directory with pane and auto fallbacks.
 func resolveHerdrProfile(ctx context.Context, profileName, paneID string, panes []HerdrRawPane) (string, string) {
 	if !IsAuto(profileName) && profileName != "" {
@@ -413,6 +263,33 @@ func FormatModelAbbreviation(modelName, groupName string) string {
 	return "gem"
 }
 
+// HerdrSyncDisabledEnvVar disables Herdr sidebar metadata and quota synchronization when set to 1/true/yes.
+const HerdrSyncDisabledEnvVar = "AGYS_NO_HERDR_SYNC"
+
+// IsHerdrSyncDisabled reports whether Herdr sidebar synchronization is disabled.
+func IsHerdrSyncDisabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(HerdrSyncDisabledEnvVar)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// NotifyHerdrStatusLineUpdate pushes live metadata and quota updates to Herdr
+// independently of footer rendering. It is a no-op outside Herdr or when AGYS_NO_HERDR_SYNC is set.
+func NotifyHerdrStatusLineUpdate(ctx context.Context, profileName, activeModel string, quotaDetails *ModelQuotaDetails) {
+	if IsHerdrSyncDisabled() || !IsInHerdrEnvironment() || profileName == "" {
+		return
+	}
+	reportCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+	_ = ReportHerdrMetadataWithModel(reportCtx, profileName, activeModel, quotaDetails)
+	cancel()
+
+	// Asynchronously broadcast fresh quota to any other panes sharing this profile
+	go func() {
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer bgCancel()
+		_ = ReportHerdrQuotaOnly(bgCtx, profileName, activeModel, quotaDetails)
+	}()
+}
+
 // IsInHerdrEnvironment checks if the current process is actively executing inside a Herdr workspace/pane session
 // with a valid and reachable Herdr UNIX domain socket.
 func IsInHerdrEnvironment() bool {
@@ -461,8 +338,7 @@ func SyncHerdrIntegration(profileDir string) error {
 	// Clean legacy PostInvocation/Stop hooks across all profiles asynchronously in background
 	go CleanStaleHooksInProfiles()
 
-	// Ensure statusLine hook is configured in settings.json to capture real-time context window
-	return SyncStatusLineSettings(profileDir)
+	return nil
 }
 
 // CleanStaleHooksInProfiles scans all known profile directories and cleans legacy PostInvocation/Stop hooks.
@@ -894,7 +770,7 @@ func ReportHerdrMetadata(ctx context.Context, profileName string) error {
 }
 
 func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName string, isQuotaOnly, skipQuotaFetch bool, preloadedDetails ...*ModelQuotaDetails) error {
-	if !IsInHerdrEnvironment() {
+	if !IsInHerdrEnvironment() || IsHerdrSyncDisabled() {
 		return nil
 	}
 	paneID := os.Getenv("HERDR_PANE_ID")
@@ -992,7 +868,11 @@ func reportHerdrMetadataInternal(ctx context.Context, profileName, modelName str
 		var ctxPct int
 		var hasCtx bool
 		if pDir != "" {
-			sessionState, _ = GetSessionContextStateForPane(pDir, target.PaneID)
+			sessionKey := target.PaneID
+			if paneID != "" && target.PaneID == paneID {
+				sessionKey = ResolveSessionContextKey()
+			}
+			sessionState, _ = GetSessionContextStateForPane(pDir, sessionKey)
 			if sessionState != nil {
 				if time.Since(sessionState.UpdatedAt) <= 2*time.Hour {
 					ctxPct = int(sessionState.UsedPercentage + 0.5)
@@ -1357,7 +1237,7 @@ const herdrQuotaWatchInterval = 5 * time.Minute
 // StartHerdrQuotaWatcher starts a background goroutine that periodically updates quota every 5 minutes.
 // One leader per profile (via OS file lock). Returns a cleanup function to stop the watcher on session exit.
 func StartHerdrQuotaWatcher(ctx context.Context, profileName string, modelName ...string) func() {
-	if !IsInHerdrEnvironment() {
+	if !IsInHerdrEnvironment() || IsHerdrSyncDisabled() {
 		return func() {}
 	}
 
